@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.venv/
+*.laz
+*.las
+*.ply
+*.spz
+data/
