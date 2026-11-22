@@ -1,0 +1,33 @@
+{
+  "model": "pinhole",
+  "width": 36,
+  "height": 64,
+  "fx": 50.0,
+  "fy": 50.0,
+  "cx": 18.4,
+  "cy": 31.5,
+  "source": {
+    "type": "webxr_projection_matrix",
+    "projection_matrix": [
+      2.777777778,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.5625,
+      0.0,
+      0.0,
+      -0.022222222,
+      -0.015625,
+      -1.00020002,
+      -1.0,
+      0.0,
+      0.0,
+      -0.200020002,
+      0.0
+    ],
+    "original_width": 1080,
+    "original_height": 1920,
+    "note": "views[0].projectionMatrix + XRCamera width/height. Example scaled 1/30."
+  }
+}

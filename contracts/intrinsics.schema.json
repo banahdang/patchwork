@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patchwork:contracts:session-intrinsics:1",
+  "title": "PATCHWORK session intrinsics.json (contract v1)",
+  "description": "Camera intrinsics in pixels of the images stored in rgb/ (after any resize/rotation). Pixel origin: top-left corner of the top-left pixel (COLMAP convention); OpenCV pixel-centre origin is cx - 0.5, cy - 0.5. Image rows are stored top-to-bottom.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["model", "width", "height", "fx", "fy", "cx", "cy", "source"],
+  "properties": {
+    "model": {"type": "string", "enum": ["pinhole", "opencv"]},
+    "width": {"type": "integer", "minimum": 1},
+    "height": {"type": "integer", "minimum": 1},
+    "fx": {"type": "number", "exclusiveMinimum": 0},
+    "fy": {"type": "number", "exclusiveMinimum": 0},
+    "cx": {"type": "number", "minimum": 0},
+    "cy": {"type": "number", "minimum": 0},
+    "distortion": {
+      "description": "OpenCV radial-tangential coefficients. Required when model is 'opencv'.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["k1", "k2", "p1", "p2"],
+      "properties": {
+        "k1": {"type": "number"},
+        "k2": {"type": "number"},
+        "p1": {"type": "number"},
+        "p2": {"type": "number"},
+        "k3": {"type": "number"}
+      }
+    },
+    "varies_per_frame": {
+      "description": "If true, intrinsics_frames.csv gives fx,fy,cx,cy per frame (ARKit intrinsics can change with focus). The values above are then the first frame's.",
+      "type": "boolean"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["arkit_camera_intrinsics", "webxr_projection_matrix", "calibration", "estimated"]
+        },
+        "projection_matrix": {
+          "description": "WebXR XRView.projectionMatrix as delivered (16 floats, column-major). Validator recomputes fx,fy,cx,cy from it.",
+          "type": "array",
+          "items": {"type": "number"},
+          "minItems": 16,
+          "maxItems": 16
+        },
+        "original_width": {"type": "integer", "minimum": 1},
+        "original_height": {"type": "integer", "minimum": 1},
+        "note": {"type": "string", "maxLength": 300}
+      },
+      "if": {"properties": {"type": {"const": "webxr_projection_matrix"}}},
+      "then": {"required": ["projection_matrix"]}
+    }
+  },
+  "if": {"properties": {"model": {"const": "opencv"}}},
+  "then": {"required": ["distortion"]}
+}

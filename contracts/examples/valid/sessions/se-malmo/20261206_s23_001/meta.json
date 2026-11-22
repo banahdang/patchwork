@@ -1,0 +1,94 @@
+{
+  "schema_version": "1.1.0",
+  "session_id": "20261206_s23_001",
+  "session_uuid": "a5f47e59-52fd-54ad-9838-5752e5fcc47c",
+  "region_id": "se-malmo",
+  "device": {
+    "id": "s23",
+    "model": "Samsung Galaxy S23",
+    "platform": "android",
+    "os_version": "15",
+    "has_lidar": false
+  },
+  "app": {
+    "name": "patchwork-webxr-spike",
+    "version": "0.1.0",
+    "mode": "immersive-ar",
+    "runtime": "Chrome/131 + Google Play Services for AR (example value; spike records navigator.userAgent)"
+  },
+  "time": {
+    "start_utc": "2026-12-06T13:02:10.250Z",
+    "end_utc": "2026-12-06T13:02:24.450Z"
+  },
+  "clock_sync": {
+    "device_clock": "webxr_performance_now",
+    "method": "native_pair",
+    "pairs": [
+      {
+        "t_device": 411.9,
+        "utc": "2026-12-06T13:02:10.250Z",
+        "note": "session start"
+      },
+      {
+        "t_device": 426.1,
+        "utc": "2026-12-06T13:02:24.450Z",
+        "note": "export"
+      }
+    ],
+    "uncertainty_s": 0.01
+  },
+  "contributor": {
+    "pseudonym_id": "p-8h2c5v1n",
+    "tier": "team"
+  },
+  "consent": {
+    "status": "granted",
+    "basis": "team_internal",
+    "form_version": "team-internal-2026-11",
+    "recorded_utc": "2026-11-28T09:00:00Z",
+    "research_use": true,
+    "public_release": false
+  },
+  "environment": "outdoor",
+  "scene_code": "S2",
+  "method_code": "M2",
+  "capture": {
+    "pose_source": "arcore",
+    "frame_selection": "interval",
+    "target_duration_s": 15,
+    "rgb": {
+      "format": "jpg",
+      "count": 12
+    },
+    "has_depth": false,
+    "has_imu": true,
+    "shutter_closed_intervals": [
+      [
+        417.737,
+        419.937
+      ]
+    ]
+  },
+  "gps": {
+    "source": "browser_geolocation",
+    "altitude_reference": "wgs84_ellipsoid"
+  },
+  "world_frame": {
+    "type": "webxr_local_floor",
+    "heading": "arbitrary"
+  },
+  "pose_convention": {
+    "id": "patchwork-gl-c2w-v1",
+    "handedness": "right",
+    "world_up": "+y",
+    "camera_right": "+x",
+    "camera_up": "+y",
+    "camera_forward": "-z",
+    "transform": "camera_to_world",
+    "quaternion_order": "xyzw",
+    "quaternion_type": "hamilton",
+    "position_unit": "m",
+    "time_unit": "s"
+  },
+  "notes": "Synthetic contract example of the T-005 spike export (D2). Images are 36x64 stand-ins (1/30 of 1080x1920)."
+}

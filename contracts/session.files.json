@@ -1,0 +1,194 @@
+{
+  "contract": "patchwork-session",
+  "version": "1.1.0",
+  "description": "Machine-readable file layout of a session folder (contract v1). Language-neutral so JS (WebXR spike) and Python (recon) read the same rules. CSV: UTF-8, comma separator, first line is the exact header, '.' decimal point, empty cell = missing value (only where 'nullable').",
+  "layout": "sessions/{region_id}/{YYYYMMDD}_{device_id}_{seq:03d}/",
+  "entries": {
+    "meta.json": {
+      "kind": "file",
+      "required": true,
+      "schema": "session.schema.json"
+    },
+    "intrinsics.json": {
+      "kind": "file",
+      "required": false,
+      "required_if": "capture.pose_source in [arkit, arcore] (or schema 1.0.x)",
+      "schema": "intrinsics.schema.json"
+    },
+    "poses.csv": {
+      "kind": "csv",
+      "required": false,
+      "header": [
+        "frame_id",
+        "t_device",
+        "tx",
+        "ty",
+        "tz",
+        "qx",
+        "qy",
+        "qz",
+        "qw"
+      ],
+      "nullable": [],
+      "units": {
+        "frame_id": "integer >= 0, strictly increasing; image = rgb/{frame_id:06d}.{png|jpg}",
+        "t_device": "seconds, device clock named in meta.clock_sync.device_clock, strictly increasing",
+        "tx,ty,tz": "metres, camera centre in the session world frame",
+        "qx,qy,qz,qw": "unit Hamilton quaternion, camera-to-world rotation, scalar LAST"
+      },
+      "required_if": "capture.pose_source in [arkit, arcore] (or schema 1.0.x); forbidden at the root for sfm/none"
+    },
+    "frames.csv": {
+      "kind": "csv",
+      "required": false,
+      "required_if": "capture.pose_source in [sfm, none]; forbidden when poses.csv is the frame index",
+      "header": [
+        "frame_id",
+        "t_device"
+      ],
+      "nullable": [],
+      "units": {
+        "frame_id": "integer >= 0, strictly increasing; image = rgb/{frame_id:06d}.{png|jpg}",
+        "t_device": "seconds on meta.clock_sync.device_clock (video_pts: from the first frame of capture.video.file), strictly increasing"
+      }
+    },
+    "rgb/": {
+      "kind": "dir",
+      "required": true,
+      "file_pattern": "^[0-9]{6}\\.(png|jpg)$"
+    },
+    "intrinsics_frames.csv": {
+      "kind": "csv",
+      "required": false,
+      "required_if": "intrinsics.json varies_per_frame == true",
+      "header": [
+        "frame_id",
+        "fx",
+        "fy",
+        "cx",
+        "cy"
+      ],
+      "nullable": []
+    },
+    "gps.csv": {
+      "kind": "csv",
+      "required": false,
+      "required_if": "meta.gps.source in [gpx_logger, browser_geolocation, device_native]",
+      "header": [
+        "t_utc",
+        "lat",
+        "lon",
+        "alt",
+        "h_acc",
+        "v_acc",
+        "speed",
+        "heading"
+      ],
+      "nullable": [
+        "alt",
+        "h_acc",
+        "v_acc",
+        "speed",
+        "heading"
+      ],
+      "units": {
+        "t_utc": "Unix epoch seconds (UTC, no leap seconds), float",
+        "lat,lon": "WGS84 degrees, column order lat then lon",
+        "alt": "metres, datum in meta.gps.altitude_reference",
+        "h_acc,v_acc": "metres (1-sigma as reported by the source)",
+        "speed": "m/s",
+        "heading": "degrees clockwise from true north, [0, 360)"
+      }
+    },
+    "imu.csv": {
+      "kind": "csv",
+      "required": false,
+      "required_if": "meta.capture.has_imu == true",
+      "header": [
+        "t_device",
+        "ax",
+        "ay",
+        "az",
+        "gx",
+        "gy",
+        "gz"
+      ],
+      "nullable": [],
+      "units": {
+        "t_device": "seconds, same clock as poses.csv",
+        "ax,ay,az": "m/s^2 specific force incl. gravity, device body frame (+x right, +y top edge, +z out of screen, portrait natural orientation); device lying face-up at rest reads (0, 0, +9.81)",
+        "gx,gy,gz": "rad/s, same body frame, right-hand rule"
+      }
+    },
+    "depth/": {
+      "kind": "dir",
+      "required": false,
+      "required_if": "meta.capture.has_depth == true",
+      "file_pattern": "^[0-9]{6}\\.png$",
+      "note": "uint16 PNG, metres = value * meta.capture.depth.unit_m, 0 = invalid"
+    },
+    "confidence/": {
+      "kind": "dir",
+      "required": false,
+      "file_pattern": "^[0-9]{6}\\.png$",
+      "note": "uint8 PNG, 0 low / 1 medium / 2 high (ARKit ARConfidenceLevel)"
+    },
+    "raw/": {
+      "kind": "dir",
+      "required": false,
+      "note": "Files exactly as received from the phone (NeRFCapture zip, camera video, GPX day track, spike export). Never edited, never renamed inside."
+    },
+    "privacy/": {
+      "kind": "dir",
+      "required": false,
+      "note": "Blur masks and processing logs."
+    },
+    "derived/": {
+      "kind": "dir",
+      "required": false,
+      "note": "derived/{model}_{version}/ results; always re-creatable, may be deleted. SfM reference poses: derived/sfm_{tool}_{tool_version}/ with poses.csv (same header and camera convention), sfm_meta.json, optional intrinsics.json and sparse/."
+    }
+  },
+  "derived_sfm": {
+    "dir_pattern": "^sfm_[a-z0-9]+_[0-9A-Za-z.+-]+$",
+    "files": {
+      "sfm_meta.json": {
+        "required": true,
+        "fields": {
+          "tool": "glomap | colmap | ...",
+          "tool_version": "string",
+          "created_utc": "UTC 'Z' timestamp",
+          "frames_input": "int",
+          "frames_registered": "int",
+          "world_frame": {
+            "gravity_aligned": "bool",
+            "scale": "metric | arbitrary"
+          }
+        }
+      },
+      "poses.csv": {
+        "required": true,
+        "header": [
+          "frame_id",
+          "t_device",
+          "tx",
+          "ty",
+          "tz",
+          "qx",
+          "qy",
+          "qz",
+          "qw"
+        ],
+        "note": "camera axes / c2w / xyzw as patchwork-gl-c2w-v1; world axes and scale as declared in sfm_meta.json; frame_id must exist in rgb/"
+      },
+      "intrinsics.json": {
+        "required": false,
+        "schema": "intrinsics.schema.json"
+      },
+      "sparse/": {
+        "required": false,
+        "note": "tool-native model (e.g. COLMAP cameras/images/points3D)"
+      }
+    }
+  }
+}

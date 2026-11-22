@@ -1,0 +1,516 @@
+{
+  "description": "Rejection examples for contract v1. Each case copies a valid example ('base') and applies 'ops'; the validator must report 'expect' among its error codes. Materialise them with: python contracts/examples/materialize_invalid.py OUT_DIR",
+  "bases": {
+    "iphone": "valid/sessions/es-sapobla/20261205_iph13mini_001",
+    "s23": "valid/sessions/se-malmo/20261206_s23_001",
+    "video": "valid/sessions/zz-misc/20261207_iph13mini_001"
+  },
+  "cases": [
+    {
+      "id": "R01_missing_consent",
+      "base": "iphone",
+      "what": "required field missing",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "path": "consent"
+        }
+      ],
+      "expect": "E_SCHEMA_REQUIRED"
+    },
+    {
+      "id": "R02_scene_code_out_of_range",
+      "base": "iphone",
+      "what": "scene code S13 does not exist",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "scene_code",
+          "value": "S13"
+        }
+      ],
+      "expect": "E_SCHEMA_ENUM"
+    },
+    {
+      "id": "R03_start_not_utc",
+      "base": "iphone",
+      "what": "local time with offset instead of UTC 'Z'",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "time/start_utc",
+          "value": "2026-12-05T11:15:03+01:00"
+        }
+      ],
+      "expect": "E_SCHEMA_FORMAT"
+    },
+    {
+      "id": "R04_quaternion_wxyz_header",
+      "base": "iphone",
+      "what": "COLMAP-style scalar-first quaternion columns",
+      "ops": [
+        {
+          "op": "csv_header",
+          "file": "poses.csv",
+          "header": "frame_id,t_device,tx,ty,tz,qw,qx,qy,qz"
+        }
+      ],
+      "expect": "E_POSE_HEADER"
+    },
+    {
+      "id": "R05_opencv_convention_declared",
+      "base": "iphone",
+      "what": "OpenCV camera axes declared (y down, +z forward)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "pose_convention/camera_up",
+          "value": "-y"
+        },
+        {
+          "op": "meta_set",
+          "path": "pose_convention/camera_forward",
+          "value": "+z"
+        }
+      ],
+      "expect": "E_POSE_CONVENTION"
+    },
+    {
+      "id": "R06_webxr_time_in_ms",
+      "base": "s23",
+      "what": "WebXR rAF time written in milliseconds instead of seconds",
+      "ops": [
+        {
+          "op": "csv_scale",
+          "file": "poses.csv",
+          "column": "t_device",
+          "factor": 1000
+        }
+      ],
+      "expect": "E_CLOCK_RANGE"
+    },
+    {
+      "id": "R07_non_unit_quaternion",
+      "base": "iphone",
+      "what": "quaternion not normalised",
+      "ops": [
+        {
+          "op": "csv_set",
+          "file": "poses.csv",
+          "row": 3,
+          "column": "qw",
+          "value": "0.2"
+        }
+      ],
+      "expect": "E_QUAT_NORM"
+    },
+    {
+      "id": "R08_folder_date_mismatch",
+      "base": "iphone",
+      "what": "folder named with local/previous date",
+      "ops": [
+        {
+          "op": "rename_session",
+          "name": "20261204_iph13mini_001"
+        }
+      ],
+      "expect": "E_FOLDER_NAME"
+    },
+    {
+      "id": "R09_indoor_outdoor_conflict",
+      "base": "iphone",
+      "what": "S3 (facade) marked indoor",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "environment",
+          "value": "indoor"
+        }
+      ],
+      "expect": "E_ENV_SCENE"
+    },
+    {
+      "id": "R10_gps_lat_lon_swapped",
+      "base": "iphone",
+      "what": "GPX converted with lon,lat order",
+      "ops": [
+        {
+          "op": "csv_swap",
+          "file": "gps.csv",
+          "a": "lat",
+          "b": "lon"
+        }
+      ],
+      "expect": "E_GPS_REGION"
+    },
+    {
+      "id": "R11_consent_withdrawn",
+      "base": "iphone",
+      "what": "withdrawn session still stored",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "consent/status",
+          "value": "withdrawn"
+        }
+      ],
+      "expect": "E_CONSENT"
+    },
+    {
+      "id": "R12_home_zone_public",
+      "base": "s23",
+      "what": "home-zone capture marked for public release",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "consent/home_zone",
+          "value": true
+        },
+        {
+          "op": "meta_set",
+          "path": "consent/public_release",
+          "value": true
+        }
+      ],
+      "expect": "E_PRIVACY_SCOPE"
+    },
+    {
+      "id": "R13_missing_rgb_frame",
+      "base": "iphone",
+      "what": "pose without its image",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "rgb/000003.png"
+        }
+      ],
+      "expect": "E_MISSING_FILE"
+    },
+    {
+      "id": "R14_intrinsics_rotated",
+      "base": "s23",
+      "what": "portrait image with landscape intrinsics",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "intrinsics.json",
+          "path": "width",
+          "value": 64
+        },
+        {
+          "op": "json_set",
+          "file": "intrinsics.json",
+          "path": "height",
+          "value": 36
+        }
+      ],
+      "expect": "E_INTRINSICS_IMAGE"
+    },
+    {
+      "id": "R15_depth_declared_missing",
+      "base": "iphone",
+      "what": "has_depth=true on a device without LiDAR data",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "capture/has_depth",
+          "value": true
+        },
+        {
+          "op": "meta_set",
+          "path": "capture/depth",
+          "value": {
+            "unit_m": 0.001,
+            "width": 256,
+            "height": 192,
+            "source": "lidar"
+          }
+        }
+      ],
+      "expect": "E_DEPTH"
+    },
+    {
+      "id": "R16_frame_while_shutter_closed",
+      "base": "s23",
+      "what": "frames recorded while the privacy shutter was closed",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "capture/shutter_closed_intervals",
+          "value": [
+            [
+              414.0,
+              415.5
+            ]
+          ]
+        }
+      ],
+      "expect": "E_SHUTTER"
+    },
+    {
+      "id": "R17_schema_major_2",
+      "base": "iphone",
+      "what": "session from an incompatible future major version",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "schema_version",
+          "value": "2.0.0"
+        }
+      ],
+      "expect": "E_VERSION"
+    },
+    {
+      "id": "R18_region_folder_mismatch",
+      "base": "iphone",
+      "what": "Sa Pobla session filed under se-malmo/",
+      "ops": [
+        {
+          "op": "move_region",
+          "region": "se-malmo"
+        }
+      ],
+      "expect": "E_FOLDER_REGION"
+    },
+    {
+      "id": "R19_unknown_field_typo",
+      "base": "iphone",
+      "what": "misspelled field name",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "scene_cod",
+          "value": "S3"
+        }
+      ],
+      "expect": "E_SCHEMA_ADDITIONAL"
+    },
+    {
+      "id": "R20_time_not_increasing",
+      "base": "iphone",
+      "what": "frames out of time order (NeRFCapture async append)",
+      "ops": [
+        {
+          "op": "csv_set",
+          "file": "poses.csv",
+          "row": 4,
+          "column": "t_device",
+          "value": "18240.0"
+        }
+      ],
+      "expect": "E_POSE_TIME"
+    },
+    {
+      "id": "R21_webxr_cy_bottom_up",
+      "base": "s23",
+      "what": "cy computed for bottom-up GL rows; disagrees with projection matrix",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "intrinsics.json",
+          "path": "cy",
+          "value": 32.5
+        }
+      ],
+      "expect": "E_INTRINSICS_SOURCE"
+    },
+    {
+      "id": "R22_gps_declared_missing",
+      "base": "iphone",
+      "what": "gps.source=gpx_logger but gps.csv not produced",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "gps.csv"
+        }
+      ],
+      "expect": "E_GPS_MISSING"
+    },
+    {
+      "id": "R23_world_frame_mismatch",
+      "base": "s23",
+      "what": "WebXR session labelled with the ARKit world frame",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "world_frame/type",
+          "value": "arkit_gravity"
+        }
+      ],
+      "expect": "E_WORLD_FRAME"
+    },
+    {
+      "id": "R24_pose_source_mismatch",
+      "base": "iphone",
+      "what": "ARKit/NeRFCapture session labelled arcore",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "capture/pose_source",
+          "value": "arcore"
+        }
+      ],
+      "expect": "E_POSE_SOURCE"
+    },
+    {
+      "id": "R25_poseless_with_root_poses",
+      "base": "video",
+      "what": "SfM poses written into the session root instead of derived/",
+      "ops": [
+        {
+          "op": "copy",
+          "src": "derived/sfm_glomap_0.0.0-example/poses.csv",
+          "dst": "poses.csv"
+        }
+      ],
+      "expect": "E_POSE_SOURCE"
+    },
+    {
+      "id": "R26_video_declared_missing",
+      "base": "video",
+      "what": "original video not kept in raw/",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        }
+      ],
+      "expect": "E_MISSING_FILE"
+    },
+    {
+      "id": "R27_frames_not_rotated",
+      "base": "video",
+      "what": "frames extracted without applying the container rotation",
+      "ops": [
+        {
+          "op": "image_rotate",
+          "dir": "rgb",
+          "degrees": 90
+        }
+      ],
+      "expect": "E_VIDEO"
+    },
+    {
+      "id": "R28_container_local_time_as_utc",
+      "base": "video",
+      "what": "local creation time (UTC+1) written as UTC while start/end come from GPX",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "clock_sync/pairs/0/utc",
+          "value": "2026-12-07T14:03:21.000Z"
+        }
+      ],
+      "expect": "E_CLOCK_RANGE"
+    },
+    {
+      "id": "R29_zz_misc_without_timezone",
+      "base": "video",
+      "what": "zz-misc session without time.timezone",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "path": "time/timezone"
+        }
+      ],
+      "expect": "E_SCHEMA_REQUIRED"
+    },
+    {
+      "id": "R30_zz_misc_without_location",
+      "base": "video",
+      "what": "zz-misc session with no GPS at all",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "gps",
+          "value": {
+            "source": "none"
+          }
+        },
+        {
+          "op": "delete",
+          "file": "gps.csv"
+        }
+      ],
+      "expect": "E_GPS_MISSING"
+    },
+    {
+      "id": "R31_file_mtime_without_timezone",
+      "base": "iphone",
+      "what": "zip entry times (local) used without recording the time zone",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "path": "time/timezone"
+        }
+      ],
+      "expect": "E_SCHEMA_REQUIRED"
+    },
+    {
+      "id": "R32_video_without_stabilization",
+      "base": "video",
+      "what": "video session without capture.stabilization",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "path": "capture/stabilization"
+        }
+      ],
+      "expect": "E_SCHEMA_REQUIRED"
+    },
+    {
+      "id": "R33_derived_sfm_wxyz",
+      "base": "video",
+      "what": "SfM poses exported in COLMAP quaternion order",
+      "ops": [
+        {
+          "op": "csv_header",
+          "file": "derived/sfm_glomap_0.0.0-example/poses.csv",
+          "header": "frame_id,t_device,tx,ty,tz,qw,qx,qy,qz"
+        }
+      ],
+      "expect": "E_DERIVED_SFM"
+    },
+    {
+      "id": "R34_pose_source_missing_v1_1",
+      "base": "iphone",
+      "what": "schema 1.1 session without capture.pose_source",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "path": "capture/pose_source"
+        }
+      ],
+      "expect": "E_SCHEMA_REQUIRED"
+    },
+    {
+      "id": "R35_area_id_without_slug",
+      "base": "video",
+      "what": "area_id equal to the region id (no free slug)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "area_id",
+          "value": "zz-misc"
+        }
+      ],
+      "expect": "E_SCHEMA_FORMAT"
+    },
+    {
+      "id": "R36_poseless_with_world_frame",
+      "base": "video",
+      "what": "pose-less session declaring a device world frame",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "world_frame",
+          "value": {
+            "type": "arkit_gravity",
+            "heading": "arbitrary"
+          }
+        }
+      ],
+      "expect": "E_POSE_SOURCE"
+    }
+  ]
+}

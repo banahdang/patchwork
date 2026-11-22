@@ -1,0 +1,95 @@
+{
+  "schema_version": "1.1.0",
+  "session_id": "20261205_iph13mini_001",
+  "session_uuid": "0aded2bd-6e45-5f50-aa95-14113dc12c2d",
+  "region_id": "es-sapobla",
+  "device": {
+    "id": "iph13mini",
+    "model": "iPhone 13 mini",
+    "platform": "ios",
+    "os_version": "18.1",
+    "has_lidar": false
+  },
+  "app": {
+    "name": "NeRFCapture",
+    "version": "unrecorded",
+    "mode": "offline",
+    "converter": {
+      "name": "recon.io.to_session",
+      "version": "0.0.0-example"
+    }
+  },
+  "time": {
+    "start_utc": "2026-12-05T10:15:07.650Z",
+    "end_utc": "2026-12-05T10:15:28.650Z",
+    "timezone": "Europe/Madrid"
+  },
+  "clock_sync": {
+    "device_clock": "arkit_frame_timestamp",
+    "method": "file_mtime",
+    "pairs": [
+      {
+        "t_device": 18234.512,
+        "utc": "2026-12-05T10:15:07.650Z",
+        "note": "fit of 8 zip entry times, rms 0.53 s"
+      },
+      {
+        "t_device": 18255.512,
+        "utc": "2026-12-05T10:15:28.650Z"
+      }
+    ],
+    "uncertainty_s": 1.0
+  },
+  "contributor": {
+    "pseudonym_id": "p-3k9x2m7q",
+    "tier": "team"
+  },
+  "consent": {
+    "status": "granted",
+    "basis": "team_internal",
+    "form_version": "team-internal-2026-11",
+    "recorded_utc": "2026-11-28T09:00:00Z",
+    "research_use": true,
+    "public_release": false,
+    "home_zone": false
+  },
+  "environment": "outdoor",
+  "scene_code": "S3",
+  "method_code": "M1",
+  "capture": {
+    "pose_source": "arkit",
+    "frame_selection": "manual",
+    "target_duration_s": 30,
+    "rgb": {
+      "format": "png",
+      "count": 8
+    },
+    "has_depth": false,
+    "has_imu": false
+  },
+  "gps": {
+    "source": "gpx_logger",
+    "app": {
+      "name": "Open GPX Tracker"
+    },
+    "altitude_reference": "msl_device_unknown"
+  },
+  "world_frame": {
+    "type": "arkit_gravity",
+    "heading": "arbitrary"
+  },
+  "pose_convention": {
+    "id": "patchwork-gl-c2w-v1",
+    "handedness": "right",
+    "world_up": "+y",
+    "camera_right": "+x",
+    "camera_up": "+y",
+    "camera_forward": "-z",
+    "transform": "camera_to_world",
+    "quaternion_order": "xyzw",
+    "quaternion_type": "hamilton",
+    "position_unit": "m",
+    "time_unit": "s"
+  },
+  "notes": "Synthetic contract example (D1-N). Images are 48x36 stand-ins (1/40 of 1920x1440); intrinsics scaled to match."
+}

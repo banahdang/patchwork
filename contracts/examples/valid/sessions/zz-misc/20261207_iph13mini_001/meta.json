@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.1.0",
+  "session_id": "20261207_iph13mini_001",
+  "session_uuid": "438205db-80ad-5acc-8d5f-6e225abb2e44",
+  "region_id": "zz-misc",
+  "area_id": "zz-misc-lund",
+  "device": {
+    "id": "iph13mini",
+    "model": "iPhone 13 mini",
+    "platform": "ios",
+    "os_version": "18.1",
+    "has_lidar": false
+  },
+  "app": {
+    "name": "Camera",
+    "version": "iOS 18.1",
+    "mode": "video 1080p 30 fps",
+    "converter": {
+      "name": "recon.io.to_session",
+      "version": "0.0.0-example"
+    }
+  },
+  "time": {
+    "start_utc": "2026-12-07T13:03:21.000Z",
+    "end_utc": "2026-12-07T13:03:36.000Z",
+    "timezone": "Europe/Stockholm"
+  },
+  "clock_sync": {
+    "device_clock": "video_pts",
+    "method": "container_metadata",
+    "pairs": [
+      {
+        "t_device": 0.0,
+        "utc": "2026-12-07T13:03:21.000Z",
+        "note": "QuickTime creation time; cross-checked with the GPX track"
+      }
+    ],
+    "uncertainty_s": 1.0
+  },
+  "contributor": {
+    "pseudonym_id": "p-3k9x2m7q",
+    "tier": "team"
+  },
+  "consent": {
+    "status": "granted",
+    "basis": "team_internal",
+    "form_version": "team-internal-2026-11",
+    "recorded_utc": "2026-11-28T09:00:00Z",
+    "research_use": true,
+    "public_release": false
+  },
+  "environment": "outdoor",
+  "scene_code": "S1",
+  "method_code": "M3",
+  "capture": {
+    "pose_source": "sfm",
+    "frame_selection": "interval",
+    "target_duration_s": 15,
+    "rgb": {
+      "format": "jpg",
+      "count": 30
+    },
+    "stabilization": "unknown",
+    "video": {
+      "file": "raw/IMG_0412.MOV",
+      "container": "mov",
+      "width": 32,
+      "height": 18,
+      "fps": 30,
+      "duration_s": 15.0,
+      "rotation_deg": -90,
+      "codec": "h264",
+      "extraction": {
+        "fps": 2.0,
+        "rotation_applied": true,
+        "scale": 1.0,
+        "tool": "ffmpeg 6.1.1"
+      }
+    }
+  },
+  "gps": {
+    "source": "gpx_logger",
+    "app": {
+      "name": "Open GPX Tracker"
+    },
+    "altitude_reference": "msl_device_unknown"
+  },
+  "notes": "Synthetic contract example (D1-V). Video is a 32x18 stand-in (1/60 of 1920x1080) with portrait rotation metadata; frames 18x32 upright."
+}

@@ -1,0 +1,2 @@
+# one line per capture (contracts/inbox.md)
+file=261205111503.zip scene=S3 method=M1 len=30 env=outdoor region=es-sapobla who=p-3k9x2m7q start=11:15 note=D1-N 파사드, 사람 적음

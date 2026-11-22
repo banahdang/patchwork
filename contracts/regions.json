@@ -1,0 +1,55 @@
+{
+  "description": "Region ids used by the session contract (folder names and meta.region_id). Centres are approximate town centres; radius_km is the expected capture area (warning beyond it), error_km is a hard sanity limit that catches swapped lat/lon or sign errors. zz-misc is the catch-all for captures outside the pilots (P0): no centre (no distance check), no time zone (meta.time.timezone required), area_id required. gt_lidar names the national airborne LiDAR used as outdoor ground truth ('none' = not available). Never add per-city ids; use area_id. The full registry (polygons, base data, legal profile) lives with the base-map tools (S5); ids must stay identical.",
+  "regions": [
+    {
+      "id": "se-malmo",
+      "name": "Malmö",
+      "center": {
+        "lat": 55.605,
+        "lon": 13.0038
+      },
+      "radius_km": 30,
+      "error_km": 100,
+      "timezone": "Europe/Stockholm",
+      "gt_lidar": "lantmateriet"
+    },
+    {
+      "id": "es-sapobla",
+      "name": "Sa Pobla",
+      "center": {
+        "lat": 39.7697,
+        "lon": 3.0236
+      },
+      "radius_km": 40,
+      "error_km": 100,
+      "timezone": "Europe/Madrid",
+      "gt_lidar": "pnoa"
+    },
+    {
+      "id": "kr-seoul",
+      "name": "Seoul",
+      "center": {
+        "lat": 37.5663,
+        "lon": 126.9779
+      },
+      "radius_km": 30,
+      "error_km": 100,
+      "timezone": "Asia/Seoul",
+      "gt_lidar": "none"
+    },
+    {
+      "id": "zz-misc",
+      "name": "Outside the pilots (P0 misc)",
+      "center": null,
+      "radius_km": null,
+      "error_km": null,
+      "timezone": null,
+      "gt_lidar": "none",
+      "requires": [
+        "area_id",
+        "time.timezone",
+        "location"
+      ]
+    }
+  ]
+}

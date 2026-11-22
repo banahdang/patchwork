@@ -1,0 +1,16 @@
+{
+  "model": "pinhole",
+  "width": 48,
+  "height": 36,
+  "fx": 36.15,
+  "fy": 36.15,
+  "cx": 23.965,
+  "cy": 18.035,
+  "varies_per_frame": true,
+  "source": {
+    "type": "arkit_camera_intrinsics",
+    "original_width": 1920,
+    "original_height": 1440,
+    "note": "NeRFCapture fl_x/fl_y/cx/cy (ARCamera.intrinsics). Example scaled 1/40 to the stand-in images."
+  }
+}

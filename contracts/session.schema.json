@@ -1,0 +1,866 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patchwork:contracts:session-meta:1",
+  "title": "PATCHWORK session meta.json (contract v1, current minor 1.1)",
+  "description": "Metadata for one capture session folder: sessions/{region_id}/{YYYYMMDD}_{device}_{seq}/meta.json. See docs/adr/0001-session-format.md. Cross-field and version-dependent rules (folder name, scene/environment, pose_source consistency, clock range, consent, GPS region, 1.1-only requirements) are enforced by contracts/validate.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "session_uuid",
+    "region_id",
+    "device",
+    "app",
+    "time",
+    "clock_sync",
+    "contributor",
+    "consent",
+    "environment",
+    "scene_code",
+    "method_code",
+    "capture"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Semantic version of the session contract this folder follows (MAJOR.MINOR.PATCH).",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "session_id": {
+      "description": "Must equal the folder name: {YYYYMMDD}_{device.id}_{seq}. YYYYMMDD is the UTC date of time.start_utc; seq is a 3-digit counter per device per UTC day.",
+      "type": "string",
+      "pattern": "^[0-9]{8}_[a-z0-9][a-z0-9-]{1,23}_[0-9]{3}$"
+    },
+    "session_uuid": {
+      "description": "Globally unique id (lowercase UUID) used as the key for provenance (Observation) records.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "region_id": {
+      "description": "Pilot region, or zz-misc for captures outside the pilots (P0). Also the parent folder name. Keep in sync with contracts/regions.json. No per-city ids: use area_id.",
+      "type": "string",
+      "enum": [
+        "se-malmo",
+        "es-sapobla",
+        "kr-seoul",
+        "zz-misc"
+      ]
+    },
+    "area_id": {
+      "description": "Sub-area: '{region_id}-{free slug}', slug = lowercase a-z, 0-9 and hyphens chosen freely (e.g. kr-seoul-jongno, zz-misc-lund). Required for zz-misc.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z]{2}-[a-z0-9]+(-[a-z0-9]+)+$"
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "model",
+        "platform"
+      ],
+      "properties": {
+        "id": {
+          "description": "Short token used in the folder name; identifies one physical device (e.g. iph13mini, s23, iph13mini-b).",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,23}$"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "ios",
+            "android"
+          ]
+        },
+        "os_version": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "has_lidar": {
+          "type": "boolean"
+        }
+      }
+    },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "description": "App version. Use 'unrecorded' when the app does not write it (NeRFCapture); the validator then warns.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "runtime": {
+          "description": "Browser / AR runtime versions (e.g. Chrome + ARCore) for web captures.",
+          "type": "string",
+          "maxLength": 120
+        },
+        "converter": {
+          "description": "Tool that produced this folder from the app's raw output (if any).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            }
+          }
+        }
+      }
+    },
+    "time": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_utc",
+        "end_utc"
+      ],
+      "properties": {
+        "start_utc": {
+          "$ref": "#/$defs/utc"
+        },
+        "end_utc": {
+          "$ref": "#/$defs/utc"
+        },
+        "timezone": {
+          "description": "IANA time zone of the capture place (e.g. Europe/Stockholm). Required for zz-misc and, from 1.1, when clock_sync.method is file_mtime.",
+          "type": "string",
+          "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)+$|^UTC$"
+        }
+      }
+    },
+    "clock_sync": {
+      "description": "Correspondence between the device clock used by t_device (seconds) and UTC. utc(t) = utc_ref + (t - t_ref) for one pair; least-squares line for >= 2 pairs. File NAMES (e.g. NeRFCapture YYMMddHHmmss.zip) are never time evidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "device_clock",
+        "method",
+        "pairs",
+        "uncertainty_s"
+      ],
+      "properties": {
+        "device_clock": {
+          "type": "string",
+          "enum": [
+            "arkit_frame_timestamp",
+            "webxr_performance_now",
+            "video_pts"
+          ],
+          "description": "video_pts: seconds from the first frame's presentation time of capture.video.file."
+        },
+        "method": {
+          "description": "native_pair: app recorded (t_device, UTC) itself. file_mtime: fitted from per-frame file times inside the archive (NeRFCapture zip entries; local time -> time.timezone). clock_photo: a UTC clock was photographed in a frame. container_metadata: video container creation time (UTC). manual: entered by hand.",
+          "type": "string",
+          "enum": [
+            "native_pair",
+            "file_mtime",
+            "clock_photo",
+            "container_metadata",
+            "manual"
+          ]
+        },
+        "pairs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "t_device",
+              "utc"
+            ],
+            "properties": {
+              "t_device": {
+                "type": "number",
+                "minimum": 0
+              },
+              "utc": {
+                "$ref": "#/$defs/utc"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 200
+              }
+            }
+          }
+        },
+        "uncertainty_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 600
+        }
+      }
+    },
+    "contributor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pseudonym_id",
+        "tier"
+      ],
+      "properties": {
+        "pseudonym_id": {
+          "description": "Pseudonymous contributor id issued by the project. Never a name or e-mail.",
+          "type": "string",
+          "pattern": "^p-[0-9a-z]{6,16}$"
+        },
+        "tier": {
+          "description": "Only participants (or the team) capture; viewers never produce sessions (06 doc 5.1).",
+          "type": "string",
+          "enum": [
+            "team",
+            "participant"
+          ]
+        }
+      }
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "basis",
+        "form_version",
+        "recorded_utc",
+        "research_use",
+        "public_release"
+      ],
+      "properties": {
+        "status": {
+          "description": "Only 'granted' sessions may be stored under sessions/{region}/. 'withdrawn' data must be deleted; 'pending' stays in _inbox.",
+          "type": "string",
+          "enum": [
+            "granted",
+            "pending",
+            "withdrawn"
+          ]
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "team_internal",
+            "participant_form"
+          ]
+        },
+        "form_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "recorded_utc": {
+          "$ref": "#/$defs/utc"
+        },
+        "research_use": {
+          "type": "boolean"
+        },
+        "public_release": {
+          "type": "boolean"
+        },
+        "home_zone": {
+          "description": "Captured inside the contributor's home zone (06 doc 5.3). Home-zone sessions are never public.",
+          "type": "boolean"
+        }
+      }
+    },
+    "environment": {
+      "type": "string",
+      "enum": [
+        "indoor",
+        "outdoor"
+      ]
+    },
+    "scene_code": {
+      "description": "P0.1 scene class. S1-S8 outdoor, S9-S12 indoor.",
+      "type": "string",
+      "enum": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S10",
+        "S11",
+        "S12"
+      ]
+    },
+    "method_code": {
+      "description": "P0.2 capture method. M1 deliberate scan, M2 exploratory, M3 walking.",
+      "type": "string",
+      "enum": [
+        "M1",
+        "M2",
+        "M3"
+      ]
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_selection",
+        "rgb"
+      ],
+      "properties": {
+        "pose_source": {
+          "description": "Where the session's camera poses come from. arkit/arcore: device tracking, root poses.csv. sfm: no device poses; reference poses are computed later into derived/sfm_{tool}_{version}/. none: no poses. Required from schema 1.1.",
+          "type": "string",
+          "enum": [
+            "arkit",
+            "arcore",
+            "sfm",
+            "none"
+          ]
+        },
+        "frame_selection": {
+          "description": "manual: one frame per user tap (NeRFCapture offline). interval: fixed rate. continuous: every camera frame. keyframe: app-side selection.",
+          "type": "string",
+          "enum": [
+            "manual",
+            "interval",
+            "continuous",
+            "keyframe"
+          ]
+        },
+        "target_duration_s": {
+          "type": "integer",
+          "enum": [
+            15,
+            30,
+            60
+          ]
+        },
+        "rgb": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "format",
+            "count"
+          ],
+          "properties": {
+            "format": {
+              "type": "string",
+              "enum": [
+                "png",
+                "jpg"
+              ]
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "has_depth": {
+          "type": "boolean",
+          "default": false
+        },
+        "depth": {
+          "description": "Required when has_depth is true. depth/{frame_id:06d}.png is uint16; metres = value * unit_m.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "unit_m",
+            "width",
+            "height",
+            "source"
+          ],
+          "properties": {
+            "unit_m": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "lidar",
+                "stereo",
+                "tof",
+                "estimated"
+              ]
+            },
+            "has_confidence": {
+              "type": "boolean"
+            }
+          }
+        },
+        "has_imu": {
+          "type": "boolean",
+          "default": false
+        },
+        "shutter_closed_intervals": {
+          "description": "[t_device_start, t_device_end] intervals during which the privacy shutter was closed (06 doc 5.3). No frame may fall inside.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "stabilization": {
+          "description": "Electronic/optical image stabilization during capture. EIS changes the effective intrinsics per frame (HD-04). Required when capture.video is present.",
+          "type": "string",
+          "enum": [
+            "off",
+            "on",
+            "unknown"
+          ]
+        },
+        "video": {
+          "description": "Source video kept byte-for-byte under raw/; rgb/ frames are extracted from it by the converter (frames.csv gives their times).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file",
+            "container",
+            "width",
+            "height",
+            "fps",
+            "duration_s",
+            "rotation_deg",
+            "extraction"
+          ],
+          "properties": {
+            "file": {
+              "description": "Path relative to the session folder, under raw/.",
+              "type": "string",
+              "pattern": "^raw/[^/]+\\.(mov|MOV|mp4|MP4|m4v|M4V)$"
+            },
+            "container": {
+              "type": "string",
+              "enum": [
+                "mov",
+                "mp4"
+              ]
+            },
+            "width": {
+              "description": "Stored (coded) width before rotation.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fps": {
+              "description": "Nominal frame rate.",
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "duration_s": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "rotation_deg": {
+              "description": "Display rotation from the container (ffprobe side data), e.g. -90 for an iPhone portrait clip.",
+              "type": "integer",
+              "enum": [
+                -270,
+                -180,
+                -90,
+                0,
+                90,
+                180,
+                270
+              ]
+            },
+            "codec": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "extraction": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "fps",
+                "rotation_applied",
+                "tool"
+              ],
+              "properties": {
+                "fps": {
+                  "description": "Frames per second extracted into rgb/.",
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "rotation_applied": {
+                  "description": "Must be true in v1: frames are stored upright (display orientation).",
+                  "const": true
+                },
+                "scale": {
+                  "description": "Output size / display size (1 = full resolution).",
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                },
+                "tool": {
+                  "description": "e.g. 'ffmpeg 6.1.1'",
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "has_depth": {
+            "const": true
+          }
+        },
+        "required": [
+          "has_depth"
+        ]
+      },
+      "then": {
+        "required": [
+          "depth"
+        ]
+      }
+    },
+    "gps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "description": "gpx_logger: separate logger app, merged by UTC. browser_geolocation: W3C Geolocation API (WebXR spike). device_native: capture app itself. manual_start_point: only the start point is known.",
+          "type": "string",
+          "enum": [
+            "none",
+            "gpx_logger",
+            "browser_geolocation",
+            "device_native",
+            "manual_start_point"
+          ]
+        },
+        "app": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "version": {
+              "type": "string",
+              "maxLength": 40
+            }
+          }
+        },
+        "altitude_reference": {
+          "description": "Datum of gps.csv alt. GPX <ele> is usually above mean sea level; W3C Geolocation altitude is above the WGS84 ellipsoid.",
+          "type": "string",
+          "enum": [
+            "wgs84_ellipsoid",
+            "msl_egm96",
+            "msl_egm2008",
+            "msl_device_unknown",
+            "unknown"
+          ]
+        },
+        "start_point": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lat",
+            "lon"
+          ],
+          "properties": {
+            "lat": {
+              "type": "number",
+              "minimum": -90,
+              "maximum": 90
+            },
+            "lon": {
+              "type": "number",
+              "minimum": -180,
+              "maximum": 180
+            },
+            "h_acc_m": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "gpx_logger",
+                  "browser_geolocation",
+                  "device_native"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "altitude_reference"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "manual_start_point"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "start_point"
+            ]
+          }
+        }
+      ]
+    },
+    "world_frame": {
+      "description": "Session-local tracking frame for device poses (pose_source arkit/arcore only). Gravity-aligned (+Y up), origin and heading set by the tracker at session start; NOT north-aligned. Georegistration happens later (bubble contract).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "heading"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "arkit_gravity",
+            "webxr_local_floor",
+            "webxr_local"
+          ]
+        },
+        "heading": {
+          "type": "string",
+          "const": "arbitrary"
+        }
+      }
+    },
+    "pose_convention": {
+      "description": "Explicit declaration of the pose convention of poses.csv (pose_source arkit/arcore only). Every value is fixed in contract v1; any other value is a convention mismatch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "handedness",
+        "world_up",
+        "camera_right",
+        "camera_up",
+        "camera_forward",
+        "transform",
+        "quaternion_order",
+        "quaternion_type",
+        "position_unit",
+        "time_unit"
+      ],
+      "properties": {
+        "id": {
+          "const": "patchwork-gl-c2w-v1"
+        },
+        "handedness": {
+          "const": "right"
+        },
+        "world_up": {
+          "const": "+y"
+        },
+        "camera_right": {
+          "const": "+x"
+        },
+        "camera_up": {
+          "const": "+y"
+        },
+        "camera_forward": {
+          "const": "-z"
+        },
+        "transform": {
+          "const": "camera_to_world"
+        },
+        "quaternion_order": {
+          "const": "xyzw"
+        },
+        "quaternion_type": {
+          "const": "hamilton"
+        },
+        "position_unit": {
+          "const": "m"
+        },
+        "time_unit": {
+          "const": "s"
+        }
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "faces_blurred": {
+          "type": "boolean"
+        },
+        "plates_blurred": {
+          "type": "boolean"
+        },
+        "method": {
+          "type": "string",
+          "maxLength": 120
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "extensions": {
+      "description": "Free-form, experimental fields. Not part of the contract; promote to a real field via ADR + MINOR bump.",
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capture": {
+            "properties": {
+              "pose_source": {
+                "enum": [
+                  "arkit",
+                  "arcore"
+                ]
+              }
+            },
+            "required": [
+              "pose_source"
+            ]
+          }
+        },
+        "required": [
+          "capture"
+        ]
+      },
+      "then": {
+        "required": [
+          "world_frame",
+          "pose_convention"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capture": {
+            "required": [
+              "video"
+            ]
+          }
+        },
+        "required": [
+          "capture"
+        ]
+      },
+      "then": {
+        "properties": {
+          "capture": {
+            "required": [
+              "stabilization"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "region_id": {
+            "const": "zz-misc"
+          }
+        },
+        "required": [
+          "region_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "area_id"
+        ],
+        "properties": {
+          "time": {
+            "required": [
+              "start_utc",
+              "end_utc",
+              "timezone"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "utc": {
+      "description": "RFC 3339 / ISO 8601 timestamp in UTC with a literal 'Z' (no offsets).",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$"
+    }
+  }
+}

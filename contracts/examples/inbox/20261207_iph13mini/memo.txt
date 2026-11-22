@@ -1,0 +1,2 @@
+# one line per capture (contracts/inbox.md)
+file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund tz=Europe/Stockholm stab=unknown who=p-3k9x2m7q start=14:03 note=D1-V 골목 시험

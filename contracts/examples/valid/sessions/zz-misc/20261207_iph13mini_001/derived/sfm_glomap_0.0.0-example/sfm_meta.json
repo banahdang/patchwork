@@ -1,0 +1,13 @@
+{
+  "tool": "glomap",
+  "tool_version": "0.0.0-example",
+  "created_utc": "2026-12-08T09:00:00Z",
+  "frames_input": 30,
+  "frames_registered": 30,
+  "world_frame": {
+    "gravity_aligned": false,
+    "scale": "arbitrary"
+  },
+  "pose_convention_id": "patchwork-gl-c2w-v1",
+  "notes": "Synthetic. Camera axes, c2w and quaternion order follow the session convention; world axes/scale are SfM's."
+}

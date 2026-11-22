@@ -1,0 +1,5 @@
+# contracts/ (S1 TD). Validator: jsonschema only. conventions.py: numpy. Examples builder: pillow.
+jsonschema>=4.18
+numpy>=1.24
+pillow>=10
+pytest>=8
