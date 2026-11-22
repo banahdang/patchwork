@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -189,6 +191,36 @@ def tool_version(name: str) -> str:
     ver = parts[2] if len(parts) > 2 and parts[1] == "version" else "unknown"
     ver = ver.split("-")[0] if ver[:1].isdigit() else ver
     return f"{name} {ver}"[:80]
+
+
+MIN_FFMPEG = (4, 4)  # oldest supported ffmpeg/ffprobe (Ubuntu 22.04 apt); README "ffmpeg 최소 버전"
+
+
+def parse_ffmpeg_version(text: str) -> tuple[int, int] | None:
+    """(major, minor) from the first line of `ffmpeg -version` ('ffmpeg version 4.4.2-0ubuntu0.22.04.1', '6.1.1-3ubuntu5',
+    'n7.0', 'N-113000-gabc' or 'git-2024-...'). None for git/nightly builds without a release number (treated as new)."""
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    m = re.search(r"version\s+[nN]?(\d+)\.(\d+)", first)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+@lru_cache(maxsize=8)
+def ffmpeg_version(name: str = "ffmpeg") -> tuple[int, int] | None:
+    """Detected (major, minor) of the ffmpeg/ffprobe on PATH; None = unknown/nightly (callers assume a recent build)."""
+    exe = require_tool(name)
+    out = run([exe, "-version"], timeout=30).stdout.decode("utf-8", "replace")
+    return parse_ffmpeg_version(out)
+
+
+def ffmpeg_at_least(major: int, minor: int = 0, name: str = "ffmpeg") -> bool:
+    v = ffmpeg_version(name)
+    return True if v is None else v >= (major, minor)
+
+
+def check_ffmpeg_supported(name: str = "ffmpeg") -> None:
+    v = ffmpeg_version(name)
+    if v is not None and v < MIN_FFMPEG:
+        raise ConversionError("E_TOOL_OLD", f"{name} {v[0]}.{v[1]} is older than the supported minimum {MIN_FFMPEG[0]}.{MIN_FFMPEG[1]}. Upgrade ffmpeg.")
 
 
 def region_timezone(region_id: str) -> str | None:

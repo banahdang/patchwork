@@ -54,6 +54,34 @@ def upright_frame(w: int, h: int, i: int, n: int, markers: bool = True) -> np.nd
     return img
 
 
+def _write_rotation(ff: list[str], base: Path, out: Path, rotation: int, meta: list[str]) -> None:
+    """Stream-copy ``base`` into ``out`` with display rotation ``rotation`` (ffprobe sign: -90 = shown turned 90 deg clockwise).
+    ffmpeg >= 6.0: input option ``-display_rotation`` (counter-clockwise degrees, same sign as ffprobe).
+    ffmpeg 4.4 .. 5.x: output metadata ``-metadata:s:v:0 rotate=<clockwise deg>`` (= -rotation mod 360).
+    The result is read back with ffprobe; if the preferred method did not take, the other one is tried; a mismatch is an error."""
+    from recon.io import video_loader as vl
+    from recon.io.common import ffmpeg_at_least
+
+    def via_option() -> list[str]:
+        return ff + ["-display_rotation:v:0", str(rotation), "-i", str(base), "-c", "copy"] + meta + [str(out)]
+
+    def via_metadata(sign: int):
+        # ffmpeg 4.4 maps a written ``rotate=R`` to display-matrix rotation +R (read back as tag 360-R);
+        # other 5.x builds use the clockwise convention. Both signs are tried and the result is verified below.
+        return lambda: ff + ["-i", str(base), "-c", "copy", "-metadata:s:v:0", f"rotate={(sign * rotation) % 360}"] + meta + [str(out)]
+
+    meta_tries = [via_metadata(+1), via_metadata(-1)]
+    order = [via_option] + meta_tries if ffmpeg_at_least(6, 0) else meta_tries + [via_option]
+    for build in order:
+        if subprocess.run(build(), capture_output=True).returncode != 0:
+            continue
+        info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-select_streams", "v:0", str(out)],
+                                         capture_output=True, check=True).stdout)
+        if (vl.parse_rotation(info["streams"][0]) - rotation) % 360 == 0:  # 180 and -180 are the same turn
+            return
+    raise RuntimeError(f"could not write display rotation {rotation} with this ffmpeg ({shutil.which('ffmpeg')}); see recon/README.md (ffmpeg >= 4.4)")
+
+
 def make_video(path: Path, *, creation_utc: datetime, duration: float = 6.0, fps: int = 30, size=(160, 90), rotation: int = -90,
                apple_offset_h: float | None = 1.0, markers: bool = True, mvhd: bool = True) -> Path:
     """size = stored (coded) size; rotation = display rotation as ffprobe reports it."""
@@ -82,7 +110,7 @@ def make_video(path: Path, *, creation_utc: datetime, duration: float = 6.0, fps
         mm = int(round((abs(apple_offset_h) - hh) * 60))
         meta += ["-movflags", "use_metadata_tags", "-metadata", f"com.apple.quicktime.creationdate={local.strftime('%Y-%m-%dT%H:%M:%S')}{sign}{hh:02d}{mm:02d}",
                  "-metadata", "com.apple.quicktime.make=Apple", "-metadata", "com.apple.quicktime.model=iPhone 13 mini", "-metadata", "com.apple.quicktime.software=18.1"]
-    subprocess.run(ff + ["-display_rotation:v:0", str(rotation), "-i", str(base), "-c", "copy"] + meta + [str(path)], check=True)
+    _write_rotation(ff, base, path, rotation, meta)
     base.unlink()
     shutil.rmtree(tmp)
     return path

@@ -28,6 +28,7 @@ pip install --require-hashes -r recon/requirements-vm-egoblur.lock   # EgoBlur(t
 #   해시 검사에서 막히면 같은 범위·해시 없음: pip install -r recon/requirements-egoblur.txt
 ffmpeg -version | head -1 && ffprobe -version | head -1      # 둘 다 있어야 한다
 ```
+- **ffmpeg 최소 버전: 4.4** (Ubuntu 22.04 apt의 4.4.2 확인 대상, Homebrew 6.x/7.x도 지원). 변환기는 시작 시 `ffmpeg -version`을 읽어 4.4 미만이면 `E_TOOL_OLD`로 멈추고, 5.1 미만이면 `-vsync`, 이상이면 `-fps_mode`를 쓴다. 회전은 ffprobe의 Display Matrix `rotation`(없으면 stream tag `rotate`, 시계 방향 각도)을 읽는다. 검증: `recon/tests/test_ffmpeg_compat.py`(4.4/최신 ffprobe JSON 픽스처 `recon/tests/fixtures/`).
 - **EgoBlur 가중치는 PyPI에 없다.** 사용자가 맥 브라우저로 받아 `$D/models/blur/`에 `ego_blur_face_gen2.jit`, `ego_blur_lp_gen2.jit`를 넣는다
   (https://www.projectaria.com/tools/egoblur, Gen2 face / license plate, Apache-2.0). 대안(opencv) 모델 2개도 같은 폴더(받는 곳은 1절 (3) 참고, 셸에서 못 받으면 브라우저로).
 - 기여자 명부: `cp recon/io/contributors.example.json $D/admin/contributors.json` 후 열어서 `p-...` ID와 동의 값 수정. 사진·이름·이메일은 쓰지 않는다.

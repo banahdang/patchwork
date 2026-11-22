@@ -226,7 +226,7 @@ def test_frame_times_are_real_pts_for_vfr_video_with_late_start(tmp_path):
     src = synth.make_video(tmp_path / "src.MOV", creation_utc=synth.utc(2026, 12, 8, 13, 0), duration=3, rotation=0, apple_offset_h=None)
     out = tmp_path / "vfr.mp4"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-vf", "select='not(between(t,1.0,1.8))',setpts=PTS+0.4/TB",
-                    "-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
+                    vl._passthrough_opt("ffmpeg"), "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
     ts = [t for _, t, _ in vl.iter_frames(out, 2.0)]
     assert len(ts) >= 4 and 0.38 <= ts[0] <= 0.45  # starts where the container starts, not at 0
     assert all(b - a >= 0.499 for a, b in zip(ts, ts[1:]))

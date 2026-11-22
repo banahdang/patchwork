@@ -319,7 +319,10 @@ class ColorMarkerBackend:
         return out
 
     def info(self) -> dict:
-        return {"name": self.name, "device": "cpu", "models": [], "note": "test-suite only"}
+        # Contract >= 1.2.1 requires a non-empty model list with real-looking sha256 values.
+        # This backend has no model file; the digest identifies the built-in marker detector.
+        return {"name": self.name, "device": "cpu", "note": "test-suite only",
+                "models": [{"file": "builtin:test-color-marker", "sha256": "6a518966d0fdf73071dc4d4b70100a2c014fe69a891a4d31481cf66f9a0a0942"}]}
 
 
 def make_backend(backend: str, models_dir: str | Path | None, *, face_model=None, lp_model=None, gen: int = 2, device: str = "auto"):

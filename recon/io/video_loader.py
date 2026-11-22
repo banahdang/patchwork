@@ -30,13 +30,12 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
-from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
 import numpy as np
 
-from recon.io.common import ConversionError, require_tool, run
+from recon.io.common import ConversionError, check_ffmpeg_supported, ffmpeg_at_least, require_tool, run
 
 VIDEO_SUFFIXES = {".mov", ".mp4", ".m4v"}
 ROTATIONS = {-270, -180, -90, 0, 90, 180, 270}
@@ -121,9 +120,39 @@ def _parse_creation(raw: str, source: str) -> CreationTime | None:
     return CreationTime(source, dt.timestamp() + (float(frac) if frac else 0.0), s, offset_s)
 
 
+def parse_rotation(stream: dict) -> int:
+    """Display rotation in degrees, ffprobe/ffmpeg>=5 sign convention (counter-clockwise positive: -90 = shown turned 90 deg clockwise).
+
+    Sources, in priority order (every ffmpeg >= 4.4 gives at least one):
+    1. side_data_list 'Display Matrix' -> ``rotation`` (number; 4.4 and newer).
+    2. same entry's ``displaymatrix`` text ('rotation of -90.00 degrees') if the number is missing.
+    3. stream tag ``rotate`` (ffmpeg 4.x QuickTime/MP4 demuxer, and what ``-metadata:s:v:0 rotate=`` writes) = **clockwise** degrees, so
+       display rotation = -rotate.
+    No rotation information = 0."""
+    rot = None
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                rot = int(round(float(sd["rotation"])))
+            except (TypeError, ValueError):
+                pass
+        elif rot is None and "displaymatrix" in sd:
+            m = re.search(r"rotation of\s+(-?[0-9.]+)", str(sd["displaymatrix"]))
+            if m:
+                rot = int(round(float(m.group(1))))
+    if rot is None and "rotate" in (stream.get("tags") or {}):
+        try:
+            rot = -int(round(float(stream["tags"]["rotate"])))
+        except (TypeError, ValueError):
+            pass
+    rot = 0 if rot is None else rot
+    return rot - 360 if rot > 270 else rot + 360 if rot < -270 else rot  # fold 360 -> 0, 450 -> 90 (quarter turns of +-270 stay)
+
+
 def probe_video(path: str | Path) -> VideoProbe:
     path = Path(path)
     exe = require_tool("ffprobe")
+    check_ffmpeg_supported("ffprobe")
     cp = run([exe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], timeout=60)
     if cp.returncode != 0:
         raise ConversionError("E_VIDEO_PROBE", f"{path.name}: ffprobe failed: {cp.stderr.decode('utf-8', 'replace').strip()[:300]}")
@@ -134,13 +163,7 @@ def probe_video(path: str | Path) -> VideoProbe:
     s = vstreams[0]
     fmt = info.get("format", {})
     tags = {**(fmt.get("tags") or {}), **{f"stream.{k}": v for k, v in (s.get("tags") or {}).items()}}
-    rot = None
-    for sd in s.get("side_data_list") or []:
-        if "rotation" in sd:
-            rot = int(round(float(sd["rotation"])))
-    if rot is None and "rotate" in (s.get("tags") or {}):  # old ffmpeg: tag 'rotate' = clockwise display turn
-        rot = -int(s["tags"]["rotate"])
-    rot = 0 if rot is None else rot
+    rot = parse_rotation(s)
     if rot not in ROTATIONS:
         raise ConversionError("E_VIDEO_ROTATION", f"{path.name}: display rotation {rot} deg is not a quarter turn")
     fps = _rate(s.get("avg_frame_rate")) or _rate(s.get("r_frame_rate"))
@@ -218,11 +241,9 @@ def _select_filter(fps: float) -> str:
     return f"select='if(isnan(prev_selected_t),1,gte(t-prev_selected_t,{gap:.6f}))'"  # single quotes protect the commas
 
 
-@lru_cache(maxsize=1)
-def _passthrough_opt(exe: str) -> str:
-    """-fps_mode (ffmpeg >= 5.1) or the older -vsync."""
-    out = subprocess.run([exe, "-hide_banner", "-h", "full"], capture_output=True, text=True).stdout
-    return "-fps_mode" if "-fps_mode" in out else "-vsync"
+def _passthrough_opt(exe: str = "ffmpeg") -> str:
+    """``-fps_mode`` (ffmpeg >= 5.1; ``-vsync`` is deprecated there) or ``-vsync`` (4.4 has no -fps_mode)."""
+    return "-fps_mode" if ffmpeg_at_least(5, 1) else "-vsync"
 
 
 _PTS_RE = re.compile(r"pts_time:\s*(-?[0-9.]+(?:e[-+]?[0-9]+)?)")
@@ -231,6 +252,7 @@ _PTS_RE = re.compile(r"pts_time:\s*(-?[0-9.]+(?:e[-+]?[0-9]+)?)")
 def frame_times(path: str | Path, fps: float) -> list[float]:
     """Real container pts (s) of the frames ``iter_frames`` will deliver at ``fps`` (decode only, nothing is stored)."""
     exe = require_tool("ffmpeg")
+    check_ffmpeg_supported("ffmpeg")
     cmd = [exe, "-hide_banner", "-nostdin", "-loglevel", "info", "-copyts", "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
            "-vf", _select_filter(fps) + ",showinfo", _passthrough_opt(exe), "passthrough", "-f", "null", "-"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
@@ -243,6 +265,7 @@ def iter_frames(path: str | Path, fps: float, autorotate: bool = True, max_frame
     """Yield (index, t_device, rgb) for frames sampled at ``fps`` (upright when autorotate).
     t_device = real container pts of the frame (see module doc); fps=0: first frames, t = 0."""
     exe = require_tool("ffmpeg")
+    check_ffmpeg_supported("ffmpeg")
     times = frame_times(path, fps) if fps > 0 else []
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
     if fps > 0:
