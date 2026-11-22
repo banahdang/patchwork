@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "session_id": "20261207_iph13mini_001",
   "session_uuid": "438205db-80ad-5acc-8d5f-6e225abb2e44",
   "region_id": "zz-misc",
@@ -85,5 +85,10 @@
     },
     "altitude_reference": "msl_device_unknown"
   },
-  "notes": "Synthetic contract example (D1-V). Video is a 32x18 stand-in (1/60 of 1920x1080) with portrait rotation metadata; frames 18x32 upright."
+  "notes": "Synthetic contract example (D1-V). Video is a 32x18 stand-in (1/60 of 1920x1080) with portrait rotation metadata; frames 18x32 upright.",
+  "privacy": {
+    "faces_blurred": true,
+    "plates_blurred": true,
+    "method": "blur before write (HD-12); example: no detections; privacy/blur_report.json"
+  }
 }

@@ -1,5 +1,5 @@
 {
-  "description": "Rejection examples for contract v1. Each case copies a valid example ('base') and applies 'ops'; the validator must report 'expect' among its error codes. Materialise them with: python contracts/examples/materialize_invalid.py OUT_DIR",
+  "description": "Rejection examples for contract v1 (1.2). Each case copies a valid example ('base') and applies 'ops'; the validator must report 'expect' among its error codes. Materialise them with: python contracts/examples/materialize_invalid.py OUT_DIR",
   "bases": {
     "iphone": "valid/sessions/es-sapobla/20261205_iph13mini_001",
     "s23": "valid/sessions/se-malmo/20261206_s23_001",
@@ -368,11 +368,15 @@
     {
       "id": "R26_video_declared_missing",
       "base": "video",
-      "what": "original video not kept in raw/",
+      "what": "original video gone and no raw/raw_manifest.json records it (HD-12: deleting is legal only with the manifest)",
       "ops": [
         {
           "op": "delete",
           "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "delete",
+          "file": "raw/raw_manifest.json"
         }
       ],
       "expect": "E_MISSING_FILE"
@@ -511,6 +515,241 @@
         }
       ],
       "expect": "E_POSE_SOURCE"
+    },
+    {
+      "id": "R37_raw_manifest_missing_v1_2",
+      "base": "iphone",
+      "what": "1.2 session with originals in raw/ but no raw_manifest.json",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/raw_manifest.json"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R38_raw_sha256_mismatch",
+      "base": "video",
+      "what": "video in raw/ differs from the SHA-256 recorded in the manifest",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/sha256",
+          "value": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "expect": "E_RAW_HASH"
+    },
+    {
+      "id": "R39_raw_size_mismatch",
+      "base": "iphone",
+      "what": "NeRFCapture zip in raw/ has another size than the manifest says",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/bytes",
+          "value": 1
+        }
+      ],
+      "expect": "E_RAW_HASH"
+    },
+    {
+      "id": "R40_raw_marked_purged_but_present",
+      "base": "video",
+      "what": "manifest says the video was purged but it is still in raw/ (failed purge)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/present",
+          "value": false
+        },
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/purged_utc",
+          "value": "2026-12-15T00:00:00Z"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R41_raw_purged_without_time",
+      "base": "video",
+      "what": "video purged, entry present=false without purged_utc",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/present",
+          "value": false
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R42_raw_file_not_in_manifest",
+      "base": "video",
+      "what": "a file added to raw/ after the manifest was written",
+      "ops": [
+        {
+          "op": "copy",
+          "src": "raw/20261207_iph13mini_track.gpx",
+          "dst": "raw/20261207_iph13mini_track_2.gpx"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R43_raw_manifest_without_sha256",
+      "base": "video",
+      "what": "video exported, manifest entry has no sha256",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "meta_delete",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/sha256"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R44_raw_manifest_other_session",
+      "base": "video",
+      "what": "manifest copied from another session",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "session_id",
+          "value": "20261207_iph13mini_002"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R45_area_slug_repeats_region",
+      "base": "video",
+      "what": "memo area=zz-misc-lund turned into area_id zz-misc-zz-misc-lund (T-007 CR-T007-8)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "area_id",
+          "value": "zz-misc-zz-misc-lund"
+        }
+      ],
+      "expect": "E_AREA_ID"
+    },
+    {
+      "id": "R46_sfm_registered_count_mismatch",
+      "base": "video",
+      "what": "sfm_meta.frames_registered (12) differs from the rows of poses.csv (30) (QA T-001 F-2)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "derived/sfm_glomap_0.0.0-example/sfm_meta.json",
+          "path": "frames_registered",
+          "value": 12
+        }
+      ],
+      "expect": "E_DERIVED_SFM"
+    },
+    {
+      "id": "R47_sfm_input_exceeds_frames",
+      "base": "video",
+      "what": "sfm_meta.frames_input (40) larger than the 30 frames of the session",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "derived/sfm_glomap_0.0.0-example/sfm_meta.json",
+          "path": "frames_input",
+          "value": 40
+        }
+      ],
+      "expect": "E_DERIVED_SFM"
+    },
+    {
+      "id": "R48_privacy_not_blurred",
+      "base": "s23",
+      "what": "1.2 session whose frames were not blurred",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "privacy/faces_blurred",
+          "value": false
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R49_blur_report_missing",
+      "base": "video",
+      "what": "1.2 session without privacy/blur_report.json",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "privacy/blur_report.json"
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R50_blur_report_count_short",
+      "base": "iphone",
+      "what": "blur report processed fewer frames than rgb.count",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "privacy/blur_report.json",
+          "path": "frames_processed",
+          "value": 7
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R51_blur_report_frame_missing",
+      "base": "iphone",
+      "what": "blur report per_frame lacks the last frame",
+      "ops": [
+        {
+          "op": "meta_delete",
+          "file": "privacy/blur_report.json",
+          "path": "per_frame/7"
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R52_raw_emptied_without_manifest",
+      "base": "iphone",
+      "what": "1.2 D1-N session whose raw/ was emptied without a manifest (no record of the originals)",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/261205111503.zip"
+        },
+        {
+          "op": "delete",
+          "file": "raw/20261205_iph13mini_track.gpx"
+        },
+        {
+          "op": "delete",
+          "file": "raw/raw_manifest.json"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
     }
   ]
 }

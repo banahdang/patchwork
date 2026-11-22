@@ -1,0 +1,36 @@
+{
+  "manifest_version": "1.0.0",
+  "session_id": "20261205_iph13mini_001",
+  "created_utc": "2026-12-05T18:00:00Z",
+  "converter": {
+    "name": "recon.io.ingest",
+    "version": "0.0.0-example"
+  },
+  "files": [
+    {
+      "name": "20261205_iph13mini_track.gpx",
+      "role": "gpx_day_track",
+      "bytes": 37280,
+      "sha256": "0f83089ea5746ff45f034e32362916351bba5a33bcec23dce0515c86d7bb6e1d",
+      "present": true,
+      "metadata": {
+        "creator": "Open GPX Tracker (example)",
+        "trkpt": 360,
+        "first_utc": 1796464800.0,
+        "last_utc": 1796466595.0
+      }
+    },
+    {
+      "name": "261205111503.zip",
+      "role": "capture_nerfcapture_zip",
+      "bytes": 7440,
+      "sha256": "eb34219c4bf1ee2276f9d0983eb1b1c375b3955f2e3cfdbfe8712a76c8cdb130",
+      "present": true,
+      "metadata": {
+        "entries": 9,
+        "images": 8,
+        "transforms_json": true
+      }
+    }
+  ]
+}

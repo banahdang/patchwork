@@ -1,6 +1,7 @@
-# `_inbox` 규칙과 메모 한 줄 형식 (세션 계약 v1.1)
+# `_inbox` 규칙과 메모 한 줄 형식 (세션 계약 v1.2)
 
-- 근거: HUB 결정 HD-07(사용자는 세션 폴더 이름을 짓지 않는다), HD-01(D1-V 영상 + GPX), HD-06
+- 근거: HUB 결정 HD-07(사용자는 세션 폴더 이름을 짓지 않는다), HD-01(D1-V 영상 + GPX), HD-06, HD-12(블러·원본 삭제)
+- v1.2 변경: `area=`에 지역 이름을 붙이면 오류(T-007 CR-T007-8), 원본 삭제 규칙 3-8(T-002 CR-4)
 - 검사기: `python contracts/inbox.py _inbox/20261207_iph13mini` (예제: `contracts/examples/inbox/`)
 - 세션 폴더 형식 자체는 `docs/adr/0001-session-format.md`
 
@@ -39,7 +40,7 @@ file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund
 | `region` | ✓ | `se-malmo` · `es-sapobla` · `kr-seoul` · `zz-misc` | `region_id` |
 | `who` | ✓ | 가명 ID `p-` + 소문자·숫자 6–16자 | `contributor.pseudonym_id` |
 | `len` | | `15` · `30` · `60` | `capture.target_duration_s` |
-| `area` | `zz-misc`면 ✓ | 영문·숫자·하이픈 자유 기재(예: `lund`, `jongno`, `old-town`). 대소문자 무관 | `area_id = {region}-{area 소문자}` |
+| `area` | `zz-misc`면 ✓ | **장소 이름만.** 영문·숫자·하이픈 자유 기재(예: `lund`, `jongno`, `old-town`). 대소문자 무관. 지역 이름을 앞에 붙이면 오류(아래) | `area_id = {region}-{area 소문자}` |
 | `tz` | `zz-misc`면 ✓ | IANA 시간대(예: `Europe/Stockholm`) | `time.timezone` |
 | `stab` | | `off` · `on` · `unknown` (영상의 흔들림 보정) | `capture.stabilization` (없으면 영상은 `unknown`) |
 | `app` | | 촬영 앱 짧은 이름(예: `camera`, `blackmagic`, `nerfcapture`) | `app.name` 판별 보조 |
@@ -48,6 +49,15 @@ file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund
 
 - `seq=`, `date=`, `session=`, `device=`는 쓰지 않는다. 써도 무시하고 경고한다(변환기가 정함).
 - 지명이 한글·특수 문자면 `area=`에는 로마자로, 원래 이름은 `note=`에.
+- **`area=`가 지역 ID로 시작하면 오류다**(모든 지역, v1.2). 변환기가 지역을 붙이므로 `area=zz-misc-lund`는 `zz-misc-zz-misc-lund`가 된다. 검사기는 `E_INBOX_MEMO … 장소 이름만 쓰세요`와 고칠 값(`area=lund`)을 알려 준다. 변환기는 앞부분을 몰래 떼지 않는다(입력을 조용히 바꾸지 않음).
+
+| 메모 | 결과 |
+|---|---|
+| `region=zz-misc area=lund` | OK → `area_id = zz-misc-lund` |
+| `region=zz-misc area=zz-misc-lund` | 오류: `area=lund` |
+| `region=es-sapobla area=es-sapobla-centre` | 오류: `area=centre` |
+| `region=kr-seoul area=kr-seoul-jongno` | 오류: `area=jongno` |
+| `region=zz-misc area=se-malmo-hamn` | 오류(다른 지역 ID도): `area=hamn` |
 
 ## 3. 변환기(T-002)가 하는 일
 
@@ -59,9 +69,10 @@ file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund
 3. `start_utc` = 첫 프레임의 UTC, `end_utc` = 마지막 프레임(영상은 영상 끝)의 UTC.
 4. 세션 ID = `{start_utc의 UTC 날짜}_{폴더의 기기 토큰}_{seq}`. `seq`는 **같은 UTC 날짜·같은 기기에서 모든 지역을 통틀어** 다음 빈 번호(3자리). 상위 폴더는 `region`.
 5. GPX: 그날 트랙을 `raw/`에 그대로 복사하고, 세션 시간 ±5분의 점을 `gps.csv`로 옮긴다.
-6. 영상: `rgb/`에 프레임을 추출한다(ADR 0001 3.8: 기본 2 fps, 회전 메타데이터 적용, 원본 해상도).
+6. 영상: `rgb/`에 프레임을 추출한다(ADR 0001 3.8: 기본 2 fps, 회전 메타데이터 적용, 원본 해상도). **모든 입력원의 프레임은 메모리에서 얼굴·번호판을 블러한 뒤에만 디스크에 쓴다**(HD-12, `privacy/blur_report.json`, ADR 3.12). 원본(`raw/`)과 함께 `raw/raw_manifest.json`을 쓴다.
 7. `contracts/validate.py`를 통과해야 `sessions/{region}/`에 넣는다. 실패한 줄은 `_inbox`에 남기고 보고한다.
-8. 처리한 줄은 그날 폴더의 `converted.csv`(`file,session_id,converter_version,converted_utc`)에 적는다. 원본은 HUB가 확인한 뒤에만 지운다.
+8. 처리한 줄은 그날 폴더의 `converted.csv`(`file,session_id,converter_version,converted_utc`)에 적는다.
+9. **원본 삭제 (HD-12, v1.2)**: 블러 전 원본은 맥 밖으로 나가지 않는다. 변환·블러를 확인한 뒤 **7일이 지나면** `purge-raw --yes`로 세션 `raw/`의 촬영 미디어와 `_inbox`의 원본을 지운다. 지우기 전에 `raw/raw_manifest.json`의 SHA-256을 다시 확인하고, 매니페스트 항목은 `present: false`·`purged_utc`로 바꾼다(ADR 0001 3.12). 삭제 기록은 `admin/raw_purge_log.csv`. 원본이 모두 지워진 날 폴더는 `inbox_archive/`로 옮긴다(남겨 두면 `inbox.py --all`이 `E_INBOX_FILE`을 낸다).
 
 ## 4. 예
 

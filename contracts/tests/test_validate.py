@@ -1,4 +1,4 @@
-"""Tests for contracts/validate.py (session contract v1.1)."""
+"""Tests for contracts/validate.py (session contract v1.2)."""
 
 import json
 import shutil
@@ -15,6 +15,7 @@ from contracts.examples import materialize_invalid as mi
 from contracts.tests.conftest import EXAMPLES, IPHONE, REPO, S23, VIDEO
 
 CASES = mi.load_cases()
+VARIANTS = mi.load_variants()
 
 
 # ---------------------------------------------------------------- valid examples
@@ -178,6 +179,8 @@ def test_cli_recursive_and_json():
 def test_schemas_are_valid_json_schema():
     Draft202012Validator.check_schema(v.META_SCHEMA)
     Draft202012Validator.check_schema(v.INTRINSICS_SCHEMA)
+    Draft202012Validator.check_schema(v.RAW_MANIFEST_SCHEMA)
+    Draft202012Validator.check_schema(v.BLUR_REPORT_SCHEMA)
 
 
 def test_region_enum_matches_registry():
@@ -202,6 +205,17 @@ def test_every_error_code_documented_and_used_codes_exist():
         assert case["expect"] in v.ERROR_CODES
 
 
+def _mask_media_hashes(text: str, name: str) -> str:
+    """raw_manifest.json records SHA-256/size of the binary stand-ins (ffmpeg/zlib builds differ): compare the rest."""
+    if name != "raw_manifest.json":
+        return text
+    man = json.loads(text)
+    for e in man["files"]:
+        if e["role"].startswith("capture_"):
+            e["sha256"], e["bytes"] = "<media>", -1
+    return json.dumps(man, sort_keys=True)
+
+
 def test_examples_are_reproducible(tmp_path):
     from contracts.examples import build_examples as be
 
@@ -211,4 +225,125 @@ def test_examples_are_reproducible(tmp_path):
         for f in committed_root.rglob("*"):
             if f.is_file() and f.suffix in {".json", ".csv", ".gpx", ".txt"}:
                 rel = f.relative_to(EXAMPLES)
-                assert (tmp_path / rel).read_text() == f.read_text(), f"{rel} differs; rerun build_examples.py"
+                regenerated = _mask_media_hashes((tmp_path / rel).read_text(), f.name)
+                assert regenerated == _mask_media_hashes(f.read_text(), f.name), f"{rel} differs; rerun build_examples.py"
+    for s in v.find_sessions(tmp_path / "valid" / "sessions"):  # regenerated manifests match their own media
+        assert v.validate_session(s).ok, s
+
+
+# ---------------------------------------------------------------- 1.2: raw manifest (CR-1 / HD-12)
+
+
+@pytest.mark.parametrize("case", VARIANTS["cases"], ids=[c["id"] for c in VARIANTS["cases"]])
+def test_valid_variant_passes_with_expected_warnings(case, tmp_path):
+    session = mi.materialize(case, tmp_path, VARIANTS)
+    rep = v.validate_session(session)
+    assert rep.ok, (case["id"], [str(i) for i in rep.errors])
+    assert sorted(i.code for i in rep.warnings) == sorted(case["expect_warnings"]), [str(i) for i in rep.warnings]
+
+
+def test_examples_with_originals_have_complete_manifests():
+    for s in (IPHONE, VIDEO):
+        man = json.loads((s / "raw" / "raw_manifest.json").read_text())
+        on_disk = sorted(p.name for p in (s / "raw").iterdir() if p.name != "raw_manifest.json")
+        assert [e["name"] for e in man["files"]] == on_disk and all(e["present"] for e in man["files"])
+    assert not (S23 / "raw").exists()  # native spike export: no originals, no manifest needed
+
+
+def test_purged_video_needs_manifest_entry(tmp_path):
+    d = _copy(VIDEO, tmp_path)
+    (d / "raw" / "IMG_0412.MOV").unlink()
+    assert v.validate_session(d).ok  # manifest lists it -> export/purge state
+    man = json.loads((d / "raw" / "raw_manifest.json").read_text())
+    man["files"] = [e for e in man["files"] if e["name"] != "IMG_0412.MOV"]
+    (d / "raw" / "raw_manifest.json").write_text(json.dumps(man))
+    rep = v.validate_session(d)
+    assert rep.error_codes == {"E_MISSING_FILE"}
+    assert "raw_manifest.json does not list it" in rep.errors[0].message
+
+
+def test_t002_draft_manifest_is_accepted():
+    """The manifest recon (T-002) writes today (manifest_version 0.1.0, ffprobe metadata with nulls) fits the schema."""
+    draft = {
+        "manifest_version": "0.1.0",
+        "session_id": "20261208_iph13mini_001",
+        "created_utc": "2026-11-22T10:48:23Z",
+        "converter": {"name": "recon.io.ingest", "version": "0.1.0"},
+        "files": [
+            {"name": "20261208_iph13mini_track.gpx", "role": "gpx_day_track", "bytes": 50110, "sha256": "9d" * 32, "present": True,
+             "metadata": {"creator": "Open GPX Tracker", "trkpt": 480, "wpt": 0, "first_utc": 1796734200.0, "last_utc": 1796736595.0}},
+            {"name": "A001_C001.mov", "role": "capture_video", "bytes": 34527, "sha256": "eb" * 32, "present": False,
+             "purged_utc": "2027-01-30T00:00:00Z", "metadata": {"codec": "h264", "make": None, "rotation_deg": -90}},
+        ],
+    }
+    assert list(Draft202012Validator(v.RAW_MANIFEST_SCHEMA).iter_errors(draft)) == []
+
+
+def test_raw_hash_can_be_skipped_but_size_is_always_checked(tmp_path):
+    sha = mi.materialize(next(c for c in CASES["cases"] if c["id"] == "R38_raw_sha256_mismatch"), tmp_path, CASES)
+    assert v.validate_session(sha, check_raw_hash=False).ok
+    assert v.validate_session(sha).error_codes == {"E_RAW_HASH"}
+    size = mi.materialize(next(c for c in CASES["cases"] if c["id"] == "R39_raw_size_mismatch"), tmp_path, CASES)
+    assert v.validate_session(size, check_raw_hash=False).error_codes == {"E_RAW_HASH"}
+    assert _cli("--no-raw-hash", sha).returncode == 0 and _cli(sha).returncode == 1
+
+
+def test_dot_files_in_raw_are_ignored(tmp_path):
+    d = _copy(VIDEO, tmp_path)
+    (d / "raw" / ".DS_Store").write_bytes(b"finder")
+    assert v.validate_session(d).ok
+
+
+# ---------------------------------------------------------------- 1.2: area slug, sfm counts, blur, tz
+
+
+@pytest.mark.parametrize(
+    "slug, hit",
+    [("lund", None), ("se-lund", None), ("misc-lund", None), ("zz-misc", "zz-misc"), ("zz-misc-lund", "zz-misc"),
+     ("ES-SAPOBLA-centre", "es-sapobla"), ("kr-seoul-jongno", "kr-seoul"), ("se-malmo", "se-malmo")],
+)
+def test_region_prefix(slug, hit):
+    assert v.region_prefix(slug) == hit
+
+
+def test_area_slug_error_tells_to_write_the_place_only(tmp_path):
+    d = _copy(VIDEO, tmp_path)
+    meta = json.loads((d / "meta.json").read_text())
+    meta["area_id"] = "zz-misc-es-sapobla-centre"  # any region id, not only the session's own
+    (d / "meta.json").write_text(json.dumps(meta))
+    rep = v.validate_session(d)
+    assert rep.error_codes == {"E_AREA_ID"} and "place name only" in rep.errors[0].message
+
+
+def test_sfm_count_message_names_both_numbers(tmp_path):
+    d = mi.materialize(next(c for c in CASES["cases"] if c["id"] == "R46_sfm_registered_count_mismatch"), tmp_path, CASES)
+    rep = v.validate_session(d)
+    assert rep.error_codes == {"E_DERIVED_SFM"}
+    assert any("frames_registered=12 but poses.csv has 30 rows" in i.message for i in rep.errors)
+
+
+def test_sfm_partial_registration_is_valid(tmp_path):
+    """Unregistered frames are left out of poses.csv; counts then agree with the rows."""
+    d = _copy(VIDEO, tmp_path)
+    sfm = d / "derived" / "sfm_glomap_0.0.0-example"
+    lines = (sfm / "poses.csv").read_text().splitlines()
+    (sfm / "poses.csv").write_text("\n".join(lines[:1] + lines[1:13]) + "\n")
+    meta = json.loads((sfm / "sfm_meta.json").read_text())
+    meta["frames_registered"] = 12
+    (sfm / "sfm_meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).ok
+    meta["frames_registered"] = True  # bool is not a count
+    (sfm / "sfm_meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).error_codes == {"E_DERIVED_SFM"}
+
+
+def test_blur_rules_only_from_1_2(tmp_path):
+    d = _copy(S23, tmp_path)
+    meta = json.loads((d / "meta.json").read_text())
+    del meta["privacy"]
+    shutil.rmtree(d / "privacy")
+    (d / "meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).error_codes == {"E_PRIVACY_BLUR"}
+    meta["schema_version"] = "1.1.0"
+    (d / "meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).ok

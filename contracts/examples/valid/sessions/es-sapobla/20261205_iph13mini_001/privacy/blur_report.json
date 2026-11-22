@@ -1,0 +1,61 @@
+{
+  "report_version": "1.0.0",
+  "backend": {
+    "name": "example-none",
+    "models": [],
+    "note": "Contract example: synthetic stand-in frames have no faces or plates. Real reports come from recon (T-002)."
+  },
+  "frames_total": 8,
+  "frames_processed": 8,
+  "frames_with_detections": 0,
+  "per_frame": [
+    {
+      "frame_id": 0,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 1,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 2,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 3,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 4,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 5,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 6,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 7,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "contract": "patchwork-session",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Machine-readable file layout of a session folder (contract v1). Language-neutral so JS (WebXR spike) and Python (recon) read the same rules. CSV: UTF-8, comma separator, first line is the exact header, '.' decimal point, empty cell = missing value (only where 'nullable').",
   "layout": "sessions/{region_id}/{YYYYMMDD}_{device_id}_{seq:03d}/",
   "entries": {
@@ -136,12 +136,34 @@
     "raw/": {
       "kind": "dir",
       "required": false,
-      "note": "Files exactly as received from the phone (NeRFCapture zip, camera video, GPX day track, spike export). Never edited, never renamed inside."
+      "note": "Files exactly as received from the phone (NeRFCapture zip, camera video, GPX day track, spike export). Never edited, never renamed inside. HD-12 exception (1.2): the media may be absent - export copies for the cloud never contain them, and purge-raw deletes them on the Mac 7 days after the blur was confirmed. raw_manifest.json stays and records every original.",
+      "manifest": {
+        "file": "raw_manifest.json",
+        "schema": "raw_manifest.schema.json",
+        "required_if": "schema >= 1.2 and the session has a raw/ folder or capture.video; any version: if present it is checked",
+        "rules": [
+          "manifest.session_id == meta.session_id",
+          "every file in raw/ (except the manifest and dot files) has an entry; names unique",
+          "a file still in raw/ is not marked present=false and matches bytes and sha256",
+          "a file may be absent (export copy or purged); capture.video.file absent is legal only if the manifest lists it",
+          "after creation only present and purged_utc of an entry may change"
+        ]
+      }
     },
     "privacy/": {
       "kind": "dir",
       "required": false,
-      "note": "Blur masks and processing logs."
+      "required_if": "schema >= 1.2 (blur_report.json)",
+      "note": "Blur records and processing logs. Frames are blurred before they are written; unblurred frames never reach disk (HD-12).",
+      "blur_report": {
+        "file": "blur_report.json",
+        "schema": "blur_report.schema.json",
+        "required_if": "schema >= 1.2, together with meta.privacy.faces_blurred = plates_blurred = true",
+        "rules": [
+          "frames_processed == meta.capture.rgb.count",
+          "per_frame[].frame_id covers every frame of poses.csv / frames.csv"
+        ]
+      }
     },
     "derived/": {
       "kind": "dir",
@@ -158,8 +180,8 @@
           "tool": "glomap | colmap | ...",
           "tool_version": "string",
           "created_utc": "UTC 'Z' timestamp",
-          "frames_input": "int",
-          "frames_registered": "int",
+          "frames_input": "int >= 0, frames given to the SfM tool (<= frames of the session)",
+          "frames_registered": "int >= 0, == rows of poses.csv in the same folder, <= frames_input",
           "world_frame": {
             "gravity_aligned": "bool",
             "scale": "metric | arbitrary"
@@ -189,6 +211,7 @@
         "required": false,
         "note": "tool-native model (e.g. COLMAP cameras/images/points3D)"
       }
-    }
+    },
+    "note": "capture.pose_source = sfm means the session's poses are supplied by one of these folders (none may exist yet: SfM runs later on the GPU server). Consumers name the folder they used."
   }
 }

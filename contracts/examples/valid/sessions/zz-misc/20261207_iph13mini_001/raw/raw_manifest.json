@@ -1,0 +1,46 @@
+{
+  "manifest_version": "1.0.0",
+  "session_id": "20261207_iph13mini_001",
+  "created_utc": "2026-12-07T15:00:00Z",
+  "converter": {
+    "name": "recon.io.ingest",
+    "version": "0.0.0-example"
+  },
+  "files": [
+    {
+      "name": "20261207_iph13mini_track.gpx",
+      "role": "gpx_day_track",
+      "bytes": 25160,
+      "sha256": "706cf69dc9af61021a62fa1c2847f8eff30025213d9a7a8f0570773fb2c7905d",
+      "present": true,
+      "metadata": {
+        "creator": "Open GPX Tracker (example)",
+        "trkpt": 240,
+        "first_utc": 1796648100.0,
+        "last_utc": 1796649295.0
+      }
+    },
+    {
+      "name": "IMG_0412.MOV",
+      "role": "capture_video",
+      "bytes": 13230,
+      "sha256": "9b8f1649d3fa907fd32fce946739e048f29ee0bbad9d11b480507504a923cc06",
+      "present": true,
+      "metadata": {
+        "container": "mov",
+        "codec": "h264",
+        "width": 32,
+        "height": 18,
+        "fps": 30,
+        "duration_s": 15.0,
+        "rotation_deg": -90,
+        "creation_times": [
+          {
+            "source": "quicktime_creation_time",
+            "raw": "2026-12-07T13:03:21.000000Z"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,166 @@
+{
+  "description": "Valid variants for contract v1.2: each copies a valid example ('base'), applies 'ops' (same operations as invalid/cases.json) and must pass with no errors and exactly 'expect_warnings'. Materialise with: python contracts/examples/materialize_invalid.py OUT_DIR --variants --check",
+  "bases": {
+    "iphone": "valid/sessions/es-sapobla/20261205_iph13mini_001",
+    "s23": "valid/sessions/se-malmo/20261206_s23_001",
+    "video": "valid/sessions/zz-misc/20261207_iph13mini_001"
+  },
+  "cases": [
+    {
+      "id": "V01_video_export_copy",
+      "base": "video",
+      "what": "export copy for the cloud (recon.io.export): raw/ keeps only raw_manifest.json, entries still present=true (Mac copy)",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "delete",
+          "file": "raw/20261207_iph13mini_track.gpx"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V02_video_purged_on_mac",
+      "base": "video",
+      "what": "Mac copy after purge-raw (7 days after the blur check): video deleted, entry present=false + purged_utc, GPX kept",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/present",
+          "value": false
+        },
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/purged_utc",
+          "value": "2026-12-15T03:00:00Z"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V03_iphone_export_copy",
+      "base": "iphone",
+      "what": "D1-N export copy: NeRFCapture zip and GPX left out, manifest only",
+      "ops": [
+        {
+          "op": "delete",
+          "file": "raw/261205111503.zip"
+        },
+        {
+          "op": "delete",
+          "file": "raw/20261205_iph13mini_track.gpx"
+        }
+      ],
+      "expect_warnings": [
+        "W_APP_VERSION"
+      ]
+    },
+    {
+      "id": "V04_v1_1_video_export_copy",
+      "base": "video",
+      "what": "1.1.0 session as T-002 writes it today, exported: the manifest covers the missing video (relaxation applies to every 1.x)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "schema_version",
+          "value": "1.1.0"
+        },
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "manifest_version",
+          "value": "0.1.0"
+        },
+        {
+          "op": "delete",
+          "file": "raw/IMG_0412.MOV"
+        },
+        {
+          "op": "delete",
+          "file": "raw/20261207_iph13mini_track.gpx"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V05_v1_1_without_manifest_or_blur",
+      "base": "video",
+      "what": "1.1.0 session with its originals and no manifest / blur report: 1.2 requirements do not apply",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "schema_version",
+          "value": "1.1.0"
+        },
+        {
+          "op": "meta_delete",
+          "path": "privacy"
+        },
+        {
+          "op": "delete",
+          "file": "raw/raw_manifest.json"
+        },
+        {
+          "op": "delete",
+          "file": "privacy/blur_report.json"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V06_v1_1_area_slug_repeats_region",
+      "base": "video",
+      "what": "1.1.0 session with area_id zz-misc-zz-misc-lund stays valid (the slug rule is new in 1.2)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "schema_version",
+          "value": "1.1.0"
+        },
+        {
+          "op": "meta_set",
+          "path": "area_id",
+          "value": "zz-misc-zz-misc-lund"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V07_tz_same_offset",
+      "base": "s23",
+      "what": "se-malmo session recorded with Europe/Copenhagen: same UTC offset, no warning",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "time/timezone",
+          "value": "Europe/Copenhagen"
+        }
+      ],
+      "expect_warnings": []
+    },
+    {
+      "id": "V08_tz_other_offset_warns",
+      "base": "s23",
+      "what": "se-malmo session recorded with Europe/London (memo tz= typo): valid but W_TZ_REGION (T-002 CR-5 2)",
+      "ops": [
+        {
+          "op": "meta_set",
+          "path": "time/timezone",
+          "value": "Europe/London"
+        }
+      ],
+      "expect_warnings": [
+        "W_TZ_REGION"
+      ]
+    }
+  ]
+}

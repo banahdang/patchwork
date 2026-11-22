@@ -25,10 +25,10 @@ from datetime import datetime
 from pathlib import Path
 
 try:
-    from contracts.validate import META_SCHEMA, REGIONS, Report, _tz_known
+    from contracts.validate import META_SCHEMA, REGIONS, Report, _tz_known, region_prefix
 except ImportError:  # run as a script: python contracts/inbox.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from contracts.validate import META_SCHEMA, REGIONS, Report, _tz_known
+    from contracts.validate import META_SCHEMA, REGIONS, Report, _tz_known, region_prefix
 
 DAY_DIR_RE = re.compile(r"^(?P<date>[0-9]{8})_(?P<device>[a-z0-9][a-z0-9-]{1,23})$")
 KNOWN_DEVICES = {"iph13mini": "ios", "s23": "android"}
@@ -103,6 +103,15 @@ def parse_memo_line(line: str) -> tuple[dict[str, str], list[tuple[str, str]]]:
             issues.append(("E_INBOX_MEMO", f"region={region} needs area=<free slug> (e.g. area=lund)"))
         if fields.get("area") and PATTERNS["area"].match(fields["area"]) and not AREA_ID_RE.match(f"{region}-{fields['area'].lower()}"):
             issues.append(("E_INBOX_MEMO", f"area_id {region}-{fields['area'].lower()} is not valid"))
+    area = fields.get("area")
+    hit = region_prefix(area) if area else None
+    if hit:  # T-007 CR-T007-8: every region, error (a warning would pass unnoticed)
+        place = area[len(hit) + 1 :].lower()
+        fix = f"area={place} - the converter adds the region ({region or hit}-{place})" if place else "area=<place> (e.g. area=lund)"
+        issues.append((
+            "E_INBOX_MEMO",
+            f"area={area} starts with the region id {hit!r}. 장소 이름만 쓰세요 (write the place name only): {fix}",
+        ))
     if fields.get("tz") and not _tz_known(fields["tz"]):
         issues.append(("E_INBOX_MEMO", f"tz={fields['tz']} is not an IANA time zone"))
     return fields, issues

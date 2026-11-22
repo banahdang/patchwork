@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "session_id": "20261205_iph13mini_001",
   "session_uuid": "0aded2bd-6e45-5f50-aa95-14113dc12c2d",
   "region_id": "es-sapobla",
@@ -91,5 +91,10 @@
     "position_unit": "m",
     "time_unit": "s"
   },
-  "notes": "Synthetic contract example (D1-N). Images are 48x36 stand-ins (1/40 of 1920x1440); intrinsics scaled to match."
+  "notes": "Synthetic contract example (D1-N). Images are 48x36 stand-ins (1/40 of 1920x1440); intrinsics scaled to match.",
+  "privacy": {
+    "faces_blurred": true,
+    "plates_blurred": true,
+    "method": "blur before write (HD-12); example: no detections; privacy/blur_report.json"
+  }
 }

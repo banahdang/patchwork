@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "session_id": "20261206_s23_001",
   "session_uuid": "a5f47e59-52fd-54ad-9838-5752e5fcc47c",
   "region_id": "se-malmo",
@@ -90,5 +90,10 @@
     "position_unit": "m",
     "time_unit": "s"
   },
-  "notes": "Synthetic contract example of the T-005 spike export (D2). Images are 36x64 stand-ins (1/30 of 1080x1920)."
+  "notes": "Synthetic contract example of the T-005 spike export (D2). Images are 36x64 stand-ins (1/30 of 1080x1920).",
+  "privacy": {
+    "faces_blurred": true,
+    "plates_blurred": true,
+    "method": "blur before write (HD-12); example: no detections; privacy/blur_report.json"
+  }
 }

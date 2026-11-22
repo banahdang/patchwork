@@ -49,6 +49,38 @@ def test_bad_lines(line, fragment):
         assert any(fragment in m for m in errors), errors
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        GOOD.replace("area=Lund", "area=zz-misc-lund"),
+        GOOD.replace("area=Lund", "area=ZZ-MISC-Lund"),
+        GOOD.replace("area=Lund", "area=zz-misc"),
+        GOOD.replace("region=zz-misc area=Lund", "region=es-sapobla area=es-sapobla-centre"),
+        GOOD.replace("region=zz-misc area=Lund", "region=kr-seoul area=kr-seoul-jongno"),
+        GOOD.replace("area=Lund", "area=se-malmo-hamn"),  # another region's id is wrong too
+    ],
+)
+def test_area_with_region_prefix_is_an_error_in_every_region(line):
+    """T-007 CR-T007-8: area= takes the place name only; error (not warning), all regions."""
+    fields, issues = ib.parse_memo_line(line)
+    errors = [m for c, m in issues if c == "E_INBOX_MEMO"]
+    assert len(errors) == 1 and "장소 이름만 쓰세요" in errors[0], issues
+
+
+@pytest.mark.parametrize("area", ["lund", "old-town", "se-lund", "misc-lund", "Jongno"])
+def test_area_place_names_are_fine(area):
+    _, issues = ib.parse_memo_line(GOOD.replace("area=Lund", f"area={area}"))
+    assert issues == []
+
+
+def test_area_prefix_fails_the_day_folder(tmp_path):
+    d = _copy_day(tmp_path)
+    memo = d / "memo.txt"
+    memo.write_text(memo.read_text(encoding="utf-8").replace("area=lund", "area=zz-misc-lund"), encoding="utf-8")
+    rep = ib.validate_inbox_day(d)
+    assert rep.error_codes == {"E_INBOX_MEMO"} and "area=lund" in rep.errors[0].message
+
+
 def test_seq_is_ignored_with_warning():
     _, issues = ib.parse_memo_line(GOOD.replace("len=15", "seq=004 len=15"))
     assert ("W_INBOX_IGNORED_KEY", "seq=004 ignored: the converter assigns it") in issues

@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patchwork:contracts:raw-manifest:1",
+  "title": "PATCHWORK raw/raw_manifest.json (session contract 1.2)",
+  "description": "Record of every original file received into a session's raw/ folder (HUB HD-12). Written by the converter when the session is created. The media may later leave raw/: export copies for the cloud never contain them, and purge-raw deletes them on the Mac 7 days after the blur was confirmed. The manifest stays, so size, SHA-256 and metadata of the originals remain provable. Only 'present' and 'purged_utc' of an entry may change after creation. Cross-file rules (session_id, files on disk vs entries, size/SHA-256 of files still present, capture.video.file covered) are enforced by contracts/validate.py. See docs/adr/0001-session-format.md 3.12.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest_version", "session_id", "created_utc", "files"],
+  "properties": {
+    "manifest_version": {
+      "description": "Format version of this manifest (semver). Contract format 1.0.0; the T-002 draft 0.1.0 has the same fields and is accepted.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "session_id": {
+      "description": "Must equal meta.json session_id (written after any seq renumbering).",
+      "type": "string",
+      "pattern": "^[0-9]{8}_[a-z0-9][a-z0-9-]{1,23}_[0-9]{3}$"
+    },
+    "created_utc": {"$ref": "#/$defs/utc"},
+    "converter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 80},
+        "version": {"type": "string", "minLength": 1, "maxLength": 40}
+      }
+    },
+    "files": {
+      "description": "One entry per original file in raw/ (flat folder, the manifest itself excluded). Names are unique.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/entry"}
+    },
+    "notes": {"type": "string", "maxLength": 2000}
+  },
+  "$defs": {
+    "utc": {
+      "description": "RFC 3339 / ISO 8601 timestamp in UTC with a literal 'Z' (no offsets).",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$"
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "role", "bytes", "sha256", "present", "metadata"],
+      "properties": {
+        "name": {
+          "description": "File name inside raw/ exactly as received (capture.video.file = 'raw/' + name).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[^/\\\\]+$",
+          "not": {"const": "raw_manifest.json"}
+        },
+        "role": {
+          "description": "capture_* = the capture media (purged after 7 days); gpx_day_track = the day GPX; other = anything else.",
+          "enum": ["capture_video", "capture_nerfcapture_zip", "capture_spike_zip", "gpx_day_track", "other"]
+        },
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"description": "Lower-case hex SHA-256 of the original bytes.", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "present": {
+          "description": "Whether the file is still kept in raw/ of the master copy on the Mac. false after purge-raw (then purged_utc is required). Export copies never contain the media, whatever this says.",
+          "type": "boolean"
+        },
+        "purged_utc": {"$ref": "#/$defs/utc"},
+        "metadata": {
+          "description": "Small summary read from the file before it can leave (e.g. ffprobe values of a video, entry counts of a zip, time range of a GPX). Free form.",
+          "type": "object"
+        }
+      },
+      "if": {"properties": {"present": {"const": false}}, "required": ["present"]},
+      "then": {"required": ["purged_utc"]}
+    }
+  }
+}

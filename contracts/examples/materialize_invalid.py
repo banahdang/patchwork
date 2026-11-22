@@ -2,11 +2,15 @@
 """Build the rejection examples of contracts/examples/invalid/cases.json as real folders.
 
     python contracts/examples/materialize_invalid.py OUT_DIR [--check]
+    python contracts/examples/materialize_invalid.py OUT_DIR --variants [--check]
 
 Each case becomes OUT_DIR/{case_id}/sessions/{region}/{session}/ so the
 layout checks behave exactly as in the real data store. With --check the
 validator is run on every case and the script fails unless each case is
-rejected with its expected error code.
+rejected with its expected error code. With --variants the valid variants of
+contracts/examples/valid_variants.json are built instead (export copy, purged
+raw/, 1.1.0 compatibility); --check then requires no errors and exactly the
+expected warnings.
 """
 
 from __future__ import annotations
@@ -22,10 +26,15 @@ from typing import Any
 
 EXAMPLES = Path(__file__).resolve().parent
 CASES_FILE = EXAMPLES / "invalid" / "cases.json"
+VARIANTS_FILE = EXAMPLES / "valid_variants.json"
 
 
 def load_cases() -> dict:
     return json.loads(CASES_FILE.read_text(encoding="utf-8"))
+
+
+def load_variants() -> dict:
+    return json.loads(VARIANTS_FILE.read_text(encoding="utf-8"))
 
 
 def _walk(obj: Any, path: str):
@@ -137,8 +146,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("out_dir")
     ap.add_argument("--check", action="store_true", help="run the validator and require the expected codes")
+    ap.add_argument("--variants", action="store_true", help="build the valid variants (valid_variants.json) instead of the rejection cases")
     args = ap.parse_args(argv)
-    spec = load_cases()
+    spec = load_variants() if args.variants else load_cases()
     failures = 0
     if args.check:
         sys.path.insert(0, str(EXAMPLES.parents[1]))
@@ -146,7 +156,13 @@ def main(argv=None) -> int:
     for case in spec["cases"]:
         path = materialize(case, Path(args.out_dir), spec)
         line = f"{case['id']:34s} -> {path}"
-        if args.check:
+        if args.check and args.variants:
+            rep = validate_session(path)
+            warns = sorted(i.code for i in rep.warnings)
+            hit = rep.ok and warns == sorted(case["expect_warnings"])
+            failures += not hit
+            line = f"{'VALID   ' if hit else 'WRONG   '} {case['id']:34s} errors {sorted(rep.error_codes)} warnings {warns}"
+        elif args.check:
             rep = validate_session(path)
             hit = case["expect"] in rep.error_codes
             failures += not hit

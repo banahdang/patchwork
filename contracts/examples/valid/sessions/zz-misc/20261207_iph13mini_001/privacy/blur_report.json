@@ -1,0 +1,193 @@
+{
+  "report_version": "1.0.0",
+  "backend": {
+    "name": "example-none",
+    "models": [],
+    "note": "Contract example: synthetic stand-in frames have no faces or plates. Real reports come from recon (T-002)."
+  },
+  "frames_total": 30,
+  "frames_processed": 30,
+  "frames_with_detections": 0,
+  "per_frame": [
+    {
+      "frame_id": 0,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 1,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 2,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 3,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 4,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 5,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 6,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 7,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 8,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 9,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 10,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 11,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 12,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 13,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 14,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 15,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 16,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 17,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 18,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 19,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 20,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 21,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 22,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 23,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 24,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 25,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 26,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 27,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 28,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    },
+    {
+      "frame_id": 29,
+      "face": 0,
+      "license_plate": 0,
+      "boxes": []
+    }
+  ]
+}

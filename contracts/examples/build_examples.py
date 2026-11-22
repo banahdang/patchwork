@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the valid example sessions and _inbox examples of contract v1.1 (deterministic text files).
+"""Regenerate the valid example sessions and _inbox examples of contract v1.2 (deterministic text files).
 
     python contracts/examples/build_examples.py [OUT_EXAMPLES_DIR]
 
@@ -21,6 +21,13 @@ Writes OUT/valid/sessions/... and OUT/inbox/... (default: this folder).
 * inbox/20261205_iph13mini/, inbox/20261207_iph13mini/
     What the phone owner drops into _inbox/ for the two iPhone sessions
     (contracts/inbox.md).
+
+Contract 1.2 (HD-12): every session has privacy/blur_report.json and
+meta.privacy (the stand-in frames contain no faces or plates, so the report
+lists zero detections), and every session with originals has
+raw/raw_manifest.json (size, SHA-256, metadata of each file in raw/).
+Exported / purged variants of the D1-V session are built from it by
+contracts/examples/valid_variants.json.
 
 Images and the video are tiny synthetic stand-ins; sizes in meta/intrinsics
 match the stand-ins. Needs numpy and Pillow; ffmpeg is used for the stand-in
@@ -50,7 +57,7 @@ sys.path.insert(0, str(REPO))
 from contracts import conventions as cv  # noqa: E402
 
 EXAMPLES = Path(__file__).resolve().parent
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 POSES_HEADER = "frame_id,t_device,tx,ty,tz,qx,qy,qz,qw"
 CONSENT = {
     "status": "granted",
@@ -141,6 +148,44 @@ def gps_csv_from_points(points, start_u: float, end_u: float, margin_s: float = 
         if start_u - margin_s <= u <= end_u + margin_s:
             lines.append(f"{u:.3f},{lat:.7f},{lon:.7f},{ele:.1f},,,,")
     return "\n".join(lines) + "\n"
+
+
+def sha256_bytes(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_raw_manifest(d: Path, sid: str, roles: dict, metadata: dict, created_utc: str) -> None:
+    """raw/raw_manifest.json as the converter writes it (contracts/raw_manifest.schema.json)."""
+    files = []
+    for f in sorted((d / "raw").iterdir()):
+        if f.name == "raw_manifest.json":
+            continue
+        data = f.read_bytes()
+        files.append({"name": f.name, "role": roles[f.name], "bytes": len(data), "sha256": sha256_bytes(data),
+                      "present": True, "metadata": metadata.get(f.name, {})})
+    write_json(d / "raw" / "raw_manifest.json", {
+        "manifest_version": "1.0.0", "session_id": sid, "created_utc": created_utc,
+        "converter": {"name": "recon.io.ingest", "version": "0.0.0-example"}, "files": files,
+    })
+
+
+def write_blur(d: Path, meta: dict, frame_ids: list[int]) -> None:
+    """privacy/blur_report.json + meta.privacy (contracts/blur_report.schema.json). No detections in stand-ins."""
+    write_json(d / "privacy" / "blur_report.json", {
+        "report_version": "1.0.0",
+        "backend": {"name": "example-none", "models": [],
+                    "note": "Contract example: synthetic stand-in frames have no faces or plates. Real reports come from recon (T-002)."},
+        "frames_total": len(frame_ids), "frames_processed": len(frame_ids), "frames_with_detections": 0,
+        "per_frame": [{"frame_id": i, "face": 0, "license_plate": 0, "boxes": []} for i in frame_ids],
+    })
+    meta["privacy"] = {"faces_blurred": True, "plates_blurred": True,
+                       "method": "blur before write (HD-12); example: no detections; privacy/blur_report.json"}
+
+
+def gpx_metadata(points, creator: str) -> dict:
+    return {"creator": creator, "trkpt": len(points), "first_utc": points[0][0].timestamp(), "last_utc": points[-1][0].timestamp()}
 
 
 def fresh(d: Path) -> Path:
@@ -295,7 +340,12 @@ def build_iphone(sessions: Path, inbox: Path) -> Path:
         "pose_convention": dict(cv.POSE_CONVENTION),
         "notes": "Synthetic contract example (D1-N). Images are 48x36 stand-ins (1/40 of 1920x1440); intrinsics scaled to match.",
     }
+    write_blur(d, meta, [r[0] for r in rows])
     write_json(d / "meta.json", meta)
+    write_raw_manifest(d, sid, {f"{project}.zip": "capture_nerfcapture_zip", "20261205_iph13mini_track.gpx": "gpx_day_track"}, {
+        f"{project}.zip": {"entries": len(names), "images": len(entry_times), "transforms_json": True},
+        "20261205_iph13mini_track.gpx": gpx_metadata(pts, "Open GPX Tracker (example)"),
+    }, "2026-12-05T18:00:00Z")
 
     # ---- what the owner dropped into _inbox ----
     ib = fresh(inbox / "20261205_iph13mini")
@@ -409,6 +459,7 @@ def build_s23(sessions: Path) -> Path:
         "pose_convention": dict(cv.POSE_CONVENTION),
         "notes": "Synthetic contract example of the T-005 spike export (D2). Images are 36x64 stand-ins (1/30 of 1080x1920).",
     }
+    write_blur(d, meta, [r[0] for r in rows])
     write_json(d / "meta.json", meta)
     return d
 
@@ -525,7 +576,13 @@ def build_video(sessions: Path, inbox: Path) -> Path:
         "gps": {"source": "gpx_logger", "app": {"name": "Open GPX Tracker"}, "altitude_reference": "msl_device_unknown"},
         "notes": "Synthetic contract example (D1-V). Video is a 32x18 stand-in (1/60 of 1920x1080) with portrait rotation metadata; frames 18x32 upright.",
     }
+    write_blur(d, meta, list(range(n)))
     write_json(d / "meta.json", meta)
+    write_raw_manifest(d, sid, {video_name: "capture_video", "20261207_iph13mini_track.gpx": "gpx_day_track"}, {
+        video_name: {k: meta["capture"]["video"][k] for k in ("container", "codec", "width", "height", "fps", "duration_s", "rotation_deg")}
+        | {"creation_times": [{"source": "quicktime_creation_time", "raw": creation.strftime("%Y-%m-%dT%H:%M:%S.000000Z")}]},
+        "20261207_iph13mini_track.gpx": gpx_metadata(pts, "Open GPX Tracker (example)"),
+    }, "2026-12-07T15:00:00Z")
 
     ib = fresh(inbox / "20261207_iph13mini")
     shutil.copy2(d / "raw" / video_name, ib / video_name)

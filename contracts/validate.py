@@ -13,14 +13,20 @@ A session folder is ``sessions/{region_id}/{YYYYMMDD}_{device_id}_{seq}/``
   of every frame into the session's UTC window, image size vs intrinsics,
   video rotation of extracted frames, GPS distance from the region,
   optional depth/IMU consistency, derived/sfm_* layout,
+* raw/raw_manifest.json (HD-12): originals that left raw/ (export copy,
+  purge after 7 days) are covered by the manifest; files still in raw/ must
+  match its size and SHA-256,
 * version-dependent rules: 1.0.x sessions stay valid; 1.1 requirements
-  (capture.pose_source, time.timezone for file_mtime) apply from 1.1.
+  (capture.pose_source, time.timezone for file_mtime) apply from 1.1; 1.2
+  requirements (raw manifest, blur report, area slug without a region prefix)
+  apply from 1.2.
 
 Usage::
 
     python contracts/validate.py SESSION_DIR [SESSION_DIR ...]
     python contracts/validate.py --recursive SESSIONS_ROOT
     python contracts/validate.py --json SESSION_DIR
+    python contracts/validate.py --no-raw-hash --recursive SESSIONS_ROOT   # size only, skip SHA-256
 
 Exit status: 0 = every session valid (warnings allowed), 1 = at least one
 error, 2 = usage error.
@@ -39,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
@@ -54,9 +61,9 @@ from jsonschema import Draft202012Validator
 CONTRACT_DIR = Path(__file__).resolve().parent
 
 #: Contract version implemented by this validator.
-CONTRACT_VERSION = "1.1.0"
+CONTRACT_VERSION = "1.2.0"
 SUPPORTED_MAJOR = 1
-SUPPORTED_MINOR = 1
+SUPPORTED_MINOR = 2
 
 
 def _load_json(name: str) -> Any:
@@ -66,11 +73,15 @@ def _load_json(name: str) -> Any:
 
 META_SCHEMA = _load_json("session.schema.json")
 INTRINSICS_SCHEMA = _load_json("intrinsics.schema.json")
+RAW_MANIFEST_SCHEMA = _load_json("raw_manifest.schema.json")
+BLUR_REPORT_SCHEMA = _load_json("blur_report.schema.json")
 FILES_SPEC = _load_json("session.files.json")
 REGIONS = {r["id"]: r for r in _load_json("regions.json")["regions"]}
 
 _META_VALIDATOR = Draft202012Validator(META_SCHEMA)
 _INTR_VALIDATOR = Draft202012Validator(INTRINSICS_SCHEMA)
+_RAW_VALIDATOR = Draft202012Validator(RAW_MANIFEST_SCHEMA)
+_BLUR_VALIDATOR = Draft202012Validator(BLUR_REPORT_SCHEMA)
 
 POSES_HEADER = FILES_SPEC["entries"]["poses.csv"]["header"]
 GPS_HEADER = FILES_SPEC["entries"]["gps.csv"]["header"]
@@ -80,6 +91,9 @@ FRAMES_HEADER = FILES_SPEC["entries"]["frames.csv"]["header"]
 SFM_DIR_RE = re.compile(FILES_SPEC["derived_sfm"]["dir_pattern"])
 INTR_FRAMES_HEADER = FILES_SPEC["entries"]["intrinsics_frames.csv"]["header"]
 KNOWN_ENTRIES = set(FILES_SPEC["entries"].keys())
+RAW_MANIFEST_NAME = FILES_SPEC["entries"]["raw/"]["manifest"]["file"]
+BLUR_REPORT_PATH = "privacy/" + FILES_SPEC["entries"]["privacy/"]["blur_report"]["file"]
+V1_2 = (1, 2, 0)
 
 OUTDOOR_SCENES = {f"S{i}" for i in range(1, 9)}
 INDOOR_SCENES = {f"S{i}" for i in range(9, 13)}
@@ -115,7 +129,7 @@ ERROR_CODES = {
     # cross-field
     "E_FOLDER_NAME": "folder name does not match session_id / start date / device id",
     "E_FOLDER_REGION": "parent folder is not the session's region_id",
-    "E_AREA_ID": "area_id does not belong to region_id",
+    "E_AREA_ID": "area_id does not belong to region_id, or (1.2) its slug repeats a region id",
     "E_TIME_ORDER": "end_utc is not after start_utc",
     "E_ENV_SCENE": "environment (indoor/outdoor) contradicts scene_code",
     "E_CONSENT": "consent status does not allow storing this session",
@@ -137,7 +151,11 @@ ERROR_CODES = {
     "E_IMAGE_FORMAT": "image file unreadable or wrong format",
     "E_FRAMES": "frames.csv missing or malformed, or frame times outside the video",
     "E_VIDEO": "capture.video file missing, not MP4/QuickTime, or frames not upright",
-    "E_DERIVED_SFM": "derived/sfm_* folder does not follow the SfM output rule",
+    "E_DERIVED_SFM": "derived/sfm_* folder does not follow the SfM output rule (layout, sfm_meta.json, frame counts)",
+    # raw originals and privacy (HD-12, contract 1.2)
+    "E_RAW_MANIFEST": "raw/raw_manifest.json missing (1.2), malformed, or inconsistent with raw/",
+    "E_RAW_HASH": "a file in raw/ differs from its raw_manifest.json entry (size or SHA-256)",
+    "E_PRIVACY_BLUR": "(1.2) meta.privacy does not say faces and plates are blurred, or privacy/blur_report.json is missing or does not cover every frame",
     # intrinsics
     "E_INTRINSICS_SCHEMA": "intrinsics.json does not match its schema",
     "E_INTRINSICS_IMAGE": "image size differs from intrinsics width/height",
@@ -171,6 +189,7 @@ ERROR_CODES = {
     "W_UNDECLARED_MODALITY": "depth/imu/gps data present but not declared in meta.json",
     "W_GPS_REGION": "GPS position outside the region's usual capture radius",
     "W_GPS_TIME": "no GPS fix within the session window",
+    "W_TZ_REGION": "time.timezone has a different UTC offset than the pilot region's time zone",
     "W_PRIVACY_DEFAULT": "home scene (S9) marked public; default is private",
     "W_IMU_TIME": "imu.csv timestamps outside the frame time range",
 }
@@ -487,6 +506,22 @@ def _check_layout(session_dir: Path, meta: dict, rep: Report, check_parent: bool
     area = meta.get("area_id")
     if area is not None and (not area.startswith(meta["region_id"] + "-") or len(area) <= len(meta["region_id"]) + 1):
         rep.error("E_AREA_ID", f"area_id {area!r} must start with {meta['region_id'] + '-'!r}", "meta.json")
+    elif area is not None and (_version(meta) or (1, 0, 0)) >= V1_2:
+        slug = area[len(meta["region_id"]) + 1 :]
+        hit = region_prefix(slug)
+        if hit:
+            rep.error(
+                "E_AREA_ID",
+                f"area_id {area!r}: the slug {slug!r} repeats the region id {hit!r}; "
+                f"the converter adds the region, write the place name only (e.g. {meta['region_id']}-lund)",
+                "meta.json",
+            )
+
+
+def region_prefix(slug: str) -> str | None:
+    """The region id that a free area slug wrongly starts with (memo area=zz-misc-lund), else None."""
+    low = slug.lower()
+    return next((r for r in sorted(REGIONS, key=len, reverse=True) if low == r or low.startswith(r + "-")), None)
 
 
 def _check_semantics(meta: dict, rep: Report) -> None:
@@ -535,6 +570,32 @@ def _check_semantics(meta: dict, rep: Report) -> None:
     region = REGIONS.get(meta["region_id"], {})
     if region.get("timezone") is None and "timezone" not in meta["time"]:
         rep.error("E_SCHEMA_REQUIRED", f"time: 'timezone' is required for region {meta['region_id']}", "meta.json")
+    tz, rtz = meta["time"].get("timezone"), region.get("timezone")
+    if tz and rtz and tz != rtz:
+        offs = _utc_offsets(meta["time"]["start_utc"], tz, rtz)
+        if offs and offs[0] != offs[1]:
+            rep.warn(
+                "W_TZ_REGION",
+                f"time.timezone {tz} (UTC{offs[0]}) differs from {meta['region_id']}'s {rtz} (UTC{offs[1]}) at start_utc; "
+                f"local zip/container times would be shifted (wrong tz= in the memo?)",
+                "meta.json",
+            )
+
+
+def _utc_offsets(start_utc: str, *zones: str) -> list[str] | None:
+    """UTC offsets ('+01:00') of the zones at start_utc, or None if they cannot be computed here."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        at = parse_utc(start_utc)
+        out = []
+        for z in zones:
+            off = at.astimezone(ZoneInfo(z)).utcoffset()
+            mins = int(off.total_seconds() // 60)
+            out.append(f"{'+' if mins >= 0 else '-'}{abs(mins) // 60:02d}:{abs(mins) % 60:02d}")
+        return out
+    except Exception:  # no tz database, unknown zone (reported elsewhere), bad timestamp
+        return None
 
 
 def _check_clock(meta: dict, window: tuple[float, float] | None, rep: Report) -> ClockMap | None:
@@ -705,13 +766,21 @@ def _check_frames_csv(session_dir: Path, rep: Report) -> list[tuple[int, float]]
     return frames
 
 
-def _check_video(session_dir: Path, meta: dict, frames, window, cmap, rep: Report) -> None:
+def _check_video(session_dir: Path, meta: dict, frames, window, cmap, rep: Report, manifest: dict[str, dict] | None = None) -> None:
     v = meta["capture"].get("video")
     if v is None:
         return
     f = session_dir / v["file"]
     if not f.is_file():
-        rep.error("E_MISSING_FILE", f"capture.video.file {v['file']} is missing (keep the original video in raw/)", v["file"])
+        name = v["file"].split("/", 1)[1] if v["file"].startswith("raw/") else None
+        if manifest is None or name not in manifest:
+            rep.error(
+                "E_MISSING_FILE",
+                f"capture.video.file {v['file']} is missing and raw/{RAW_MANIFEST_NAME} does not list it "
+                f"(keep the original in raw/ until purge; after export/purge the manifest must record it, HD-12)",
+                v["file"],
+            )
+        # else: exported copy or purged on the Mac - the manifest keeps size, SHA-256 and metadata (contract 1.2, CR-1)
     else:
         with open(f, "rb") as fh:
             head = fh.read(12)
@@ -977,6 +1046,106 @@ def _check_gps(session_dir: Path, meta: dict, window, rep: Report) -> None:
             rep.warn("W_GPS_TIME", "no GPS fix within 5 min of the session window", "gps.csv")
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_raw(session_dir: Path, meta: dict, rep: Report, check_hash: bool = True) -> dict[str, dict] | None:
+    """raw/ against raw/raw_manifest.json (HD-12). Returns {name: entry} of a schema-valid manifest, else None.
+
+    Originals may be absent (export copy, or purged on the Mac); originals still in raw/ must be listed,
+    not marked purged, and match the recorded size and SHA-256.
+    """
+    raw = session_dir / "raw"
+    label = f"raw/{RAW_MANIFEST_NAME}"
+    mp = raw / RAW_MANIFEST_NAME
+    on_disk = (
+        sorted(p for p in raw.iterdir() if p.is_file() and p.name != RAW_MANIFEST_NAME and not p.name.startswith("."))
+        if raw.is_dir()
+        else []
+    )
+    if not mp.is_file():
+        if (_version(meta) or (1, 0, 0)) >= V1_2 and (raw.is_dir() or "video" in meta["capture"]):
+            rep.error(
+                "E_RAW_MANIFEST",
+                f"{label} is required from schema 1.2 when the session has a raw/ folder or a video "
+                f"(name, role, bytes, sha256, present, metadata; HD-12)",
+                label,
+            )
+        return None
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        rep.error("E_RAW_MANIFEST", f"not valid JSON ({exc})", label)
+        return None
+    errs = sorted(_RAW_VALIDATOR.iter_errors(man), key=lambda e: list(map(str, e.absolute_path)))
+    for err in errs:
+        loc = "/".join(str(x) for x in err.absolute_path) or "(root)"
+        rep.error("E_RAW_MANIFEST", f"{loc}: {err.message}", label)
+    if errs:
+        return None
+    if man["session_id"] != meta["session_id"]:
+        rep.error("E_RAW_MANIFEST", f"session_id {man['session_id']!r} != meta.session_id {meta['session_id']!r}", label)
+    entries: dict[str, dict] = {}
+    for e in man["files"]:
+        if e["name"] in entries:
+            rep.error("E_RAW_MANIFEST", f"{e['name']} is listed twice", label)
+        entries[e["name"]] = e
+    for p in on_disk:
+        e = entries.get(p.name)
+        where = f"raw/{p.name}"
+        if e is None:
+            rep.error("E_RAW_MANIFEST", f"{where} is in raw/ but not in {RAW_MANIFEST_NAME} (it could leave without a record)", label)
+            continue
+        if not e["present"]:
+            rep.error("E_RAW_MANIFEST", f"{where} is marked purged ({e.get('purged_utc')}) but is still in raw/", label)
+        size = p.stat().st_size
+        if size != e["bytes"]:
+            rep.error("E_RAW_HASH", f"{where} has {size} bytes, manifest says {e['bytes']}", where)
+        elif check_hash and _sha256(p) != e["sha256"]:
+            rep.error("E_RAW_HASH", f"{where} SHA-256 differs from the manifest (file replaced or corrupted?)", where)
+    return entries
+
+
+def _check_privacy(session_dir: Path, meta: dict, frames, rep: Report) -> None:
+    """From 1.2: frames are blurred before they are written (HD-12, T-002 CR-3) and the blur is recorded."""
+    if (_version(meta) or (1, 0, 0)) < V1_2:
+        return
+    pv = meta.get("privacy") or {}
+    if pv.get("faces_blurred") is not True or pv.get("plates_blurred") is not True:
+        rep.error(
+            "E_PRIVACY_BLUR",
+            "from schema 1.2 meta.privacy.faces_blurred and plates_blurred must be true (blur before writing, HD-12)",
+            "meta.json",
+        )
+    p = session_dir / BLUR_REPORT_PATH
+    if not p.is_file():
+        rep.error("E_PRIVACY_BLUR", f"{BLUR_REPORT_PATH} is required from schema 1.2", BLUR_REPORT_PATH)
+        return
+    try:
+        br = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        rep.error("E_PRIVACY_BLUR", f"not valid JSON ({exc})", BLUR_REPORT_PATH)
+        return
+    errs = list(_BLUR_VALIDATOR.iter_errors(br))
+    for err in errs:
+        loc = "/".join(str(x) for x in err.absolute_path) or "(root)"
+        rep.error("E_PRIVACY_BLUR", f"{loc}: {err.message}", BLUR_REPORT_PATH)
+    if errs:
+        return
+    n = meta["capture"]["rgb"]["count"]
+    if br["frames_processed"] != n:
+        rep.error("E_PRIVACY_BLUR", f"frames_processed={br['frames_processed']} but capture.rgb.count={n}", BLUR_REPORT_PATH)
+    covered = {r["frame_id"] for r in br["per_frame"]}
+    missing = [fid for fid, _ in frames if fid not in covered]
+    if missing:
+        rep.error("E_PRIVACY_BLUR", f"{len(missing)} frame(s) not in per_frame, e.g. frame {missing[0]}", BLUR_REPORT_PATH)
+
+
 def _check_derived_sfm(session_dir: Path, frame_ids: set[int], rep: Report) -> None:
     droot = session_dir / "derived"
     if not droot.is_dir():
@@ -989,6 +1158,10 @@ def _check_derived_sfm(session_dir: Path, frame_ids: set[int], rep: Report) -> N
             rep.error("E_DERIVED_SFM", f"{label}: name must be sfm_{{tool}}_{{tool_version}}", label)
             continue
         mp = d / "sfm_meta.json"
+
+        def count(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
         try:
             sm = json.loads(mp.read_text(encoding="utf-8"))
             wf = sm["world_frame"]
@@ -997,12 +1170,19 @@ def _check_derived_sfm(session_dir: Path, frame_ids: set[int], rep: Report) -> N
                 and isinstance(sm["tool_version"], str)
                 and isinstance(wf["gravity_aligned"], bool)
                 and wf["scale"] in ("metric", "arbitrary")
+                and count(sm["frames_input"])
+                and count(sm["frames_registered"])
             )
             parse_utc(sm["created_utc"])
         except (OSError, ValueError, KeyError, TypeError):
             ok = False
         if not ok:
-            rep.error("E_DERIVED_SFM", f"{label}/sfm_meta.json missing or lacks tool, tool_version, created_utc, world_frame{{gravity_aligned, scale}}", label)
+            rep.error(
+                "E_DERIVED_SFM",
+                f"{label}/sfm_meta.json missing or lacks tool, tool_version, created_utc, "
+                f"frames_input, frames_registered (integers >= 0), world_frame{{gravity_aligned, scale}}",
+                label,
+            )
         sub = Report(rep.path)
         frames = _check_poses(session_dir, None, sub, csv_path=d / "poses.csv")
         for i in sub.errors:
@@ -1010,6 +1190,14 @@ def _check_derived_sfm(session_dir: Path, frame_ids: set[int], rep: Report) -> N
         unknown = [fid for fid, _ in frames if fid not in frame_ids]
         if unknown:
             rep.error("E_DERIVED_SFM", f"{label}/poses.csv: frame_id {unknown[0]} is not a frame of this session", label)
+        if ok:  # QA T-001 F-2: counts must agree with the files
+            n_in, n_reg = sm["frames_input"], sm["frames_registered"]
+            if frames and not sub.errors and n_reg != len(frames):
+                rep.error("E_DERIVED_SFM", f"{label}/sfm_meta.json: frames_registered={n_reg} but poses.csv has {len(frames)} rows", label)
+            if n_reg > n_in:
+                rep.error("E_DERIVED_SFM", f"{label}/sfm_meta.json: frames_registered={n_reg} > frames_input={n_in}", label)
+            if frame_ids and n_in > len(frame_ids):
+                rep.error("E_DERIVED_SFM", f"{label}/sfm_meta.json: frames_input={n_in} > {len(frame_ids)} frames in this session", label)
 
 
 def _check_unknown_entries(session_dir: Path, rep: Report) -> None:
@@ -1024,8 +1212,12 @@ def _check_unknown_entries(session_dir: Path, rep: Report) -> None:
 # --------------------------------------------------------------------------
 
 
-def validate_session(session_dir: str | Path, *, check_parent: bool = True) -> Report:
-    """Validate one session folder. ``check_parent`` enforces sessions/{region_id}/."""
+def validate_session(session_dir: str | Path, *, check_parent: bool = True, check_raw_hash: bool = True) -> Report:
+    """Validate one session folder. ``check_parent`` enforces sessions/{region_id}/.
+
+    ``check_raw_hash=False`` compares only the size of originals still in raw/ with raw_manifest.json
+    (SHA-256 of a long video takes seconds; use it for quick sweeps of the whole store).
+    """
     session_dir = Path(session_dir)
     rep = Report(str(session_dir))
     if not session_dir.is_dir():
@@ -1072,7 +1264,9 @@ def validate_session(session_dir: str | Path, *, check_parent: bool = True) -> R
         if meta_ok:
             _check_frames_vs_meta(frames, meta, window, cmap, rep, "poses.csv" if device_poses else "frames.csv")
     if meta_ok:
-        _check_video(session_dir, meta, frames, window, cmap, rep)
+        manifest = _check_raw(session_dir, meta, rep, check_hash=check_raw_hash)
+        _check_video(session_dir, meta, frames, window, cmap, rep, manifest)
+        _check_privacy(session_dir, meta, frames, rep)
         _check_depth(session_dir, meta, frames, rep)
         _check_imu(session_dir, meta, frames, rep)
         _check_gps(session_dir, meta, window, rep)
@@ -1110,6 +1304,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="print a JSON report")
     ap.add_argument("--no-parent-check", action="store_true", help="do not require the parent folder to be the region id")
     ap.add_argument("--quiet", action="store_true", help="hide warnings")
+    ap.add_argument("--no-raw-hash", action="store_true", help="check only the size of originals in raw/ against raw_manifest.json, not SHA-256")
     ap.add_argument("--list-codes", action="store_true", help="print error/warning codes and exit")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
@@ -1125,7 +1320,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         print("error: give at least one session folder or --recursive ROOT", file=sys.stderr)
         return 2
 
-    reports = [validate_session(t, check_parent=not args.no_parent_check) for t in targets]
+    reports = [validate_session(t, check_parent=not args.no_parent_check, check_raw_hash=not args.no_raw_hash) for t in targets]
     if args.json:
         print(json.dumps([r.to_dict() for r in reports], indent=2, ensure_ascii=False))
     else:

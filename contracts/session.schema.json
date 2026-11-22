@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:patchwork:contracts:session-meta:1",
-  "title": "PATCHWORK session meta.json (contract v1, current minor 1.1)",
-  "description": "Metadata for one capture session folder: sessions/{region_id}/{YYYYMMDD}_{device}_{seq}/meta.json. See docs/adr/0001-session-format.md. Cross-field and version-dependent rules (folder name, scene/environment, pose_source consistency, clock range, consent, GPS region, 1.1-only requirements) are enforced by contracts/validate.py.",
+  "title": "PATCHWORK session meta.json (contract v1, current minor 1.2)",
+  "description": "Metadata for one capture session folder: sessions/{region_id}/{YYYYMMDD}_{device}_{seq}/meta.json. See docs/adr/0001-session-format.md. Cross-field and version-dependent rules (folder name, scene/environment, pose_source consistency, clock range, consent, GPS region, 1.1-only and 1.2-only requirements, raw/raw_manifest.json, privacy/blur_report.json) are enforced by contracts/validate.py.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -48,7 +48,7 @@
       ]
     },
     "area_id": {
-      "description": "Sub-area: '{region_id}-{free slug}', slug = lowercase a-z, 0-9 and hyphens chosen freely (e.g. kr-seoul-jongno, zz-misc-lund). Required for zz-misc.",
+      "description": "Sub-area: '{region_id}-{free slug}', slug = lowercase a-z, 0-9 and hyphens chosen freely (e.g. kr-seoul-jongno, zz-misc-lund). Required for zz-misc. From 1.2 the slug must not start with a region id (zz-misc-zz-misc-lund is rejected: memo area= takes the place name only).",
       "type": "string",
       "maxLength": 64,
       "pattern": "^[a-z]{2}-[a-z0-9]+(-[a-z0-9]+)+$"
@@ -337,7 +337,7 @@
       ],
       "properties": {
         "pose_source": {
-          "description": "Where the session's camera poses come from. arkit/arcore: device tracking, root poses.csv. sfm: no device poses; reference poses are computed later into derived/sfm_{tool}_{version}/. none: no poses. Required from schema 1.1.",
+          "description": "Where the session's camera poses come from. arkit/arcore: device tracking, root poses.csv. sfm: no device poses; the poses are supplied by derived/sfm_{tool}_{version}/ (computed later, so the folder may not exist yet) - the default for D1-V video sessions. none: no poses and no SfM planned. Required from schema 1.1.",
           "type": "string",
           "enum": [
             "arkit",
@@ -766,7 +766,8 @@
           "type": "string",
           "maxLength": 120
         }
-      }
+      },
+      "description": "Blur applied before frames were written (HD-12). From 1.2 faces_blurred and plates_blurred must be true and privacy/blur_report.json must exist."
     },
     "notes": {
       "type": "string",

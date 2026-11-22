@@ -1,10 +1,10 @@
-# ADR 0001 — 세션 데이터 형식 (세션 계약 v1.1.0)
+# ADR 0001 — 세션 데이터 형식 (세션 계약 v1.2.0)
 
 - 상태: **제안** (S8 QA 검수 → S0 HUB 승인 시 "채택")
-- 날짜: 2026-11-21 · 작성: S1 TD · 카드: T-001
-- 계약 버전: `1.1.0` (`meta.json`의 `schema_version`). 이력: 1.0.0 (최초 제출) → 1.1.0 (HUB 결정 HD-01·HD-06·HD-07 반영, MINOR)
-- 관련 문서: 04(3.1 세션 형식, P0.1~P0.2), 06(5장 동의·셔터·홈 구역), 07(6장 Observation), 09(1장 좌표계·시간), HUB 공지 2026-11-21, `운영/결정기록.md` HD-01·HD-04·HD-06·HD-07
-- 구현: `contracts/session.schema.json`, `contracts/intrinsics.schema.json`, `contracts/session.files.json`, `contracts/regions.json`, `contracts/conventions.py`, `contracts/validate.py`, `contracts/inbox.md`, `contracts/inbox.py`, `contracts/examples/`, `contracts/tests/`
+- 날짜: 2026-11-21 (개정 2026-11-22) · 작성: S1 TD · 카드: T-001, T-001b
+- 계약 버전: `1.2.0` (`meta.json`의 `schema_version`). 이력: 1.0.0 (최초 제출) → 1.1.0 (HD-01·HD-06·HD-07, MINOR) → 1.2.0 (HD-12 원본 보존·블러, T-002 CR, T-007 CR-T007-8, QA T-001 F-2, MINOR). 상세는 11장 변경 기록
+- 관련 문서: 04(3.1 세션 형식, P0.1~P0.2), 06(5장 동의·셔터·홈 구역), 07(6장 Observation), 09(1장 좌표계·시간), HUB 공지 2026-11-21, `운영/결정기록.md` HD-01·HD-04·HD-06·HD-07·HD-12
+- 구현: `contracts/session.schema.json`, `contracts/intrinsics.schema.json`, `contracts/raw_manifest.schema.json`★, `contracts/blur_report.schema.json`★, `contracts/session.files.json`, `contracts/regions.json`, `contracts/conventions.py`, `contracts/validate.py`, `contracts/inbox.md`, `contracts/inbox.py`, `contracts/examples/`, `contracts/tests/`
 
 ---
 
@@ -35,7 +35,7 @@ README에는 형식 설명이 없어("InstantNGP가 기대하는 형식") **소�
 | **`file_path`에 확장자가 없다**: `"images/{N}"`, 실제 파일은 `images/{N}.png` (`DatasetWriter.swift` 114, 145행) | 변환기가 `.png`를 붙여 찾는다 |
 | `transform_matrix = arrayFromTransform(frame.camera.transform)`: ARKit 4×4를 **행 우선** 중첩 배열로 씀 (`Utils.swift` 31–38행) | 중첩 배열을 그대로 읽으면 곧 카메라→월드 행렬. 축 변환 불필요 |
 | `timestamp = frame.timestamp` (ARFrame 시각, 초) | `t_device` = 이 값. **UTC는 어디에도 없다** → clock_sync 필요 |
-| PNG 쓰기가 끝난 뒤 비동기로 매니페스트에 추가 (`DatasetWriter.swift` 169–183행) | `frames` 순서가 뒤바뀔 수 있다 → 변환기는 `timestamp`로 정렬. End 직후 쓰던 프레임은 빠질 수 있다 → 매니페스트에 없는 PNG는 보고 |
+| PNG 쓰기가 끝난 뒤 비동기로 매니페스트에 추가 (`DatasetWriter.swift` 169–183행) | `frames` 순서가 뒤바뀔 수 있다 → 변환기는 파일 번호 N으로 정렬하고 `timestamp`가 어긋나면 거부(v1.2, 5.1). End 직후 쓰던 프레임은 빠질 수 있다 → 매니페스트에 없는 PNG는 보고 |
 | zip 라이브러리(`marmelroy/Zip`)가 **각 파일의 수정 시각을 zip 항목 시각**으로 저장(DOS 형식: 현지 달력, 초는 짝수로 내림) — QA 확인 (`Zip.swift` 339–346행) | **프레임마다 벽시계 시각이 남는다** → NeRFCapture의 기본 시계 대응 `file_mtime` (3.4절) |
 | 프로젝트·zip 이름 `DateFormatter "YYMMddHHmmss"` = 기기 현지 시각, `YY`는 **주 기준 연도** | **시각 근거로 쓰지 않는다** (3.4절 규칙). 연말연시에 연도가 1 틀릴 수 있다 |
 | ARKit `worldAlignment = .gravity` (`ViewModels/ARViewModel.swift` 65–73행) | 월드 +Y = 중력 반대, 원점 = 추적 시작 위치, 방위는 시작 시 카메라 방향(북쪽 아님) |
@@ -68,8 +68,9 @@ sessions/
       gps.csv                          # gps.source가 로그형이면 필수
       imu.csv                          # capture.has_imu=true면 필수
       depth/  confidence/              # capture.has_depth=true면 필수
-      raw/                             # 받은 원본 파일 그대로: NeRFCapture zip, 영상, GPX 트랙, 스파이크 zip
-      privacy/                         # 선택 — 블러 마스크·처리 기록
+      raw/                             # 받은 원본 파일 그대로: NeRFCapture zip, 영상, GPX 트랙, 스파이크 zip (맥에만, 3.12)
+      raw/raw_manifest.json            # 1.2부터 raw/가 있으면 필수 — 원본마다 크기·SHA-256·메타데이터. 원본이 지워져도 남는다
+      privacy/blur_report.json         # 1.2부터 필수 — 저장 전 블러 기록 (3.12)
       derived/{model}_{ver}/           # 선택 — 언제든 재생성 가능한 결과물
       derived/sfm_{tool}_{tool_ver}/   # SfM 기준 자세 (3.9)
 ```
@@ -80,19 +81,20 @@ sessions/
   - `seq`: 같은 UTC 날짜·같은 기기에서 **모든 지역을 통틀어** 다음 빈 번호(3자리). 그래서 `session_id`만으로도 겹치지 않는다.
 - 상위 폴더 = `meta.region_id`. 하위 구역은 폴더가 아니라 `meta.area_id`.
 - 전역 키: `session_uuid`(UUID). 사람이 읽는 키: `{region_id}/{session_id}`.
-- **`raw/`와 계약 파일은 한 번 쓰면 수정하지 않는다.** 바뀌는 것은 `derived/`뿐. v1.1부터 `raw/`는 메타데이터 일부가 아니라 **받은 원본 파일 그대로**다(영상·zip 바이트 동일). 이미지가 `rgb/`와 중복되는 비용은 출처 보존을 위해 감수한다.
+- **`raw/`와 계약 파일은 한 번 쓰면 수정하지 않는다.** 바뀌는 것은 `derived/`뿐. v1.1부터 `raw/`는 메타데이터 일부가 아니라 **받은 원본 파일 그대로**다(영상·zip 바이트 동일).
+  - **예외 (HD-12, v1.2)**: `raw/`의 원본은 **없어도 된다** — 클라우드용 내보내기 사본에는 처음부터 없고, 맥에서는 블러 확인 7일 뒤 지운다. 이때 `raw/raw_manifest.json`이 남아 크기·SHA-256·메타데이터를 증명한다. 매니페스트에서 바뀔 수 있는 값은 항목의 `present`·`purged_utc`뿐이다(3.12).
 - 영상은 계약 루트 파일이 아니다. 원본은 `raw/`, 프레임은 `rgb/` (CR-7, HD-06 수용).
 
 ### 3.2 meta.json
 
-정확한 정의는 `contracts/session.schema.json`. ★ = v1.1에서 추가·변경.
+정확한 정의는 `contracts/session.schema.json`. ★ = v1.1·v1.2에서 추가·변경.
 
 | 필드 | 필수 | 내용 |
 |---|---|---|
-| `schema_version` | ✓ | semver, 현재 `1.1.0` (8장) |
+| `schema_version` | ✓ | semver, 현재 `1.2.0` (8장) |
 | `session_id`, `session_uuid` | ✓ | 폴더 이름, 전역 UUID |
 | `region_id` ★ | ✓ | `se-malmo` · `es-sapobla` · `kr-seoul` · **`zz-misc`**(파일럿 밖 범용). 도시별 ID는 만들지 않는다 |
-| `area_id` ★ | `zz-misc`면 ✓ | `{region_id}-{자유 slug}` (소문자 a–z·0–9·하이픈), 예 `kr-seoul-jongno`, `zz-misc-lund` |
+| `area_id` ★ | `zz-misc`면 ✓ | `{region_id}-{자유 slug}` (소문자 a–z·0–9·하이픈), 예 `kr-seoul-jongno`, `zz-misc-lund`. **1.2부터 slug가 지역 ID로 시작하면 거부**(`zz-misc-zz-misc-lund`, `E_AREA_ID`) |
 | `device` {`id`, `model`, `platform`, `os_version`?, `has_lidar`?} | ✓ | 기기 |
 | `app` {`name`, `version`, `mode`?, `runtime`?, `converter`?} | ✓ | 앱·버전 (모르면 `"unrecorded"`, 경고) |
 | `time` {`start_utc`, `end_utc`, `timezone`★?} | ✓ | 시작·종료 UTC(`…Z`만). `timezone`(IANA)은 `zz-misc`이거나 `file_mtime`일 때 필수 |
@@ -107,7 +109,8 @@ sessions/
 | `capture.video` ★ | 영상 세션이면 ✓ | 원본 경로(`raw/…`), 컨테이너, 저장 크기, fps, 길이, 회전 메타데이터, 추출 규칙 (3.8) |
 | `gps` {`source`, `app`?, `altitude_reference`, `start_point`?} | `zz-misc`면 위치 ✓ | `none`·`gpx_logger`·`browser_geolocation`·`device_native`·`manual_start_point` |
 | `world_frame`, `pose_convention` | arkit·arcore면 ✓, sfm·none이면 **금지** | 3.3 |
-| `privacy`, `notes`, `extensions` | | 블러 여부, 메모, 실험 필드 |
+| `privacy` {`faces_blurred`, `plates_blurred`, `method`?} | **1.2부터 ✓** | 두 값 모두 `true`여야 한다 + `privacy/blur_report.json` (3.12, `E_PRIVACY_BLUR`) |
+| `notes`, `extensions` | | 메모, 실험 필드 |
 
 정의되지 않은 필드는 거부한다(`E_SCHEMA_ADDITIONAL`) — 오타로 필드가 "빠지는" 사고를 막는다. 실험 필드는 `extensions` 아래에 둔다.
 
@@ -119,10 +122,17 @@ sessions/
 |---|---|---|---|---|---|
 | `arkit` | 촬영 중 ARKit 추적 (NeRFCapture, 자체 iOS 앱) | 필수 | `poses.csv` | 필수 (`arkit_gravity`) | `arkit_frame_timestamp` |
 | `arcore` | 촬영 중 ARCore 추적 (WebXR 스파이크) | 필수 | `poses.csv` | 필수 (`webxr_*`) | `webxr_performance_now` |
-| `sfm` | 기기 자세 없음, 기준 자세는 SfM으로 **`derived/`에** 만든다 (D1-V) | 금지 | `frames.csv` | 금지 | `video_pts` |
-| `none` | 자세 없음, 만들 계획도 없음 | 금지 | `frames.csv` | 금지 | `video_pts` |
+| `sfm` | 기기 자세 없음. **자세는 `derived/sfm_{tool}_{ver}/`에서 공급된다** (D1-V 기본값) | 금지 | `frames.csv` | 금지 | `video_pts` |
+| `none` | 자세 없음, SfM 계획도 없음 | 금지 | `frames.csv` | 금지 | `video_pts` |
 
 v1.1에서 자세 없는 세션은 영상 세션뿐이다(`capture.video` 필수). 자세 없는 사진 묶음이 필요해지면 MINOR로 추가한다.
+
+**`sfm`의 뜻 (v1.2 명확화, T-002 CR-6)**:
+- `pose_source`는 "자세가 어디서 오는가"다. `sfm`은 "이 세션의 자세는 `derived/sfm_*`이 공급한다"는 뜻이다. 루트에는 자세가 없다.
+- SfM은 나중에 GPU 서버에서 돈다. 그래서 갓 변환된 세션에는 `derived/sfm_*`이 아직 없을 수 있다. 검증기는 폴더가 없다고 거부하지 않는다(자세 대기 상태).
+- `derived/sfm_*`이 여럿이면(GLOMAP·COLMAP 교차 확인, 도구 버전 변경) 소비자(복원·평가)가 **폴더 이름을 명시해 고르고** 결과 기록에 남긴다. 자동으로 "최신"을 고르지 않는다.
+- D1-V 변환기의 기본값은 `sfm`이다(HD-01: 자세 기준은 서버 SfM). `none`은 SfM을 돌리지 않을 세션(시험 클립 등)에만 쓴다. T-002 `--video-pose-source none`은 그 용도로 남긴다.
+- 기기 자세 세션(`arkit`·`arcore`)에도 교차 확인용 `derived/sfm_*`을 둘 수 있다. 이때도 `pose_source`는 기기 자세를 가리킨다(루트 `poses.csv`).
 
 **PATCHWORK 자세 규약 `patchwork-gl-c2w-v1`** (기기 자세 세션의 meta.json `pose_convention`에 그대로 선언; `derived/sfm_*`의 카메라 규약도 같다):
 
@@ -166,6 +176,7 @@ frame_id,t_device,tx,ty,tz,qx,qy,qz,qw
 | WebXR 스파이크 (D2) | `native_pair` | 시작·내보내기 시점의 (`performance.now()/1000`, `Date`) 쌍 2개 이상 | 0.01 s |
 
 - `file_mtime`이면 `time.timezone`(IANA) 필수(1.1부터). 시간대 규칙(서머타임 포함)은 IANA 데이터로 적용한다.
+- 파일럿 지역에서 `time.timezone`의 UTC 오프셋이 지역 시간대(`regions.json`)와 `start_utc` 시점에 다르면 경고 `W_TZ_REGION`(v1.2, T-002 CR-5 ②·QA T-001 F-3 ②). 이름만 다르고 오프셋이 같으면(예: 말뫼 세션의 `Europe/Copenhagen`) 경고하지 않는다. 변환기(T-002)는 이 경고에서 멈춘다.
 - 보행 1.4 m/s에서 1 s ≈ 1.4 m → P1 정합 게이트(2 m)에 직접 영향. P1 정밀 요건은 포크의 `native_pair` 또는 D2로 해결(HD-02 보류 중).
 - 검증기는 모든 프레임(영상은 영상 처음과 끝도)을 UTC로 옮겨 `[start_utc, end_utc] ± max(2 s, 3×uncertainty_s)` 안에 드는지 본다(`E_CLOCK_RANGE`). 생성 시각을 현지 시각으로 잘못 읽는 사고(1시간 어긋남)가 여기서 걸린다.
 
@@ -231,7 +242,8 @@ derived/sfm_{tool}_{tool_version}/       # 예: derived/sfm_glomap_1.0.0/, deriv
 - SfM 월드는 방위·축척이 임의다. 중력 정렬·미터 축척을 했으면 `sfm_meta.world_frame`에 적는다.
 - 등록되지 않은 프레임은 `poses.csv`에 넣지 않는다.
 - D1-N처럼 기기 자세가 있는 세션에도 교차 확인용 SfM을 같은 규칙으로 둘 수 있다.
-- 검증기는 `derived/sfm_*`가 있으면 이름·`sfm_meta.json`·`poses.csv` 형식을 확인한다(`E_DERIVED_SFM`). 다른 `derived/` 하위 폴더는 확인하지 않는다.
+- **개수 규칙 (v1.2, QA T-001 F-2)**: `frames_registered` = 같은 폴더 `poses.csv`의 행 수, `frames_registered ≤ frames_input ≤` 세션 프레임 수. 둘 다 0 이상 정수. `frames_input`이 세션 프레임 수보다 작은 것은 허용한다(LPIPS 보류 프레임을 SfM 입력에서 뺄 수 있음).
+- 검증기는 `derived/sfm_*`가 있으면 이름·`sfm_meta.json`·`poses.csv` 형식과 개수 규칙을 확인한다(`E_DERIVED_SFM`). 다른 `derived/` 하위 폴더는 확인하지 않는다.
 
 ### 3.10 `_inbox`와 메모 한 줄 ★
 
@@ -240,6 +252,8 @@ derived/sfm_{tool}_{tool_version}/       # 예: derived/sfm_glomap_1.0.0/, deriv
 ```
 file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund tz=Europe/Stockholm stab=unknown who=p-3k9x2m7q start=14:03 note=D1-V 골목 시험
 ```
+
+- `area=`에는 **장소 이름만** 쓴다. 지역 ID로 시작하면(`area=zz-misc-lund`, `area=es-sapobla-centre`) 모든 지역에서 **오류**다(v1.2, T-007 CR-T007-8). 메시지에 "장소 이름만 쓰세요"와 고칠 값이 나온다. 변환기는 앞부분을 몰래 떼지 않는다. 세션 단계에서는 1.2 이상의 `area_id`에 같은 규칙(`E_AREA_ID`).
 
 ### 3.11 검증기 — `contracts/validate.py`
 
@@ -251,7 +265,62 @@ python contracts/inbox.py --all PATCHWORK_data/sessions/_inbox
 ```
 
 - 의존성: `jsonschema`만. 오류·경고 코드(`E_*`, `W_*`)는 안정적인 식별자다.
-- 거부 예제 36종: `contracts/examples/invalid/cases.json`, `materialize_invalid.py OUT --check`.
+- 거부 예제 52종: `contracts/examples/invalid/cases.json`, `materialize_invalid.py OUT --check`.
+- 정상 변형 8종 ★: `contracts/examples/valid_variants.json`(내보내기 사본, 맥에서 원본 삭제 후, 1.1.0 호환, 시간대 경고), `materialize_invalid.py OUT --variants --check`.
+- `raw/`에 남은 원본은 매번 SHA-256을 계산한다. 저장소 전체를 빠르게 훑을 때는 `--no-raw-hash`(크기만 대조).
+
+### 3.12 블러와 원본 보존 (HD-12) ★
+
+**원칙**: 블러 전 원본은 맥 밖으로 나가지 않는다.
+
+1. **블러는 쓰기 전에 한다.** 변환기(T-002)는 맥에서 돈다. 프레임을 메모리에서 꺼내(영상은 추출, zip은 압축 해제) 얼굴·번호판을 블러한 뒤에만 `rgb/`에 쓴다. 블러 전 프레임은 디스크에 남지 않는다. 블러로 바뀐 프레임만 다시 인코딩한다(PNG는 무손실, 5.1). 기록은 `privacy/blur_report.json`, `meta.privacy.faces_blurred`·`plates_blurred = true`.
+2. **원본은 맥에만 둔다.** 세션 `raw/`의 원본 영상·zip·GPX는 맥의 `PATCHWORK_data/`에만 있다. 클라우드(GPU 서버, Claude 작업 공간)에는 내보내기 사본(`recon.io.export`)만 올린다. 사본의 `raw/`에는 `raw_manifest.json`만 있다.
+3. **7일 뒤 지우고 매니페스트만 남긴다.** 블러를 확인한 뒤 7일이 지나면 `purge-raw --yes`로 원본을 지운다(T-009 4.3-3). 지우기 전에 SHA-256을 다시 확인하고, 항목을 `present: false`, `purged_utc`로 바꾼다. 기록은 `admin/raw_purge_log.csv`, `_inbox` 쪽은 `contracts/inbox.md` 3-9.
+4. 블러 구현·검사는 T-002(S2), 블러 누락 표본 검사는 S8이 맡는다. 계약은 기계로 확인할 수 있는 부분(플래그, 보고 파일, 프레임 수)만 거부한다.
+
+**`raw/raw_manifest.json`** (`contracts/raw_manifest.schema.json`, T-002 CR-1 형식 채택):
+
+```json
+{
+  "manifest_version": "1.0.0",
+  "session_id": "20261207_iph13mini_001",
+  "created_utc": "2026-12-07T15:00:00Z",
+  "converter": {"name": "recon.io.ingest", "version": "0.1.0"},
+  "files": [
+    {"name": "IMG_0412.MOV", "role": "capture_video", "bytes": 3456789, "sha256": "eb60…",
+     "present": false, "purged_utc": "2026-12-15T03:00:00Z",
+     "metadata": {"container": "mov", "codec": "h264", "width": 1920, "height": 1080, "fps": 30, "duration_s": 15.0, "rotation_deg": -90}}
+  ]
+}
+```
+
+| 필드 | 규칙 |
+|---|---|
+| `manifest_version` | semver. 계약 형식 `1.0.0`. T-002 초안 `0.1.0`은 필드가 같아 받아들인다 |
+| `session_id` | `meta.session_id`와 같아야 한다(스파이크 순번 재부여 뒤에 쓴다) |
+| `files[]` | `raw/`의 파일마다 하나(매니페스트와 `.`으로 시작하는 파일 제외). `name`은 `raw/` 안 이름 그대로, 중복 금지 |
+| `role` | `capture_video` · `capture_nerfcapture_zip` · `capture_spike_zip` · `gpx_day_track` · `other` |
+| `bytes`, `sha256` | 받은 바이트의 크기와 SHA-256(소문자 16진수 64자) |
+| `present` | 맥 원본 사본에 파일이 남아 있는가. `false`면 `purged_utc` 필수. 내보내기 사본에는 `present`와 상관없이 미디어가 없다 |
+| `metadata` | 지우기 전에 읽어 둔 요약(영상의 ffprobe 값, zip 항목 수, GPX 시간 범위 등). 자유 형식 |
+
+**검증 규칙**:
+
+| 경우 | 결과 |
+|---|---|
+| 원본 있음 + 매니페스트 항목 있음 | 크기와 SHA-256이 같아야 한다. 다르면 `E_RAW_HASH` |
+| 원본 없음 + 매니페스트 항목 있음 | **통과**(내보내기 사본 또는 삭제 후). 오류도 경고도 없다 |
+| 원본 없음 + 매니페스트 없음(또는 항목 없음) | `capture.video.file`이면 `E_MISSING_FILE` |
+| 원본 있음 + 항목 없음 | `E_RAW_MANIFEST`(기록 없이 지워질 수 있음) |
+| 원본 있음 + `present: false` | `E_RAW_MANIFEST`(삭제 실패) |
+| 매니페스트 형식 오류, 다른 세션의 `session_id` | `E_RAW_MANIFEST` |
+| 1.2 이상, `raw/` 폴더(또는 `capture.video`)가 있는데 매니페스트 없음 | `E_RAW_MANIFEST` |
+
+- 원본이 없어도 되는 완화는 **모든 1.x 세션**에 적용한다. 원본 삭제는 HD-12에 따른 의무라서, 1.1.0으로 변환된 세션도 삭제 뒤에 유효해야 한다. 매니페스트를 반드시 두라는 요구만 1.2 이상에 적용한다.
+- 내보내기 사본에서는 `present: true`인데 파일이 없다. 맥 사본에서 기록 없이 사라진 원본과 구별하지 못한다(9장 한계).
+
+**`privacy/blur_report.json`** (`contracts/blur_report.schema.json`, 최소 필드만 계약, 나머지는 변환기 자유):
+`report_version`(semver), `backend.name`, `frames_total`, `frames_processed`, `per_frame[].frame_id`. 1.2 이상에서 `frames_processed = capture.rgb.count`, `per_frame`이 모든 프레임을 덮어야 한다(`E_PRIVACY_BLUR`, T-002 CR-3).
 
 ---
 
@@ -290,8 +359,8 @@ fy = p[5]·H/2     cy = (1 + p[9])·H/2
 
 ### 5.1 D1-N: NeRFCapture zip → 세션 (T-002)
 
-1. zip을 `raw/{원래 이름}.zip`으로 **그대로** 복사. 그날 GPX도 `raw/`에 그대로.
-2. zip 안 `transforms.json`(경로 무관)을 읽고 `frames`를 `timestamp`로 정렬. `frame_id` = `file_path`의 숫자 N. `images/N.png` → `rgb/{N:06d}.png`(바이트 그대로, 회전 금지).
+1. zip을 `raw/{원래 이름}.zip`으로 **그대로** 복사. 그날 GPX도 `raw/`에 그대로. `raw/raw_manifest.json`을 쓴다(3.12).
+2. zip 안 `transforms.json`(경로 무관)을 읽고 `frames`를 **파일 번호 N으로 정렬**한다. `frame_id` = `file_path`의 숫자 N. `timestamp`가 N 순서와 어긋나면 거부한다(매니페스트 비동기 기록, QA T-007 F-2; `poses.csv`는 `frame_id`·`t_device`가 모두 엄격히 증가해야 한다). `images/N.png` → `rgb/{N:06d}.png`(회전 금지). 블러로 바뀐 프레임만 무손실 PNG로 다시 쓰고, 나머지는 바이트 그대로(3.12, T-002 CR-2).
 3. 자세: `T_wc = transform_matrix` → `matrix_to_pose` → `poses.csv`. `pose_source = arkit`, `world_frame = arkit_gravity`.
 4. 내부 파라미터: 첫 프레임 → `intrinsics.json`, 프레임별 → `intrinsics_frames.csv`.
 5. 시각: zip 항목 시각으로 `file_mtime`(3.4). 시간대는 지역 레지스트리 또는 메모 `tz=` → `time.timezone`. zip 이름은 쓰지 않는다.
@@ -302,7 +371,9 @@ fy = p[5]·H/2     cy = (1 + p[9])·H/2
 
 ### 5.2 D2: S23 WebXR 스파이크 내보내기 (T-005)
 
-스파이크는 **세션 폴더를 그대로** zip으로 내보낸다. HD-10에 따라 v1.0 명세로 시작해도 된다 — v1.0.0으로 쓴 세션은 v1.1 검증기를 그대로 통과한다. 가능하면 `schema_version: "1.1.0"`과 `capture.pose_source: "arcore"`를 쓴다.
+스파이크는 **세션 폴더를 그대로** zip으로 내보낸다. HD-10에 따라 v1.0 명세로 시작해도 된다 — v1.0.0·v1.1.0으로 쓴 세션은 v1.2 검증기를 그대로 통과한다. 가능하면 `capture.pose_source: "arcore"`를 쓴다.
+
+- **변환기가 순번을 다시 매긴다** (HUB T-005 CR-2, T-002 CR-5 ①): 스파이크 zip의 `seq`는 기기 안에서만 센 값이라 겹칠 수 있다. 변환기(T-002)가 3.1 규칙(같은 UTC 날짜·기기, 모든 지역 통틀어 다음 빈 번호)으로 다시 부여하고 폴더 이름과 `meta.session_id`를 고쳐 쓴다. 원래 ID는 변환 기록(`extensions.recon_converter`)에 남는다. 이것은 저장 전 변환 단계라 "한 번 쓰면 수정하지 않는다"(3.1)에 어긋나지 않는다. 그 밖의 계약 파일은 바이트 그대로 두고, 블러로 바뀐 프레임만 다시 쓴다.
 
 ```js
 // session start
@@ -334,14 +405,15 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 
 ### 5.3 D1-V: 영상 + GPX → 세션 (T-002) ★
 
-1. 영상을 `raw/{원래 이름}`으로 **그대로** 복사. 그날 GPX도 `raw/`에.
+1. 영상을 `raw/{원래 이름}`으로 **그대로** 복사. 그날 GPX도 `raw/`에. `raw/raw_manifest.json`에 ffprobe 값과 함께 기록(3.12).
 2. ffprobe로 `width`·`height`·`fps`·`duration_s`·`rotation_deg`·`codec`·생성 시각을 읽어 `capture.video`에.
-3. 3.8 규칙대로 `rgb/`에 추출하고 `frames.csv`를 쓴다.
+3. 3.8 규칙대로 추출하고, 블러한 뒤 `rgb/`에 쓴다(3.12). `frames.csv`를 쓴다.
 4. 시각: 생성 시각(UTC) ↔ `t_device = 0` → `container_metadata`. 아이폰의 `com.apple.quicktime.creationdate`는 시간대 오프셋이 붙은 현지 시각이므로 UTC로 바꾼다. GPX와 겹치는지 확인한다.
-5. `pose_source = "sfm"`(D1-V), `stabilization` = 메모 `stab=`(없으면 `unknown`), `world_frame`·`pose_convention`·`poses.csv` 없음.
-6. SfM(GLOMAP/COLMAP)은 별도 작업으로 `derived/sfm_{tool}_{ver}/`에 쓴다(3.9).
+5. `pose_source = "sfm"`(D1-V 기본값, 3.3), `stabilization` = 메모 `stab=`(없으면 `unknown`), `world_frame`·`pose_convention`·`poses.csv` 없음.
+6. SfM(GLOMAP/COLMAP)은 별도 작업으로 `derived/sfm_{tool}_{ver}/`에 쓴다(3.9). 보통 GPU 서버에서 내보내기 사본에 대해 돈다.
+7. 클라우드로는 `recon.io.export`의 사본만 보낸다(`raw/`에는 매니페스트만). 맥 원본은 7일 뒤 `purge-raw`(3.12).
 
-예제: `contracts/examples/valid/sessions/zz-misc/20261207_iph13mini_001/` (작은 실제 QuickTime 영상, 세로 회전 메타데이터, `derived/sfm_glomap_0.0.0-example/` 포함).
+예제: `contracts/examples/valid/sessions/zz-misc/20261207_iph13mini_001/` (작은 실제 QuickTime 영상, 세로 회전 메타데이터, `derived/sfm_glomap_0.0.0-example/`, `raw/raw_manifest.json`, `privacy/blur_report.json` 포함). 내보내기 사본·삭제 후 상태는 `valid_variants.json`의 V01·V02.
 
 ### 5.4 GPX 합치기
 
@@ -378,6 +450,10 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 | `region_id` 자유 문자열 | 오타 방지가 더 중요. 지역 추가 = MINOR |
 | `meta.json`에 미지 필드 허용 | 오타가 조용히 무시되어 필수 정보가 빠진다 |
 | 사용자가 세션 ID를 짓기 ★ | UTC 날짜·순번을 현장에서 정확히 매기기 어렵고(T-007 QA F-4), 충돌 시 고치기 어렵다 → 변환기가 부여 (HD-07) |
+| **원본을 클라우드에도 보존** (1.2) | 블러 전 얼굴·번호판이 맥 밖으로 나간다(HD-12). 출처 증명은 크기·SHA-256·메타데이터로 충분 → `raw_manifest.json` |
+| **원본이 없으면 경고 `W_RAW_PURGED`** (1.2, T-002 CR-1 ②) | 삭제·내보내기는 HD-12가 정한 정상 상태다. 클라우드의 모든 세션에 경고가 붙으면 "경고 0건" 점검이 무의미해지고 진짜 경고가 묻힌다. 상태는 매니페스트의 `present`·`purged_utc`에 이미 있다 |
+| **완화를 1.2 세션에만** (1.2) | 원본 삭제가 의무라 1.1.0으로 변환된 세션이 영구히 무효가 된다 → 완화는 모든 1.x, 매니페스트 필수만 1.2부터 |
+| **변환기가 `area=`의 지역 접두사를 자동으로 떼기** (1.2) | 사용자 입력을 조용히 바꾼다(T-007 QA 4.1-3) → 메모 검사에서 오류 + 고칠 값 안내 |
 
 ---
 
@@ -408,12 +484,28 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 
 테스트 `test_1_0_sessions_stay_valid_under_1_1`이 이를 확인한다. 규약 식별자 `patchwork-gl-c2w-v1`은 바뀌지 않았다.
 
+**적용 사례: 1.1.0 → 1.2.0 (MINOR)**
+
+| 변경 | 종류 | 1.0.x·1.1.x 세션 |
+|---|---|---|
+| `raw/` 원본이 없어도 매니페스트가 기록하면 통과 | 완화 — **모든 1.x에 적용**(원본 삭제가 의무이므로) | 유효 (T-002가 쓴 1.1.0 내보내기 사본이 이제 통과) |
+| `raw/raw_manifest.json` 형식·SHA-256 대조 | 새 파일에 붙는 규칙 — 파일이 있으면 모든 버전에서 확인 | 매니페스트가 없으면 영향 없음 |
+| 원본이 있으면 `raw_manifest.json` 필수 | 1.2 이상에만 | 유효 |
+| `meta.privacy` 두 값 `true` + `privacy/blur_report.json` | 1.2 이상에만 (T-002 CR-3) | 유효 |
+| `area_id` slug가 지역 ID로 시작하면 거부 | 1.2 이상에만 (T-007 CR-T007-8) | 유효 (V06) |
+| 메모 `area=` 지역 접두사 오류 | `_inbox` 검사(저장 데이터 아님) — 즉시 적용 | 해당 없음 |
+| `sfm_meta` 개수 규칙 | 검증기 버그 수정(1.1 ADR이 이미 "등록되지 않은 프레임은 넣지 않는다"고 정함) — 모든 버전 | 1.1 규칙을 지킨 세션은 유효 |
+| `W_TZ_REGION` | 경고 추가 — 모든 버전 | 유효(경고만) |
+| `pose_source = sfm`의 뜻 | 설명 명확화(허용 집합 불변) | 유효 |
+
+시험: `valid_variants.json`의 V04~V06(1.1.0 호환), `test_1_0_sessions_stay_valid_under_1_1`. 1.1 검증기는 1.2.0 세션을 `E_VERSION`으로 거부한다(새 필드를 오타로 오판하지 않도록) — 1.2 세션을 다루는 곳은 `contracts/`를 갱신해야 한다.
+
 ---
 
 ## 9. 결과와 영향
 
 - 좋아지는 점: 앱이 바뀌어도(영상 → NeRFCapture → 포크 → 자체 앱, WebXR) 변환기만 바꾸면 된다. 좌표·시각·단위·회전 오류 대부분이 저장 전에 걸린다. 사용자는 이름 규칙을 외울 필요 없이 원본과 메모 한 줄만 남긴다.
-- 비용: 변환기(T-002)가 시각 대응·프레임 추출·순번 부여를 맡는다. `raw/`에 원본을 통째로 두어 저장 공간이 늘어난다(영상·zip + 추출 프레임).
+- 비용: 변환기(T-002)가 시각 대응·프레임 추출·블러·순번 부여를 맡는다. `raw/`에 원본을 통째로 두는 비용은 7일 뒤 삭제(3.12)로 맥에서도 한시적이다. 검증기는 `raw/`에 남은 원본의 SHA-256을 계산한다(긴 영상은 수 초, `--no-raw-hash`로 생략 가능).
 - 알려진 한계:
   - 값 자체가 다른 규약으로 계산됐지만 선언은 맞는 경우, 이미지 상하 반전, 1 m 미만으로만 움직인 mm 단위 오류, 0.5 px 주점 차이는 검출하지 않는다.
   - 영상 컨테이너 생성 시각이 녹화 시작인지(끝이 아닌지)는 실기기로 확인해야 한다. 끝이라면 `t_device = duration_s` 쪽 쌍으로 바꾼다.
@@ -421,6 +513,8 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
   - NeRFCapture zip 안 최상위 폴더 구조는 실데이터로 확인 필요(변환기는 경로 무관하게 찾음).
   - IMU 축·외부 파라미터는 잠정. 깊이 형식은 LiDAR 기기 확보 시 재확인.
   - 기본 카메라 앱의 흔들림 보정은 끌 수 없을 수 있다(HD-04) → `stabilization` 공변량으로만 처리.
+  - 내보내기 사본(`present: true`인데 파일 없음)과 맥에서 기록 없이 사라진 원본을 검증기가 구별하지 못한다. 맥 쪽은 `purge-raw`가 기록을 남기는 것에 기댄다.
+  - 블러가 실제로 모든 얼굴을 찾았는지는 계약이 확인하지 못한다(S8 표본 검사). 계약은 플래그·보고 파일·프레임 수만 본다.
 
 ---
 
@@ -440,3 +534,13 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 - Geolocation: https://www.w3.org/TR/geolocation/
 - GPX 1.1 스키마: https://www.topografix.com/GPX/1/1/
 - IANA 시간대 데이터베이스: https://www.iana.org/time-zones
+
+---
+
+## 11. 변경 기록
+
+| 버전 | 날짜 | 카드 | 내용 |
+|---|---|---|---|
+| 1.0.0 | 2026-11-21 | T-001 | 최초 제출: 세션 폴더, `meta.json`, 자세 규약 `patchwork-gl-c2w-v1`, 시각 대응, 검증기 |
+| 1.1.0 | 2026-11-21 | T-001 | HD-01·HD-06·HD-07: 자세 없는 영상 세션(`pose_source`, `frames.csv`, `capture.video`), `derived/sfm_*`, `zz-misc` + `area_id`, `_inbox` 메모, `file_mtime` 시간대 |
+| **1.2.0** | 2026-11-22 | T-001b | **HD-12**: `raw/raw_manifest.json`(원본 없이도 통과, SHA-256 대조, 1.2부터 필수), `privacy/blur_report.json` + `meta.privacy` 필수(1.2), 3.12 블러·원본 보존. **T-007 CR-T007-8**: `area=` 지역 접두사 오류(메모, 모든 지역), `area_id` 같은 규칙(1.2). **QA T-001 F-2**: `sfm_meta` 개수 대조. **T-002 CR-2·5·6**: NeRFCapture 파일 번호 정렬, 스파이크 순번 재부여 명시, `W_TZ_REGION`, `pose_source = sfm`의 뜻. 거부 예제 36 → 52종, 정상 변형 8종 |
