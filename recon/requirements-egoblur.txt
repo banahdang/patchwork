@@ -1,0 +1,5 @@
+# EgoBlur (1st-choice blur backend, Apache-2.0). Python 3.10-3.12 only (torch 2.5.1 wheels).
+# Locks: requirements-vm-egoblur.lock (Linux aarch64, Py3.10, default) · requirements-egoblur.lock (macOS arm64, Py3.12, optional)
+# The model weights are NOT on PyPI: download them from https://www.projectaria.com/tools/egoblur (README 'Blur models').
+-r requirements.txt
+egoblur==2.0.0a2           # pulls torch==2.5.1, torchvision==0.20.1, moviepy<2, tqdm

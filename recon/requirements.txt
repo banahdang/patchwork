@@ -1,0 +1,11 @@
+# recon/ (S2 RECON) - inbox converter, blur, previews. Python 3.10-3.12 (3.12 recommended on the Mac: EgoBlur needs <= 3.12).
+# Exact versions: requirements-vm.lock (Linux aarch64 / Python 3.10 = Mac Claude shell, default) · requirements.lock (macOS arm64 / Python 3.12, optional local run)
+jsonschema>=4.18,<5        # contracts/validate.py
+numpy>=1.24,<3
+pillow>=10
+matplotlib>=3.8            # previews
+opencv-python-headless>=4.8,<5   # blur boxes, YuNet fallback face detector (<5: egoblur pins it)
+onnxruntime>=1.17          # fallback licence-plate detector
+tzdata>=2024.1             # IANA zones (+ zone tables) when the OS copy is missing
+scipy>=1.11                # tests: independent quaternion check (QA T-001 F-1)
+pytest>=8

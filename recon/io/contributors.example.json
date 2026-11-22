@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to PATCHWORK_data/admin/contributors.json. Pseudonymous ids only (no names, no e-mail). One entry per capturer; consent values come from the signed form kept in PATCHWORK_data/admin/ (T-009 4.3-2). Only status=granted lines are converted.",
+  "contributors": {
+    "p-a1b2c3d4": {
+      "tier": "team",
+      "consent": {
+        "status": "granted",
+        "basis": "team_internal",
+        "form_version": "team-internal-2026-11",
+        "recorded_utc": "2026-11-28T09:00:00Z",
+        "research_use": true,
+        "public_release": false
+      }
+    }
+  }
+}
