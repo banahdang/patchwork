@@ -36,6 +36,7 @@ video if available (otherwise a minimal QuickTime stub is written).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -175,7 +176,7 @@ def write_blur(d: Path, meta: dict, frame_ids: list[int]) -> None:
     """privacy/blur_report.json + meta.privacy (contracts/blur_report.schema.json). No detections in stand-ins."""
     write_json(d / "privacy" / "blur_report.json", {
         "report_version": "1.0.0",
-        "backend": {"name": "example-none", "models": [],
+        "backend": {"name": "example-none", "models": [{"name": "example-none-stub.bin", "sha256": hashlib.sha256(b"patchwork example-none stub").hexdigest()}],
                     "note": "Contract example: synthetic stand-in frames have no faces or plates. Real reports come from recon (T-002)."},
         "frames_total": len(frame_ids), "frames_processed": len(frame_ids), "frames_with_detections": 0,
         "per_frame": [{"frame_id": i, "face": 0, "license_plate": 0, "boxes": []} for i in frame_ids],

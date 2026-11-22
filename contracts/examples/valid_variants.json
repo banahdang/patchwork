@@ -25,7 +25,7 @@
     {
       "id": "V02_video_purged_on_mac",
       "base": "video",
-      "what": "Mac copy after purge-raw (7 days after the blur check): video deleted, entry present=false + purged_utc, GPX kept",
+      "what": "Mac copy after purge-raw (within 7 days after the blur check): video deleted, entry present=false + purged_utc, GPX kept",
       "ops": [
         {
           "op": "delete",

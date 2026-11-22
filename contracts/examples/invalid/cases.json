@@ -750,6 +750,62 @@
         }
       ],
       "expect": "E_RAW_MANIFEST"
+    },
+    {
+      "id": "R53_blur_models_empty",
+      "base": "iphone",
+      "what": "blur report lists no model (an empty list means no blur ran; QA T-001b F-1)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "privacy/blur_report.json",
+          "path": "backend/models",
+          "value": []
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R54_blur_model_hash_zero",
+      "base": "iphone",
+      "what": "blur model sha256 is a placeholder of 64 zeros (QA T-001b F-1)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "privacy/blur_report.json",
+          "path": "backend/models/0/sha256",
+          "value": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R55_blur_frames_total_wrong",
+      "base": "iphone",
+      "what": "blur report frames_total differs from the session's real frame count (QA T-001b F-1)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "privacy/blur_report.json",
+          "path": "frames_total",
+          "value": 99
+        }
+      ],
+      "expect": "E_PRIVACY_BLUR"
+    },
+    {
+      "id": "R56_video_entry_wrong_role",
+      "base": "video",
+      "what": "manifest entry of capture.video.file has role gpx_day_track (QA T-001b F-3)",
+      "ops": [
+        {
+          "op": "json_set",
+          "file": "raw/raw_manifest.json",
+          "path": "files/1/role",
+          "value": "gpx_day_track"
+        }
+      ],
+      "expect": "E_RAW_MANIFEST"
     }
   ]
 }

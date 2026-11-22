@@ -2,7 +2,12 @@
   "report_version": "1.0.0",
   "backend": {
     "name": "example-none",
-    "models": [],
+    "models": [
+      {
+        "name": "example-none-stub.bin",
+        "sha256": "8e622a1f11b8d8202081306bb53d30f172f3113b8f470385cdd4969f2af091f1"
+      }
+    ],
     "note": "Contract example: synthetic stand-in frames have no faces or plates. Real reports come from recon (T-002)."
   },
   "frames_total": 30,

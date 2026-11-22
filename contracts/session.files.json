@@ -1,6 +1,6 @@
 {
   "contract": "patchwork-session",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Machine-readable file layout of a session folder (contract v1). Language-neutral so JS (WebXR spike) and Python (recon) read the same rules. CSV: UTF-8, comma separator, first line is the exact header, '.' decimal point, empty cell = missing value (only where 'nullable').",
   "layout": "sessions/{region_id}/{YYYYMMDD}_{device_id}_{seq:03d}/",
   "entries": {
@@ -136,11 +136,11 @@
     "raw/": {
       "kind": "dir",
       "required": false,
-      "note": "Files exactly as received from the phone (NeRFCapture zip, camera video, GPX day track, spike export). Never edited, never renamed inside. HD-12 exception (1.2): the media may be absent - export copies for the cloud never contain them, and purge-raw deletes them on the Mac 7 days after the blur was confirmed. raw_manifest.json stays and records every original.",
+      "note": "Files exactly as received from the phone (NeRFCapture zip, camera video, GPX day track, spike export). Never edited, never renamed inside. HD-12 exception (1.2): the media may be absent - export copies for the cloud never contain them, and purge-raw deletes them on the Mac within 7 days after the blur was confirmed (deadline; a warning once it is exceeded). raw_manifest.json stays and records every original.",
       "manifest": {
         "file": "raw_manifest.json",
         "schema": "raw_manifest.schema.json",
-        "required_if": "schema >= 1.2 and the session has a raw/ folder or capture.video; any version: if present it is checked",
+        "required_if": "schema >= 1.2 and the session has a raw/ folder, capture.video, or pose_source arkit (NeRFCapture zip: raw/ may not vanish); any version: if present it is checked",
         "rules": [
           "manifest.session_id == meta.session_id",
           "every file in raw/ (except the manifest and dot files) has an entry; names unique",

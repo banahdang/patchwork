@@ -14,7 +14,7 @@ A session folder is ``sessions/{region_id}/{YYYYMMDD}_{device_id}_{seq}/``
   video rotation of extracted frames, GPS distance from the region,
   optional depth/IMU consistency, derived/sfm_* layout,
 * raw/raw_manifest.json (HD-12): originals that left raw/ (export copy,
-  purge after 7 days) are covered by the manifest; files still in raw/ must
+  purge within 7 days after the blur check) are covered by the manifest; files still in raw/ must
   match its size and SHA-256,
 * version-dependent rules: 1.0.x sessions stay valid; 1.1 requirements
   (capture.pose_source, time.timezone for file_mtime) apply from 1.1; 1.2
@@ -61,7 +61,7 @@ from jsonschema import Draft202012Validator
 CONTRACT_DIR = Path(__file__).resolve().parent
 
 #: Contract version implemented by this validator.
-CONTRACT_VERSION = "1.2.0"
+CONTRACT_VERSION = "1.2.1"
 SUPPORTED_MAJOR = 1
 SUPPORTED_MINOR = 2
 
@@ -155,7 +155,7 @@ ERROR_CODES = {
     # raw originals and privacy (HD-12, contract 1.2)
     "E_RAW_MANIFEST": "raw/raw_manifest.json missing (1.2), malformed, or inconsistent with raw/",
     "E_RAW_HASH": "a file in raw/ differs from its raw_manifest.json entry (size or SHA-256)",
-    "E_PRIVACY_BLUR": "(1.2) meta.privacy does not say faces and plates are blurred, or privacy/blur_report.json is missing or does not cover every frame",
+    "E_PRIVACY_BLUR": "(1.2) meta.privacy does not say faces and plates are blurred, or privacy/blur_report.json is missing, lists no (or a zero-hash) blur model, or does not cover every frame",
     # intrinsics
     "E_INTRINSICS_SCHEMA": "intrinsics.json does not match its schema",
     "E_INTRINSICS_IMAGE": "image size differs from intrinsics width/height",
@@ -510,10 +510,12 @@ def _check_layout(session_dir: Path, meta: dict, rep: Report, check_parent: bool
         slug = area[len(meta["region_id"]) + 1 :]
         hit = region_prefix(slug)
         if hit:
+            place = strip_region_prefixes(slug)
+            fix = f"change area_id to {meta['region_id'] + '-' + place!r}" if place else f"write a place name, e.g. {meta['region_id']}-lund"
             rep.error(
                 "E_AREA_ID",
                 f"area_id {area!r}: the slug {slug!r} repeats the region id {hit!r}; "
-                f"the converter adds the region, write the place name only (e.g. {meta['region_id']}-lund)",
+                f"the converter adds the region, write the place name only: {fix}",
                 "meta.json",
             )
 
@@ -771,8 +773,15 @@ def _check_video(session_dir: Path, meta: dict, frames, window, cmap, rep: Repor
     if v is None:
         return
     f = session_dir / v["file"]
+    vname = v["file"].split("/", 1)[1] if v["file"].startswith("raw/") else None
+    if manifest is not None and vname in manifest and manifest[vname]["role"] != "capture_video":
+        rep.error(
+            "E_RAW_MANIFEST",
+            f"{RAW_MANIFEST_NAME} entry {vname!r} is capture.video.file but has role {manifest[vname]['role']!r}; it must be 'capture_video'",
+            f"raw/{RAW_MANIFEST_NAME}",
+        )
     if not f.is_file():
-        name = v["file"].split("/", 1)[1] if v["file"].startswith("raw/") else None
+        name = vname
         if manifest is None or name not in manifest:
             rep.error(
                 "E_MISSING_FILE",
@@ -1054,6 +1063,13 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def strip_region_prefixes(slug: str) -> str:
+    """Remove every leading region id from a free area slug (zz-misc-se-malmo-hamn -> hamn); '' if nothing is left."""
+    while (hit := region_prefix(slug)) is not None:
+        slug = slug[len(hit) + 1 :]
+    return slug
+
+
 def _check_raw(session_dir: Path, meta: dict, rep: Report, check_hash: bool = True) -> dict[str, dict] | None:
     """raw/ against raw/raw_manifest.json (HD-12). Returns {name: entry} of a schema-valid manifest, else None.
 
@@ -1069,10 +1085,12 @@ def _check_raw(session_dir: Path, meta: dict, rep: Report, check_hash: bool = Tr
         else []
     )
     if not mp.is_file():
-        if (_version(meta) or (1, 0, 0)) >= V1_2 and (raw.is_dir() or "video" in meta["capture"]):
+        if (_version(meta) or (1, 0, 0)) >= V1_2 and (
+            raw.is_dir() or "video" in meta["capture"] or meta["capture"].get("pose_source") == "arkit"
+        ):
             rep.error(
                 "E_RAW_MANIFEST",
-                f"{label} is required from schema 1.2 when the session has a raw/ folder or a video "
+                f"{label} is required from schema 1.2 (also when raw/ is missing: NeRFCapture zip sessions always keep their originals) "
                 f"(name, role, bytes, sha256, present, metadata; HD-12)",
                 label,
             )
@@ -1138,6 +1156,12 @@ def _check_privacy(session_dir: Path, meta: dict, frames, rep: Report) -> None:
     if errs:
         return
     n = meta["capture"]["rgb"]["count"]
+    for i, mdl in enumerate(br["backend"]["models"]):
+        if set(mdl["sha256"]) == {"0"}:
+            rep.error("E_PRIVACY_BLUR", f"backend.models/{i} ({(mdl.get('file') or mdl.get('name') or mdl.get('kind'))!r}): sha256 is all zeros (placeholder, not a real file hash)", BLUR_REPORT_PATH)
+    actual = len(frames)
+    if br["frames_total"] != actual:
+        rep.error("E_PRIVACY_BLUR", f"frames_total={br['frames_total']} but the session has {actual} frames (capture.rgb.count={n})", BLUR_REPORT_PATH)
     if br["frames_processed"] != n:
         rep.error("E_PRIVACY_BLUR", f"frames_processed={br['frames_processed']} but capture.rgb.count={n}", BLUR_REPORT_PATH)
     covered = {r["frame_id"] for r in br["per_frame"]}

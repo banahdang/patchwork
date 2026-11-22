@@ -1,8 +1,8 @@
-# ADR 0001 — 세션 데이터 형식 (세션 계약 v1.2.0)
+# ADR 0001 — 세션 데이터 형식 (세션 계약 v1.2.1)
 
 - 상태: **제안** (S8 QA 검수 → S0 HUB 승인 시 "채택")
 - 날짜: 2026-11-21 (개정 2026-11-22) · 작성: S1 TD · 카드: T-001, T-001b
-- 계약 버전: `1.2.0` (`meta.json`의 `schema_version`). 이력: 1.0.0 (최초 제출) → 1.1.0 (HD-01·HD-06·HD-07, MINOR) → 1.2.0 (HD-12 원본 보존·블러, T-002 CR, T-007 CR-T007-8, QA T-001 F-2, MINOR). 상세는 11장 변경 기록
+- 계약 버전: `1.2.1`(검증기·계약 문서). 세션의 `meta.json` `schema_version`은 형식 버전(MAJOR.MINOR만 의미)이라 PATCH에서 예제는 `1.2.0` 그대로다. 이력: 1.0.0 (최초 제출) → 1.1.0 (HD-01·HD-06·HD-07, MINOR) → 1.2.0 (HD-12 원본 보존·블러, T-002 CR, T-007 CR-T007-8, QA T-001 F-2, MINOR) → 1.2.1 (QA T-001b 조건 A·B, PATCH). 상세는 11장 변경 기록
 - 관련 문서: 04(3.1 세션 형식, P0.1~P0.2), 06(5장 동의·셔터·홈 구역), 07(6장 Observation), 09(1장 좌표계·시간), HUB 공지 2026-11-21, `운영/결정기록.md` HD-01·HD-04·HD-06·HD-07·HD-12
 - 구현: `contracts/session.schema.json`, `contracts/intrinsics.schema.json`, `contracts/raw_manifest.schema.json`★, `contracts/blur_report.schema.json`★, `contracts/session.files.json`, `contracts/regions.json`, `contracts/conventions.py`, `contracts/validate.py`, `contracts/inbox.md`, `contracts/inbox.py`, `contracts/examples/`, `contracts/tests/`
 
@@ -82,7 +82,7 @@ sessions/
 - 상위 폴더 = `meta.region_id`. 하위 구역은 폴더가 아니라 `meta.area_id`.
 - 전역 키: `session_uuid`(UUID). 사람이 읽는 키: `{region_id}/{session_id}`.
 - **`raw/`와 계약 파일은 한 번 쓰면 수정하지 않는다.** 바뀌는 것은 `derived/`뿐. v1.1부터 `raw/`는 메타데이터 일부가 아니라 **받은 원본 파일 그대로**다(영상·zip 바이트 동일).
-  - **예외 (HD-12, v1.2)**: `raw/`의 원본은 **없어도 된다** — 클라우드용 내보내기 사본에는 처음부터 없고, 맥에서는 블러 확인 7일 뒤 지운다. 이때 `raw/raw_manifest.json`이 남아 크기·SHA-256·메타데이터를 증명한다. 매니페스트에서 바뀔 수 있는 값은 항목의 `present`·`purged_utc`뿐이다(3.12).
+  - **예외 (HD-12, v1.2)**: `raw/`의 원본은 **없어도 된다** — 클라우드용 내보내기 사본에는 처음부터 없고, 맥에서는 블러 확인 뒤 7일 안에 지운다(넘기면 경고). 이때 `raw/raw_manifest.json`이 남아 크기·SHA-256·메타데이터를 증명한다. 매니페스트에서 바뀔 수 있는 값은 항목의 `present`·`purged_utc`뿐이다(3.12).
 - 영상은 계약 루트 파일이 아니다. 원본은 `raw/`, 프레임은 `rgb/` (CR-7, HD-06 수용).
 
 ### 3.2 meta.json
@@ -275,8 +275,9 @@ python contracts/inbox.py --all PATCHWORK_data/sessions/_inbox
 
 1. **블러는 쓰기 전에 한다.** 변환기(T-002)는 맥에서 돈다. 프레임을 메모리에서 꺼내(영상은 추출, zip은 압축 해제) 얼굴·번호판을 블러한 뒤에만 `rgb/`에 쓴다. 블러 전 프레임은 디스크에 남지 않는다. 블러로 바뀐 프레임만 다시 인코딩한다(PNG는 무손실, 5.1). 기록은 `privacy/blur_report.json`, `meta.privacy.faces_blurred`·`plates_blurred = true`.
 2. **원본은 맥에만 둔다.** 세션 `raw/`의 원본 영상·zip·GPX는 맥의 `PATCHWORK_data/`에만 있다. 클라우드(GPU 서버, Claude 작업 공간)에는 내보내기 사본(`recon.io.export`)만 올린다. 사본의 `raw/`에는 `raw_manifest.json`만 있다.
-3. **7일 뒤 지우고 매니페스트만 남긴다.** 블러를 확인한 뒤 7일이 지나면 `purge-raw --yes`로 원본을 지운다(T-009 4.3-3). 지우기 전에 SHA-256을 다시 확인하고, 항목을 `present: false`, `purged_utc`로 바꾼다. 기록은 `admin/raw_purge_log.csv`, `_inbox` 쪽은 `contracts/inbox.md` 3-9.
-4. 블러 구현·검사는 T-002(S2), 블러 누락 표본 검사는 S8이 맡는다. 계약은 기계로 확인할 수 있는 부분(플래그, 보고 파일, 프레임 수)만 거부한다.
+3. **블러 확인 뒤 7일 안에 지우고 매니페스트만 남긴다.** 블러를 확인한 뒤 7일 안에 `purge-raw --yes`로 원본을 지운다. 넘기면 경고(T-009 4.3-3, HD-12). 지우기 전에 SHA-256을 다시 확인하고, 항목을 `present: false`, `purged_utc`로 바꾼다. 기록은 `admin/raw_purge_log.csv`, `_inbox` 쪽은 `contracts/inbox.md` 3-9.
+4. 블러 구현·검사는 T-002(S2), 블러 누락 표본 검사는 S8이 맡는다. 계약은 기계로 확인할 수 있는 부분(플래그, 보고 파일, 모델 목록·SHA-256 형식, 프레임 수)만 거부한다.
+5. **S8 육안 점검 대상**: 보고에 적힌 모델이 **실제로 얼굴·번호판을 찾았는지**, 블러가 빠진 프레임이 없는지는 계약이 확인할 수 없다(`example-none` 같은 가짜 모델 이름과 임의의 64자 해시도 형식만 맞으면 통과한다). 세션마다가 아니라 표본으로 S8이 `rgb/` 프레임을 눈으로 본다(HD-12, 20장).
 
 **`raw/raw_manifest.json`** (`contracts/raw_manifest.schema.json`, T-002 CR-1 형식 채택):
 
@@ -314,13 +315,19 @@ python contracts/inbox.py --all PATCHWORK_data/sessions/_inbox
 | 원본 있음 + 항목 없음 | `E_RAW_MANIFEST`(기록 없이 지워질 수 있음) |
 | 원본 있음 + `present: false` | `E_RAW_MANIFEST`(삭제 실패) |
 | 매니페스트 형식 오류, 다른 세션의 `session_id` | `E_RAW_MANIFEST` |
-| 1.2 이상, `raw/` 폴더(또는 `capture.video`)가 있는데 매니페스트 없음 | `E_RAW_MANIFEST` |
+| 1.2 이상, `raw/` 폴더·`capture.video`·`pose_source: arkit`(NeRFCapture zip) 중 하나가 있는데 매니페스트 없음(`raw/`가 통째로 사라진 zip 세션 포함) | `E_RAW_MANIFEST` |
+| `capture.video.file`을 덮는 항목의 `role`이 `capture_video`가 아님 | `E_RAW_MANIFEST` |
 
 - 원본이 없어도 되는 완화는 **모든 1.x 세션**에 적용한다. 원본 삭제는 HD-12에 따른 의무라서, 1.1.0으로 변환된 세션도 삭제 뒤에 유효해야 한다. 매니페스트를 반드시 두라는 요구만 1.2 이상에 적용한다.
 - 내보내기 사본에서는 `present: true`인데 파일이 없다. 맥 사본에서 기록 없이 사라진 원본과 구별하지 못한다(9장 한계).
 
 **`privacy/blur_report.json`** (`contracts/blur_report.schema.json`, 최소 필드만 계약, 나머지는 변환기 자유):
-`report_version`(semver), `backend.name`, `frames_total`, `frames_processed`, `per_frame[].frame_id`. 1.2 이상에서 `frames_processed = capture.rgb.count`, `per_frame`이 모든 프레임을 덮어야 한다(`E_PRIVACY_BLUR`, T-002 CR-3).
+`report_version`(semver), `backend.name`, `backend.models[]`(`name`, `sha256`), `frames_total`, `frames_processed`, `per_frame[].frame_id`. 1.2 이상에서 `E_PRIVACY_BLUR`(T-002 CR-3, QA T-001b F-1):
+
+- `backend.models`는 비어 있으면 안 된다. 항목마다 `sha256`은 소문자 16진수 64자이고 전부 0이면 안 된다.
+- `frames_total`과 `frames_processed`는 세션의 실제 프레임 수(`capture.rgb.count`, `rgb/`·CSV 행 수)와 같아야 한다.
+- `per_frame`이 모든 프레임을 덮어야 한다.
+- 테스트용 백엔드도 모델 항목이 필요하다(예제는 `example-none-stub.bin`과 임의 해시). 모델이 진짜 얼굴을 찾았는지는 위 항 5, S8 몫.
 
 ---
 
@@ -411,7 +418,7 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 4. 시각: 생성 시각(UTC) ↔ `t_device = 0` → `container_metadata`. 아이폰의 `com.apple.quicktime.creationdate`는 시간대 오프셋이 붙은 현지 시각이므로 UTC로 바꾼다. GPX와 겹치는지 확인한다.
 5. `pose_source = "sfm"`(D1-V 기본값, 3.3), `stabilization` = 메모 `stab=`(없으면 `unknown`), `world_frame`·`pose_convention`·`poses.csv` 없음.
 6. SfM(GLOMAP/COLMAP)은 별도 작업으로 `derived/sfm_{tool}_{ver}/`에 쓴다(3.9). 보통 GPU 서버에서 내보내기 사본에 대해 돈다.
-7. 클라우드로는 `recon.io.export`의 사본만 보낸다(`raw/`에는 매니페스트만). 맥 원본은 7일 뒤 `purge-raw`(3.12).
+7. 클라우드로는 `recon.io.export`의 사본만 보낸다(`raw/`에는 매니페스트만). 맥 원본은 블러 확인 뒤 7일 안에 `purge-raw`로 지운다(3.12).
 
 예제: `contracts/examples/valid/sessions/zz-misc/20261207_iph13mini_001/` (작은 실제 QuickTime 영상, 세로 회전 메타데이터, `derived/sfm_glomap_0.0.0-example/`, `raw/raw_manifest.json`, `privacy/blur_report.json` 포함). 내보내기 사본·삭제 후 상태는 `valid_variants.json`의 V01·V02.
 
@@ -505,7 +512,7 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 ## 9. 결과와 영향
 
 - 좋아지는 점: 앱이 바뀌어도(영상 → NeRFCapture → 포크 → 자체 앱, WebXR) 변환기만 바꾸면 된다. 좌표·시각·단위·회전 오류 대부분이 저장 전에 걸린다. 사용자는 이름 규칙을 외울 필요 없이 원본과 메모 한 줄만 남긴다.
-- 비용: 변환기(T-002)가 시각 대응·프레임 추출·블러·순번 부여를 맡는다. `raw/`에 원본을 통째로 두는 비용은 7일 뒤 삭제(3.12)로 맥에서도 한시적이다. 검증기는 `raw/`에 남은 원본의 SHA-256을 계산한다(긴 영상은 수 초, `--no-raw-hash`로 생략 가능).
+- 비용: 변환기(T-002)가 시각 대응·프레임 추출·블러·순번 부여를 맡는다. `raw/`에 원본을 통째로 두는 비용은 블러 확인 뒤 7일 안에 삭제(3.12)해야 하므로 맥에서도 한시적이다. 검증기는 `raw/`에 남은 원본의 SHA-256을 계산한다(긴 영상은 수 초, `--no-raw-hash`로 생략 가능).
 - 알려진 한계:
   - 값 자체가 다른 규약으로 계산됐지만 선언은 맞는 경우, 이미지 상하 반전, 1 m 미만으로만 움직인 mm 단위 오류, 0.5 px 주점 차이는 검출하지 않는다.
   - 영상 컨테이너 생성 시각이 녹화 시작인지(끝이 아닌지)는 실기기로 확인해야 한다. 끝이라면 `t_device = duration_s` 쪽 쌍으로 바꾼다.
@@ -514,7 +521,7 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
   - IMU 축·외부 파라미터는 잠정. 깊이 형식은 LiDAR 기기 확보 시 재확인.
   - 기본 카메라 앱의 흔들림 보정은 끌 수 없을 수 있다(HD-04) → `stabilization` 공변량으로만 처리.
   - 내보내기 사본(`present: true`인데 파일 없음)과 맥에서 기록 없이 사라진 원본을 검증기가 구별하지 못한다. 맥 쪽은 `purge-raw`가 기록을 남기는 것에 기댄다.
-  - 블러가 실제로 모든 얼굴을 찾았는지는 계약이 확인하지 못한다(S8 표본 검사). 계약은 플래그·보고 파일·프레임 수만 본다.
+  - 블러가 실제로 모든 얼굴을 찾았는지는 계약이 확인하지 못한다(**S8 육안 점검 대상**, 3.12 항 5). 계약은 플래그·보고 파일·모델 목록과 해시 형식·프레임 수만 본다.
 
 ---
 
@@ -544,3 +551,4 @@ function onXRFrame(time, frame) {                 // time: DOMHighResTimeStamp, 
 | 1.0.0 | 2026-11-21 | T-001 | 최초 제출: 세션 폴더, `meta.json`, 자세 규약 `patchwork-gl-c2w-v1`, 시각 대응, 검증기 |
 | 1.1.0 | 2026-11-21 | T-001 | HD-01·HD-06·HD-07: 자세 없는 영상 세션(`pose_source`, `frames.csv`, `capture.video`), `derived/sfm_*`, `zz-misc` + `area_id`, `_inbox` 메모, `file_mtime` 시간대 |
 | **1.2.0** | 2026-11-22 | T-001b | **HD-12**: `raw/raw_manifest.json`(원본 없이도 통과, SHA-256 대조, 1.2부터 필수), `privacy/blur_report.json` + `meta.privacy` 필수(1.2), 3.12 블러·원본 보존. **T-007 CR-T007-8**: `area=` 지역 접두사 오류(메모, 모든 지역), `area_id` 같은 규칙(1.2). **QA T-001 F-2**: `sfm_meta` 개수 대조. **T-002 CR-2·5·6**: NeRFCapture 파일 번호 정렬, 스파이크 순번 재부여 명시, `W_TZ_REGION`, `pose_source = sfm`의 뜻. 거부 예제 36 → 52종, 정상 변형 8종 |
+| **1.2.1** | 2026-11-22 | T-001b 조건 | **QA T-001b 조건 A·B (F-1, F-2) + F-3·F-5**: `E_PRIVACY_BLUR`에 `backend.models` 비어 있음·SHA-256 형식·전부 0·`frames_total` 불일치 거부, 원본 삭제 문구를 HD-12("블러 확인 뒤 7일 안에, 넘기면 경고")로 통일, 영상 항목 `role` 확인, `pose_source: arkit`(NeRFCapture zip) 1.2 세션은 `raw/`가 통째로 없어도 매니페스트 필수(S23 스파이크 세션은 원본을 `raw/`에 두지 않는 현재 예제와 맞추려고 제외, 스파이크 원본 보존은 T-005에서 결정), 매니페스트 `name`에 `.`·`..` 금지, `E_AREA_ID`·`area=` 메시지가 고칠 값을 보여 줌. **PATCH로 판단**: 1.2.0 문서가 이미 "모델 SHA-256·프레임 수를 본다"(T-002 CR-3)고 적었고 위 검사는 그 의도를 구현한 버그 수정이다. 1.2.0은 방금(2026-11-22) 나와 실제 세션이 없고, 1.1 이하는 영향 없다(1.2 게이트). 다만 1.2.0 검증기를 통과하던 세션이 새로 거부될 수 있다(모델 목록이 빈 보고, `frames_total` 불일치, 매니페스트 없는 1.2 세션, 영상 `role` 오류). 거부는 형식 오류만 걸러내므로 올바른 변환기 출력은 영향이 없다. 예제의 `models: []`는 `example-none-stub.bin`으로 바꿨다. 거부 예제 52 → 56종 |

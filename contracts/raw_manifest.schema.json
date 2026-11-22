@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:patchwork:contracts:raw-manifest:1",
   "title": "PATCHWORK raw/raw_manifest.json (session contract 1.2)",
-  "description": "Record of every original file received into a session's raw/ folder (HUB HD-12). Written by the converter when the session is created. The media may later leave raw/: export copies for the cloud never contain them, and purge-raw deletes them on the Mac 7 days after the blur was confirmed. The manifest stays, so size, SHA-256 and metadata of the originals remain provable. Only 'present' and 'purged_utc' of an entry may change after creation. Cross-file rules (session_id, files on disk vs entries, size/SHA-256 of files still present, capture.video.file covered) are enforced by contracts/validate.py. See docs/adr/0001-session-format.md 3.12.",
+  "description": "Record of every original file received into a session's raw/ folder (HUB HD-12). Written by the converter when the session is created. The media may later leave raw/: export copies for the cloud never contain them, and purge-raw deletes them on the Mac within 7 days after the blur was confirmed (deadline; a warning once it is exceeded). The manifest stays, so size, SHA-256 and metadata of the originals remain provable. Only 'present' and 'purged_utc' of an entry may change after creation. Cross-file rules (session_id, files on disk vs entries, size/SHA-256 of files still present, capture.video.file covered) are enforced by contracts/validate.py. See docs/adr/0001-session-format.md 3.12.",
   "type": "object",
   "additionalProperties": false,
   "required": ["manifest_version", "session_id", "created_utc", "files"],
@@ -51,10 +51,10 @@
           "minLength": 1,
           "maxLength": 255,
           "pattern": "^[^/\\\\]+$",
-          "not": {"const": "raw_manifest.json"}
+          "not": {"enum": ["raw_manifest.json", ".", ".."]}
         },
         "role": {
-          "description": "capture_* = the capture media (purged after 7 days); gpx_day_track = the day GPX; other = anything else.",
+          "description": "capture_* = the capture media (deleted within 7 days after the blur was confirmed); capture.video.file must be covered by a capture_video entry; gpx_day_track = the day GPX; other = anything else.",
           "enum": ["capture_video", "capture_nerfcapture_zip", "capture_spike_zip", "gpx_day_track", "other"]
         },
         "bytes": {"type": "integer", "minimum": 0},

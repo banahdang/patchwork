@@ -72,7 +72,7 @@ file=IMG_0412.MOV scene=S1 method=M3 len=15 env=outdoor region=zz-misc area=lund
 6. 영상: `rgb/`에 프레임을 추출한다(ADR 0001 3.8: 기본 2 fps, 회전 메타데이터 적용, 원본 해상도). **모든 입력원의 프레임은 메모리에서 얼굴·번호판을 블러한 뒤에만 디스크에 쓴다**(HD-12, `privacy/blur_report.json`, ADR 3.12). 원본(`raw/`)과 함께 `raw/raw_manifest.json`을 쓴다.
 7. `contracts/validate.py`를 통과해야 `sessions/{region}/`에 넣는다. 실패한 줄은 `_inbox`에 남기고 보고한다.
 8. 처리한 줄은 그날 폴더의 `converted.csv`(`file,session_id,converter_version,converted_utc`)에 적는다.
-9. **원본 삭제 (HD-12, v1.2)**: 블러 전 원본은 맥 밖으로 나가지 않는다. 변환·블러를 확인한 뒤 **7일이 지나면** `purge-raw --yes`로 세션 `raw/`의 촬영 미디어와 `_inbox`의 원본을 지운다. 지우기 전에 `raw/raw_manifest.json`의 SHA-256을 다시 확인하고, 매니페스트 항목은 `present: false`·`purged_utc`로 바꾼다(ADR 0001 3.12). 삭제 기록은 `admin/raw_purge_log.csv`. 원본이 모두 지워진 날 폴더는 `inbox_archive/`로 옮긴다(남겨 두면 `inbox.py --all`이 `E_INBOX_FILE`을 낸다).
+9. **원본 삭제 (HD-12, v1.2)**: 블러 전 원본은 맥 밖으로 나가지 않는다. 변환·블러를 확인한 뒤 **7일 안에** `purge-raw --yes`로 세션 `raw/`의 촬영 미디어와 `_inbox`의 원본을 지운다. 블러 확인 뒤 7일 안에 삭제하고, 넘기면 경고가 뜬다. 지우기 전에 `raw/raw_manifest.json`의 SHA-256을 다시 확인하고, 매니페스트 항목은 `present: false`·`purged_utc`로 바꾼다(ADR 0001 3.12). 삭제 기록은 `admin/raw_purge_log.csv`. 원본이 모두 지워진 날 폴더는 `inbox_archive/`로 옮긴다(남겨 두면 `inbox.py --all`이 `E_INBOX_FILE`을 낸다).
 
 ## 4. 예
 

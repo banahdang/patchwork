@@ -197,7 +197,8 @@ def test_versions_agree():
     major, minor, _ = map(int, v.CONTRACT_VERSION.split("."))
     assert (major, minor) == (v.SUPPORTED_MAJOR, v.SUPPORTED_MINOR)
     for s in (IPHONE, S23, VIDEO):
-        assert json.loads((s / "meta.json").read_text())["schema_version"] == v.CONTRACT_VERSION
+        # session format = MAJOR.MINOR of the contract; a PATCH (validator/doc fix) does not change the format
+        assert json.loads((s / "meta.json").read_text())["schema_version"].rsplit(".", 1)[0] == v.CONTRACT_VERSION.rsplit(".", 1)[0]
 
 
 def test_every_error_code_documented_and_used_codes_exist():
@@ -347,3 +348,86 @@ def test_blur_rules_only_from_1_2(tmp_path):
     meta["schema_version"] = "1.1.0"
     (d / "meta.json").write_text(json.dumps(meta))
     assert v.validate_session(d).ok
+
+
+# ---------------------------------------------------------------- 1.2.1: blur report content, role, raw/ gone, area message
+
+def _blur_edit(d, fn):
+    p = d / "privacy" / "blur_report.json"
+    br = json.loads(p.read_text())
+    fn(br)
+    p.write_text(json.dumps(br))
+
+
+@pytest.mark.parametrize(
+    "edit, needle",
+    [
+        (lambda b: b["backend"].__setitem__("models", []), "backend/models"),
+        (lambda b: b["backend"].pop("models"), "models"),
+        (lambda b: b["backend"]["models"][0].__setitem__("sha256", "0" * 64), "all zeros"),
+        (lambda b: b["backend"]["models"][0].__setitem__("sha256", "abc"), "sha256"),
+        (lambda b: b["backend"]["models"][0].__setitem__("sha256", "G" * 64), "sha256"),
+        (lambda b: b["backend"]["models"].append({"name": "x"}), "sha256"),
+        (lambda b: b.__setitem__("frames_total", b["frames_total"] + 1), "frames_total"),
+        (lambda b: b.__setitem__("frames_total", 0), "frames_total"),
+    ],
+)
+def test_blur_report_content_rules(tmp_path, edit, needle):
+    d = _copy(S23, tmp_path)
+    assert v.validate_session(d).ok
+    _blur_edit(d, edit)
+    rep = v.validate_session(d)
+    assert rep.error_codes == {"E_PRIVACY_BLUR"}
+    assert any(needle in e.message for e in rep.errors)
+
+
+def test_blur_report_content_rules_only_from_1_2(tmp_path):
+    d = _copy(S23, tmp_path)
+    _blur_edit(d, lambda b: b["backend"].__setitem__("models", []))
+    meta = json.loads((d / "meta.json").read_text())
+    meta["schema_version"] = "1.1.0"
+    (d / "meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).ok
+
+
+def test_video_entry_must_have_capture_video_role(tmp_path):
+    d = _copy(VIDEO, tmp_path)
+    mp = d / "raw" / "raw_manifest.json"
+    man = json.loads(mp.read_text())
+    entry = next(e for e in man["files"] if "raw/" + e["name"] == json.loads((d / "meta.json").read_text())["capture"]["video"]["file"])
+    entry["role"] = "gpx_day_track"
+    mp.write_text(json.dumps(man))
+    rep = v.validate_session(d)
+    assert rep.error_codes == {"E_RAW_MANIFEST"}
+    assert any("capture_video" in e.message for e in rep.errors)
+
+
+def test_zip_session_needs_manifest_even_without_raw_folder(tmp_path):
+    d = _copy(IPHONE, tmp_path)
+    shutil.rmtree(d / "raw")
+    assert v.validate_session(d).error_codes == {"E_RAW_MANIFEST"}
+    meta = json.loads((d / "meta.json").read_text())
+    meta["schema_version"] = "1.1.0"
+    (d / "meta.json").write_text(json.dumps(meta))
+    assert v.validate_session(d).ok  # 1.1 sessions have no manifest duty
+
+
+def test_manifest_name_dot_is_rejected(tmp_path):
+    d = _copy(IPHONE, tmp_path)
+    mp = d / "raw" / "raw_manifest.json"
+    man = json.loads(mp.read_text())
+    man["files"][0]["name"] = ".."
+    mp.write_text(json.dumps(man))
+    assert "E_RAW_MANIFEST" in v.validate_session(d).error_codes
+
+
+def test_area_id_message_shows_the_value_to_write(tmp_path):
+    d = _copy(VIDEO, tmp_path)
+    meta = json.loads((d / "meta.json").read_text())
+    for bad, fix in [("zz-misc-zz-misc-lund", "zz-misc-lund"), ("zz-misc-se-malmo-hamn", "zz-misc-hamn")]:
+        meta["area_id"] = bad
+        (d / "meta.json").write_text(json.dumps(meta))
+        msgs = [e.message for e in v.validate_session(d).errors if e.code == "E_AREA_ID"]
+        assert msgs and repr(fix) in msgs[0]
+    assert v.strip_region_prefixes("zz-misc-zz-misc-x") == "x"
+    assert v.strip_region_prefixes("zz-misc") == ""

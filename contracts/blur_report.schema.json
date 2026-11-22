@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:patchwork:contracts:blur-report:1",
   "title": "PATCHWORK privacy/blur_report.json (session contract 1.2, minimum fields)",
-  "description": "Record of the face / licence-plate blur that the converter applied before any frame was written (HUB HD-12, T-002 CR-3). Required from schema 1.2 together with meta.privacy.faces_blurred = plates_blurred = true. Only the fields below are contract; the converter may add more (thresholds, boxes, timings). validate.py checks frames_processed = meta.capture.rgb.count and that per_frame covers every frame. Whether the blur actually found every face is checked by S8 (sampled review), not by this schema.",
+  "description": "Record of the face / licence-plate blur that the converter applied before any frame was written (HUB HD-12, T-002 CR-3). Required from schema 1.2 together with meta.privacy.faces_blurred = plates_blurred = true. Only the fields below are contract; the converter may add more (thresholds, boxes, timings). validate.py checks backend.models (non-empty, valid and non-zero SHA-256), frames_total = frames_processed = the session's real frame count, and that per_frame covers every frame (v1.2.1). Whether the blur actually found every face is checked by S8 (sampled review), not by this schema.",
   "type": "object",
   "additionalProperties": true,
   "required": ["report_version", "backend", "frames_total", "frames_processed", "per_frame"],
@@ -11,10 +11,23 @@
     "backend": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["name"],
+      "required": ["name", "models"],
       "properties": {
         "name": {"description": "e.g. egoblur-gen2, opencv-yunet+yolov9-plate", "type": "string", "minLength": 1, "maxLength": 80},
-        "models": {"description": "Model files with their SHA-256 (empty for test backends).", "type": "array"}
+        "models": {
+          "description": "Model files that did the blur, each with the lower-case hex SHA-256 of the file. Never empty, SHA-256 never all zeros (validate.py; a blur that used no model is a skipped blur). Whether the model really found the faces is a S8 visual check, not a contract rule.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["sha256"],
+            "properties": {
+              "name": {"description": "Free label; recon writes file/kind instead - any identifying fields are allowed.", "type": "string", "minLength": 1, "maxLength": 120},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        }
       }
     },
     "frames_total": {"type": "integer", "minimum": 0},
