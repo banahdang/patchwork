@@ -1,0 +1,21 @@
+# Exact environment in which the tests passed (S5 2026-11-21, re-checked by S8 QA in a fresh
+# venv): Linux x86_64, Python 3.13.18. pyproj 3.8.0 bundles PROJ 9.8.1, which chooses the
+# EPSG operations recorded in meta.json - keep these versions for reproducible ground truth.
+#   pip install -r requirements.lock
+# Wheels exist for Linux x86_64 and macOS arm64 (macOS >= 14 for pyproj) with Python 3.12 /
+# 3.13 (checked with `pip download --only-binary`); numpy 2.5.5 and pyproj 3.8.0 have no
+# Python 3.11 wheels -> on 3.11 use requirements.txt; meta.json["versions"] records what ran.
+certifi==2026.11.20
+charset-normalizer==3.5.2
+idna==3.20
+iniconfig==2.3.1
+laspy==2.7.0
+lazrs==0.8.2
+numpy==2.5.5
+packaging==26.3
+pluggy==1.7.0
+Pygments==2.21.0
+pyproj==3.8.0
+pytest==9.2.0
+requests==2.34.2
+urllib3==2.8.0
