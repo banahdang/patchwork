@@ -1,0 +1,8 @@
+# T-005 spike. HUB deploys the prebuilt dist/ folder (publish dir).
+# If Netlify ever builds from git instead, base = "xr/android-webxr-spike".
+[build]
+  command = "npm ci && npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"

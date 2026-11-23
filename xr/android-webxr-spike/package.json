@@ -1,0 +1,25 @@
+{
+  "name": "patchwork-android-webxr-spike",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "PATCHWORK T-005: Galaxy S23 Chrome WebXR motion-coupled navigation + camera frame capture spike",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview --host --port 4173",
+    "test": "node --test test/*.test.mjs",
+    "test:export": "node --test test/export.test.mjs && python3 test/validate_export.py",
+    "test:smoke": "python3 test/smoke_headless.py"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@sparkjsdev/spark": "2.4.0",
+    "fflate": "0.8.3",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "jpeg-js": "0.4.4",
+    "vite": "8.3.8"
+  }
+}

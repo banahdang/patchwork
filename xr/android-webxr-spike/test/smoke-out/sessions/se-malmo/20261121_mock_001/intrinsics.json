@@ -1,0 +1,33 @@
+{
+  "model": "pinhole",
+  "width": 270,
+  "height": 585,
+  "fx": 450.410502,
+  "fy": 450.410502,
+  "cx": 133.38,
+  "cy": 289.8675,
+  "source": {
+    "type": "webxr_projection_matrix",
+    "projection_matrix": [
+      3.336374088264929,
+      0,
+      0,
+      0,
+      0,
+      1.5398649638145827,
+      0,
+      0,
+      0.012,
+      -0.009,
+      -1.00010000500025,
+      -1,
+      0,
+      0,
+      -0.1000050002500125,
+      0
+    ],
+    "original_width": 540,
+    "original_height": 1170,
+    "note": "views[0].projectionMatrix + XRCamera 540x1170; stored image scaled to 270x585, rows top-down"
+  }
+}

@@ -1,0 +1,112 @@
+{
+ "S1 start screen": {
+  "ok": true,
+  "support": "immersive-ar 미지원 → 안드로이드 크롬 + Google Play AR 서비스가 필요합니다. 관람자 미리보기는 가능",
+  "build": "20261121T1312Z-5c06f72-dirty",
+  "errors": []
+ },
+ "S2 viewer preview": {
+  "ok": true,
+  "hud": {
+   "mode": "관람자 · 경로",
+   "fps": "0 (1%↓ 1)",
+   "extra": "스플랫 40,000 · procedural street (n=40000, seed=7)"
+  },
+  "frames": 44,
+  "pixel_std": [
+   63.4,
+   43.2
+  ],
+  "unique_colours": [
+   1773,
+   1770
+  ],
+  "errors": []
+ },
+ "S4 camera denied -> guidance, 0 frames, viewer fallback": {
+  "ok": true,
+  "sessions_created": 0,
+  "text": "카메라 권한이 필요합니다\n\n참가자 모드는 후면 카메라로 지금 있는 공간을 기록해야 시작할 수 있습니다 (06 문서 1장). 카메라 권한이 거부되어 기록을 시작하지 않았습니다.\n\n저장된 프레임: 0\n\n크롬 주소창 왼쪽"
+ },
+ "S5 motion denied -> 걸음 감지 불가, recording continues": {
+  "ok": true,
+  "banner": "동작 센서가 차단되어 걸음 감지를 할 수 없습니다 (사이트 설정 → 동작 센서 허용). 다른 기능은 정상",
+  "steps": "0 (불가)",
+  "saved": 9
+ },
+ "S3 mock XR full pipeline -> zip -> validate.py": {
+  "ok": true,
+  "zip": "SIMULATED_patchwork_se-malmo_20261121_mock_001.zip",
+  "export": {
+   "ok": true,
+   "name": "SIMULATED_patchwork_se-malmo_20261121_mock_001.zip",
+   "bytes": 558140,
+   "frames": 34,
+   "sessionId": "20261121_mock_001",
+   "seconds": 0.1,
+   "warnings": []
+  },
+  "checks": {
+   "upright_sampled": "17/17",
+   "upright_ok": true,
+   "frames": 34,
+   "poses": 34,
+   "shutter_intervals": 6,
+   "frames_inside_shutter": 0,
+   "simulated_marked": true,
+   "mode_events": [
+    "scale:10",
+    "shutter_close",
+    "shutter_open",
+    "shutter_close",
+    "shutter_open",
+    "shutter_close",
+    "shutter_open",
+    "shutter_close"
+   ],
+   "perf": {
+    "frames": 50,
+    "mean_fps": 1.5,
+    "p50_fps": 4,
+    "low1_fps": 4,
+    "splat_count": 40000,
+    "splat_source": "procedural street (n=40000, seed=7)",
+    "js_heap_max_mb": 19,
+    "framebuffer_scale": 1,
+    "drawing_buffer": [
+     412,
+     915
+    ]
+   },
+   "hud_saved_max": 18,
+   "hud_seen_seated": true,
+   "hud_scales_seen": [
+    1,
+    3,
+    10
+   ],
+   "hud_steps_max": 26,
+   "hud_fields": {
+    "hMode": "모의·원격 (B)",
+    "hScale": "×1",
+    "hFps": "1 (1%↓ 1)",
+    "hFrames": "17 +2",
+    "hSteps": "26 (켬)",
+    "hTrack": "정상 · 상실 0",
+    "hDist": "실제 0.66 m · 트윈 15.25 m",
+    "hBuild": "20261121T1312Z-5c06f72-dirty",
+    "hExtra": "스플랫 40,000 · 경과 00:33 · 힙 19 MB · 동작센서 ok · 카메라 540×1170 → 저장 270×585",
+    "banner": null,
+    "saved": 18,
+    "mode": "remote",
+    "scale": 1,
+    "shutterClosed": false,
+    "tracking": "normal",
+    "motion": "ok",
+    "steps": 26
+   },
+   "validator": "OK   /home/claude/patchwork/xr/android-webxr-spike/test/smoke-out/sessions/se-malmo/20261121_mock_001  (0 error(s), 0 warning(s))"
+  },
+  "errors": []
+ }
+}

@@ -1,0 +1,13 @@
+# Netlify headers for the T-005 spike (copied to dist/ by Vite).
+# index.html / build.json must never be cached so a new build shows a new HUD build id.
+/
+  Cache-Control: no-cache
+/index.html
+  Cache-Control: no-cache
+/build.json
+  Cache-Control: no-cache
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
