@@ -109,7 +109,9 @@ def main(argv=None, *, backend=None) -> int:
     ap.add_argument("--face-model", help="explicit face model file")
     ap.add_argument("--lp-model", help="explicit licence-plate model file")
     ap.add_argument("--egoblur-gen", type=int, default=2, choices=[1, 2])
-    ap.add_argument("--blur-device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    # HD-29: EgoBlur on Apple MPS returned zero detections without raising (M1 Pro, 2026-11-23),
+    # so mps is not offered for conversion. The selftest keeps it for diagnosis only.
+    ap.add_argument("--blur-device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--extract-fps", type=float, default=2.0, help="video frames per second into rgb/ (ADR 3.8: 2)")
     ap.add_argument("--video-time-anchor", choices=["start", "end"], default="start", help="container creation time = start (default) or end of recording")
     ap.add_argument("--video-pose-source", choices=["sfm", "none"], default="sfm", help="ADR 5.3: D1-V = sfm")
