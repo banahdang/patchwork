@@ -1,0 +1,531 @@
+"""P0 evaluation orchestrator: sessions -> methods x durations -> metrics -> JSON + CSV.
+
+    python -m recon.eval run --sessions <export root or one session> --out <results root> \
+        [--methods FF-MA,FF-DA3,FF-VG,FF-PI3] [--durations 15,30,60] [--gt-root <gt_lidar root>] \
+        [--ttpo off|full|split] [--run-sfm] [--b1-init FF-VG]
+
+Per session: validate (contracts) -> choose the pose reference (S: derived/sfm_*, A: device
+poses) -> optional reference SfM -> session alignment to ground-truth ENU (once) -> for each
+duration: split (held-out rule), stage only the input frames, leak check -> for each method:
+worker subprocess in the method's environment (timeout = TIMEOUT) -> metrics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+from PIL import Image
+
+from recon.eval import geo_align, heldout, splits
+from recon.eval.gaussians import POINTS_TO_GAUSSIANS_RULE, scale_intrinsics
+from recon.eval.methods import BASELINES, PHASE1, all_specs
+from recon.eval.methods.base import MethodOutput
+from recon.eval.metrics import appearance as ap
+from recon.eval.metrics import geometry as gm
+from recon.eval.metrics import pose as pm
+from recon.eval.metrics.resources import env_info, file_mib
+from recon.eval.results import new_result, write_csv, write_result
+from recon.eval.session import Session, find_sessions, load_session
+
+TIMEOUTS_S = {"feedforward": 600, "baseline_B1": 1800, "baseline_B2": 14400, "synthetic": 600}
+EMPTY_MIN_GAUSSIANS = 1000
+EMPTY_BLANK_FRACTION = 0.95
+REPEAT_SCENES = {"S1", "S2", "S3", "S4"}
+INPUT_VIEW_SANITY_DB = 12.0  # gross pose/intrinsics convention errors render ~6-10 dB
+REPO = Path(__file__).resolve().parents[2]
+
+
+def python_for_env(env: str) -> str:
+    v = os.environ.get(f"PATCHWORK_PY_{env.upper()}")
+    if v:
+        return v
+    root = os.environ.get("PATCHWORK_VENVS")
+    if root and (Path(root) / env / "bin" / "python").exists():
+        return str(Path(root) / env / "bin" / "python")
+    return sys.executable
+
+
+def stage_inputs(sess: Session, split: splits.Split, stage: Path) -> Path:
+    inp = stage / "input"
+    if inp.exists():
+        shutil.rmtree(inp)
+    inp.mkdir(parents=True)
+    for fid in split.input_ids:
+        src = sess.rgb[fid]
+        dst = inp / src.name
+        try:
+            dst.symlink_to(src.resolve())
+        except OSError:
+            shutil.copy(src, dst)
+    files = sorted(inp.iterdir())
+    # leak guard: by id and by content (QA A10)
+    staged_ids = [int(p.stem) for p in files]
+    splits.assert_no_leak(staged_ids, split.heldout_ids, files, [sess.rgb[h] for h in split.heldout_ids])
+    if set(staged_ids) != set(split.input_ids):
+        raise splits.LeakError("staging folder does not hold exactly the input frames")
+    return inp
+
+
+def assert_sfm_clean(ref, split: splits.Split) -> None:
+    """R1 (QA 3): an SfM folder used as B1/B2 INPUT must not have registered a held-out frame. Folders made by this
+    harness leave the held-out candidates out, but a ``derived/sfm_*`` from another route might not."""
+    leaked = sorted(set(int(i) for i in ref.ids) & set(int(i) for i in split.heldout_ids))
+    if leaked:
+        raise splits.LeakError(f"LEAK_SFM_INCLUDES_HELDOUT: {ref.folder.name} registers held-out frames {leaked[:8]}"
+                               f"{' ...' if len(leaked) > 8 else ''} ({len(leaked)} of {len(split.heldout_ids)}); "
+                               "rebuild it with --run-sfm in a new session copy or remove the folder")
+
+
+def pose_reference(sess: Session, prefer: Optional[str] = None):
+    """(name, {frame_id: T}, sparse points or None, metric?)"""
+    if sess.path_kind == "A":
+        return f"device_{sess.pose_source}", {i: T for i, T in zip(sess.frame_ids, sess.device_T)}, None, True
+    order = [prefer] if prefer else []
+    order += ["glomap", "colmap"] + [k for k in sess.sfm if not k.startswith("sfm_")]
+    for k in order:
+        if k and k in sess.sfm:
+            ref = sess.sfm[k]
+            return f"sfm_{ref.tool}_{ref.tool_version}", ref.pose_of(), ref.points, False
+    return None, {}, None, False
+
+
+def run_worker(code: str, spec, inp: Path, out: Path, a, config: str, repeats: int, extra: list[str]) -> dict:
+    py = python_for_env(spec.env)
+    cmd = [py, "-m", "recon.eval.worker", "--method", code, "--input", str(inp), "--out", str(out),
+           "--config", config, "--repeats", str(repeats), "--device", a.device] + extra
+    if a.truth:
+        cmd += ["--truth", str(a.truth)]
+    w = a.weights.get(code)
+    if w:
+        cmd += ["--weights", w]
+    key = "baseline_" + code if spec.kind == "baseline" else spec.kind
+    timeout = a.timeout if a.timeout is not None else TIMEOUTS_S.get(key, 600)
+    env = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    t0 = time.time()
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO), env=env, timeout=timeout * max(1, repeats) + 120, capture_output=True, text=True)
+    except subprocess.TimeoutExpired:
+        return {"status": "TIMEOUT", "error": f"> {timeout} s", "wall_s": time.time() - t0}
+    st = out / "status.json"
+    if not st.is_file():
+        return {"status": "CRASH", "error": (proc.stderr or proc.stdout)[-3000:], "wall_s": time.time() - t0}
+    s = json.loads(st.read_text())
+    s["wall_s"] = time.time() - t0
+    if s.get("status") == "OK" and s.get("timing_s", {}).get("total_warm", 0) > timeout:
+        s["status"] = "TIMEOUT"
+    (out / "worker_log.txt").write_text((proc.stdout or "")[-20000:] + "\n--- stderr ---\n" + (proc.stderr or "")[-20000:])
+    return s
+
+
+POSE_VALUE_KEYS = ("ate_sim3", "ate_pct", "ate_spread_ratio", "are_deg", "rpe_1s", "rpe_1f", "sim3_scale", "ate_se3_m", "scale_err_pct", "degenerate")
+POSE_GIVEN_TEXT = "입력 자세 — 비교 불가"
+
+
+def mark_pose_given(pmx: dict, flags: list) -> dict:
+    """P-07 (5): the model was handed the device poses (C-pose), so its output poses are the input poses.
+    ATE/ARE/RPE would be ~0 and must not be read, ranked or highlighted. The numbers are kept only under
+    ``values_not_comparable`` for debugging; the alignment (needed by the geometry metrics) stays."""
+    kept = {k: v for k, v in pmx.items() if k not in POSE_VALUE_KEYS}
+    kept["pose_given_as_input"] = True
+    kept["comparable"] = False
+    kept["display"] = POSE_GIVEN_TEXT
+    kept["values_not_comparable"] = {k: pmx[k] for k in POSE_VALUE_KEYS if k in pmx}
+    flags.append("POSE_GIVEN_AS_INPUT: " + POSE_GIVEN_TEXT + " (ATE/ARE/RPE excluded from best and ranking)")
+    return kept
+
+
+def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref_poses, ref_points, metric_ref: bool,
+             r: dict, run_dir: Path, a, align_info: Optional[dict], gt) -> None:
+    flags = r["flags"]
+    # ------------------------------------------------------------ pose
+    T_est = mo.c2w
+    ids = mo.frame_ids
+    if set(ids) != set(split.input_ids):
+        flags.append("OUTPUT_FRAMES_DIFFER_FROM_INPUT")
+    pose_align = None
+    if ref_poses:
+        try:
+            pairs = pm.associate_by_id(ids, [i for i in ids if i in ref_poses])
+            sel = [ids[i] for i, _ in pairs]
+            Te = np.stack([T_est[ids.index(f)] for f in sel])
+            Tr = np.stack([ref_poses[f] for f in sel])
+            tt = np.array([sess.t[sess.frame_ids.index(f)] for f in sel])
+            if metric_ref:
+                min_spread = 0.5
+            elif ref_points is not None and len(ref_points):
+                min_spread = 0.1 * float(np.median(np.linalg.norm(ref_points - Tr[:, :3, 3].mean(0), axis=1)))
+            else:
+                min_spread = 0.0
+            pmx = pm.pose_metrics(Te, Tr, tt, rpe_dt=1.0, min_spread=min_spread, metric_reference=metric_ref)
+            pmx["reference"] = ref_name
+            pmx["n_reference_missing"] = len(ids) - len(sel)
+            flags += pmx.pop("flags")
+            pose_align = pmx["alignment"]
+            if r.get("config") == "C-pose":
+                pmx = mark_pose_given(pmx, flags)
+            r["pose"] = pmx
+        except pm.AssociationError as exc:
+            r["pose"] = {"reference": ref_name, "error": str(exc)}
+            flags.append("POSE_REFERENCE_INCOMPLETE")
+    else:
+        r["pose"] = {"reference": None, "note": "no reference (S path without SfM yet)"}
+    if r.get("config") == "C-pose" and not r["pose"].get("pose_given_as_input"):
+        r["pose"].update({"pose_given_as_input": True, "comparable": False, "display": POSE_GIVEN_TEXT})
+    # ------------------------------------------------------------ appearance (held-out)
+    from recon.eval.render import make_renderer
+
+    render, rname = make_renderer(mo.gaussians, a.renderer if a.renderer != "auto" else None)
+    pos = {f: T for f, T in zip(ids, T_est)}
+    kk = {f: k for f, k in zip(ids, mo.intrinsics)}
+    pairs = []
+    rdir = run_dir / "renders"
+    rdir.mkdir(parents=True, exist_ok=True)
+    blank = []
+    split_scores = []
+    for n_h, h in enumerate(split.heldout_ids):
+        if h not in split.neighbours:
+            flags.append(f"HELDOUT_{h}_NO_NEIGHBOURS")
+            continue
+        fa, fb = split.neighbours[h]
+        if fa not in pos or fb not in pos:
+            flags.append(f"HELDOUT_{h}_NEIGHBOUR_POSE_MISSING")
+            continue
+        Th = heldout.interpolate_pose(pos[fa], pos[fb], 0.5)
+        k = heldout.mean_intrinsics([kk[fa], kk[fb]])
+        gt_img, (W, H), (sx, sy) = heldout.load_eval_image(sess.rgb[h])
+        ke = scale_intrinsics(k, sx, sy)
+        img, alpha = render(Th, ke, gt_img.shape[1], gt_img.shape[0])
+        blank.append(float(np.mean(alpha < 0.5)))
+        if a.ttpo != "off":
+            scene = float(np.median(np.linalg.norm(mo.gaussians.means - Th[:3, 3], axis=1)))
+            if a.ttpo == "full":
+                Tt = heldout.ttpo(mo.gaussians, Th, ke, gt_img, None, scene, device=a.device)
+                img_t, _ = render(Tt, ke, gt_img.shape[1], gt_img.shape[0])
+                split_scores.append({"frame_id": h, "psnr_db": ap.psnr(img_t, gt_img), "ssim": ap.ssim(img_t, gt_img)})
+            else:
+                L, R = heldout.half_masks(*gt_img.shape[:2])
+                sR, sL = heldout.score_masks(*gt_img.shape[:2])
+                vals = []
+                for fit, score in ((L, sR), (R, sL)):
+                    Tt = heldout.ttpo(mo.gaussians, Th, ke, gt_img, fit, scene, device=a.device)
+                    img_t, _ = render(Tt, ke, gt_img.shape[1], gt_img.shape[0])
+                    vals.append((ap.psnr(img_t, gt_img, mask=score), ap.ssim(img_t, gt_img, mask=score)))
+                split_scores.append({"frame_id": h, "psnr_db": float(np.mean([v[0] for v in vals])), "ssim": float(np.mean([v[1] for v in vals]))})
+        pairs.append((h, img, gt_img, alpha))
+        if n_h < a.save_renders:
+            Image.fromarray((np.clip(img, 0, 1) * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_render.png")
+            Image.fromarray((gt_img * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_gt.png")
+    rows, summ = ap.score_frames(pairs, use_lpips=a.lpips, lpips_device=a.device if a.device != "cpu" else "cpu")
+    with open(run_dir / "per_frame.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["frame_id", "psnr_db", "ssim", "lpips_alex", "hole_pct", "psnr_cc_db"])
+        for x in rows:
+            w.writerow([x.frame_id, x.psnr_db, x.ssim, x.lpips_alex, x.hole_pct, x.psnr_cc_db])
+    app = {"ttpo": "off", "heldout_init": "neighbor_interp_mid", "heldout_leak": False, "renderer": rname,
+           "eval_long_side_px": heldout.EVAL_LONG_SIDE, **summ}
+    if a.ttpo != "off":
+        app["ttpo_" + a.ttpo] = {"psnr_db": float(np.mean([s["psnr_db"] for s in split_scores])) if split_scores else None,
+                                 "ssim": float(np.mean([s["ssim"] for s in split_scores])) if split_scores else None,
+                                 "heldout_leak": a.ttpo == "full", "params": heldout.TTPO_PARAMS}
+    r["appearance"] = app
+    if blank and np.mean([b >= EMPTY_BLANK_FRACTION for b in blank]) == 1.0:
+        r["status"] = "EMPTY"
+        flags.append("EMPTY: every held-out render is >= 95 % blank")
+    # ------------------------------------------------------------ sanity: input views must re-render well
+    chk = [ids[0], ids[len(ids) // 2], ids[-1]]
+    vals = []
+    for f in chk:
+        gt_img, _, (sx, sy) = heldout.load_eval_image(sess.rgb[f])
+        img, _ = render(pos[f], scale_intrinsics(kk[f], sx, sy), gt_img.shape[1], gt_img.shape[0])
+        vals.append(ap.psnr(img, gt_img))
+    r["sanity"] = {"input_view_psnr_db": float(np.mean(vals)), "frames": chk, "threshold_db": INPUT_VIEW_SANITY_DB}
+    if np.mean(vals) < INPUT_VIEW_SANITY_DB:
+        flags.append(f"SANITY_INPUT_VIEW_PSNR_LOW ({np.mean(vals):.1f} dB): check pose/intrinsics conversion of this wrapper")
+    # ------------------------------------------------------------ geometry
+    r["geometry"] = geometry_for(mo, pose_align, align_info, gt, flags)
+
+
+def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optional[dict], gt, flags: list) -> dict:
+    if gt is None:
+        return {"aligned": False, "reason": "NO_GT", "note": "no ground truth for this region"}
+    if align_info is None or not align_info.get("accepted"):
+        if align_info.get("reason") == "NOT_IMPLEMENTED":
+            return {"aligned": False, "reason": "NOT_IMPLEMENTED", "note": "neutral reference cloud not implemented -> GEO not judgeable (not D)"}
+        return {"aligned": False, "reason": "ALIGN_FAILED", "note": "session alignment failed or missing -> GEO not judgeable (not D)"}
+    if pose_align is None:
+        return {"aligned": False, "reason": "NO_POSE_ALIGN", "note": "no pose alignment to the reference"}
+    to_ref = gm.Sim3(pose_align["scale"], np.asarray(pose_align["R"]), np.asarray(pose_align["t"]))
+    to_enu = gm.Sim3.from_dict(align_info["transform"]).compose(to_ref)
+    g = mo.gaussians
+    keep = g.opacity > 0.5
+    P = to_enu.apply(g.means[keep])
+    cams = to_enu.apply(mo.c2w[:, :3, 3])
+    if len(P) == 0:
+        return {"aligned": True, "reason": "EMPTY_MODEL", "note": "no opaque Gaussians"}
+    if len(P) > 300_000:
+        P = P[np.random.default_rng(0).choice(len(P), 300_000, replace=False)]
+    n = gm.estimate_normals(P, 12)
+    cam_h = float(np.median(cams[:, 2]))
+    ground, facade = gm.select_eval_points(P, cams, n, cam_h)
+    out = {"aligned": True, "align_dof": align_info["icp"]["dof"],
+           "scale_observable": align_info["icp"]["observability"].get("scale_observable"),
+           "horizontal_observable": align_info["icp"]["observability"].get("horizontal_observable"),
+           "align_fitness": align_info["icp"]["fitness"], "align_inlier_rmse_m": align_info["icp"]["inlier_rmse_m"],
+           "n_ground": int(ground.sum()), "n_facade": int(facade.sum()), "rmse_cut_m": 2.0}
+    # R2: with an unobservable scale the metre values rest on the camera-height prior (1.45 m): usable to compare
+    # methods against each other (same alignment), not as absolute accuracy, and never highlighted as best.
+    if out["scale_observable"] is False:
+        out["judgeable"] = "relative_only"
+        out["judgeable_note"] = "스케일=사전값(카메라 높이), 상대 비교만"
+        flags.append("GEO_RELATIVE_ONLY: scale from the camera-height prior, compare methods only (not absolute accuracy)")
+    else:
+        out["judgeable"] = "absolute"
+    near = np.ones(len(P), bool)
+    if ground.sum() >= 2000:
+        d = gm.vertical_to_surface(P[ground], gt.ground)
+        s = gm.summarize(d, taus=(0.25,))
+        out.update({"ground_med_m": s["median_m"], "acc025_pct": s["acc_0.25_pct"], "rmse_m": s["rmse_m"], "p90_m": s["p90_m"],
+                    "rmse_excluded_pct": s["rmse_excluded_pct"]})
+    else:
+        out["ground_med_m"] = None
+        out["reason"] = "FEW_GROUND_POINTS"
+        flags.append(f"GEO1_NOT_JUDGEABLE: {int(ground.sum())} ground candidates < 2000")
+    out["facade_med_m"] = None
+    out["facade_note"] = "building outlines not wired yet (Catastro / Lantmateriet footprints) -> GEO-2 pending"
+    if not out["horizontal_observable"]:
+        out["facade_note"] = "horizontal unobservable -> GEO-2 not judgeable"
+    # all-class C2C (QA default point-to-plane), accuracy and completeness inside the reconstructed area
+    c = gm.c2c(P[near], gt.points, taus=(0.10, 0.25), with_completeness=False)
+    out["c2c_all"] = c
+    box_lo, box_hi = cams.min(0) - 10.0, cams.max(0) + 10.0
+    gt_in = gt.ground[np.all((gt.ground[:, :2] >= box_lo[:2]) & (gt.ground[:, :2] <= box_hi[:2]), axis=1)]
+    out["completeness_pct"] = gm.completeness(gt_in, P, 0.25) if len(gt_in) else None
+    # sensitivity 5.5-9: per-method ICP (shape-only error)
+    try:
+        res = gm.icp_point_to_plane(P, gt.points, gm.Sim3(), dof=7 if out["scale_observable"] else 6)
+        pg = res.transform.apply(P[ground]) if ground.sum() else None
+        out["per_method_icp"] = {"accepted": res.accepted,
+                                 "ground_med_m": float(np.median(gm.vertical_to_surface(pg, gt.ground))) if pg is not None and len(pg) else None}
+    except Exception as exc:  # noqa: BLE001
+        out["per_method_icp"] = {"error": str(exc)}
+    return out
+
+
+def session_alignment(sess: Session, ref_poses: dict, ref_points, gt, out_dir: Path) -> Optional[dict]:
+    if gt is None or not sess.gps:
+        return None
+    if ref_points is None or len(ref_points) < 100:
+        return {"accepted": False, "reason": "NOT_IMPLEMENTED", "note": "no neutral reference cloud (S: SfM sparse points; A: triangulation pending)"}
+    ids = sorted(ref_poses)
+    T = np.stack([ref_poses[i] for i in ids])
+    t = np.array([sess.t[sess.frame_ids.index(i)] for i in ids])
+    from contracts.validate import parse_utc
+
+    t0 = parse_utc(sess.meta["time"]["start_utc"]).timestamp()
+    try:
+        info = geo_align.align_session(ref_points, T, t, t0, sess.gps, gt, sess.path_kind, sess.meta.get("method_code"))
+    except gm.GeoRangeError as exc:
+        info = {"accepted": False, "error": str(exc), "flags": ["GEO_RANGE_ERROR"]}
+    (out_dir / "session_alignment.json").write_text(json.dumps(info, indent=1, default=float))
+    if info.get("transform"):
+        from recon.eval.metrics.geometry import Sim3
+
+        S = Sim3.from_dict(info["transform"])
+        try:
+            geo_align.overlay_png(out_dir / "alignment_topview.png", gt.points, S.apply(ref_points), S.apply(T[:, :3, 3]))
+        except Exception as exc:  # noqa: BLE001 - the picture is a QA aid, never fatal
+            info.setdefault("flags", []).append(f"overlay picture failed: {exc}")
+    return info
+
+
+def run_session(path: Path, a) -> list[dict]:
+    sess = load_session(path, validate=not a.no_validate)
+    info = sess.info()
+    out_dir = Path(a.out) / sess.region / sess.session_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if a.run_sfm and sess.path_kind == "S" and not any(k in sess.sfm for k in ("glomap",)):
+        from recon.eval import sfm
+
+        sfm.run_reference(sess, a)
+        sess = load_session(path, validate=False)
+    ref_name, ref_poses, ref_points, metric_ref = pose_reference(sess, a.ref)
+    sigma_s = None
+    if "glomap" in sess.sfm and "colmap" in sess.sfm:
+        from recon.eval import sfm
+
+        sigma_s = sfm.sigma_s(sess.sfm["glomap"], sess.sfm["colmap"])
+    gt = geo_align.load_gt(Path(a.gt_root) / sess.region) if a.gt_root else None
+    align_info = session_alignment(sess, ref_poses, ref_points, gt, out_dir) if gt is not None else None
+    sfm_ref = None
+    if ref_name and not metric_ref:
+        r0 = next(v for k, v in sess.sfm.items() if f"sfm_{v.tool}_{v.tool_version}" == ref_name)
+        sfm_ref = {"tool": r0.tool, "tool_version": r0.tool_version, **(r0.meta.get("stats") or {}),
+                   "registered_pct": 100.0 * r0.meta.get("frames_registered", 0) / max(r0.meta.get("frames_input", 1), 1),
+                   "sigma_s_pct": sigma_s}
+    session_json = {"info": info, "validation": sess.validation, "reference": ref_name, "sfm_ref": sfm_ref,
+                    "alignment": align_info, "gt": None if gt is None else gt.source, "splits": {}, "env": env_info()}
+    results = []
+    for dur in a.durations:
+        if info["actual_duration_s"] + 0.5 < dur and not sess.manual:
+            session_json["splits"][str(dur)] = {"skipped": f"session shorter than {dur} s"}
+            continue
+        sp = splits.make_split(sess.frame_ids, sess.t, sess.manual, dur)
+        if sess.manual and len(sp.input_ids) + len(sp.heldout_ids) < int(dur / splits.GRID_S):
+            session_json["splits"][str(dur)] = {"skipped": "not enough frames", **sp.as_dict()}
+            continue
+        session_json["splits"][str(dur)] = sp.as_dict()
+        inp = stage_inputs(sess, sp, out_dir / f"_stage_{dur}s")
+        for code in a.methods:
+            spec = all_specs()[code]
+            configs = [c for c in a.configs if c in spec.configs] or ["C-img"]
+            if sess.path_kind == "S":
+                configs = [c for c in configs if c != "C-pose"] or ["C-img"]
+            for config in configs:
+                if code == "B2" and dur != 60 and not a.b2_all_durations:
+                    continue
+                r = new_result(info, code, config, dur)
+                r.update({"n_input": len(sp.input_ids), "n_heldout": len(sp.heldout_ids), "input_cap_reduced": False,
+                          "spec": spec.as_dict(), "sfm_ref": sfm_ref,
+                          "params": {"appearance": ap.APPEARANCE_PARAMS, "pose": pm.POSE_PARAMS, "geometry": gm.GEOMETRY_PARAMS,
+                                     "split": splits.SPLIT_PARAMS, "points_to_gaussians": POINTS_TO_GAUSSIANS_RULE}})
+                run_dir = out_dir / f"{code}_{config}_{dur}s"
+                prev = out_dir / f"{code}_{config}_{dur}s.json"
+                if a.skip_existing and prev.is_file() and json.loads(prev.read_text()).get("status") in ("OK", "OOM", "EMPTY"):
+                    results.append(json.loads(prev.read_text()))
+                    continue
+                if run_dir.exists():
+                    shutil.rmtree(run_dir)
+                mout = run_dir / "method_out"
+                repeats = 3 if (info.get("scene") in REPEAT_SCENES and dur == 30 and spec.kind == "feedforward") else 1
+                extra = []
+                if config == "C-pose":
+                    pj = run_dir / "poses_in.json"
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    pj.write_text(json.dumps({"c2w": {str(i): sess.device_T[sess.frame_ids.index(i)].tolist() for i in sp.input_ids},
+                                              "intrinsics": {k: sess.intrinsics[k] for k in ("fx", "fy", "cx", "cy")}}))
+                    extra += ["--poses-json", str(pj)]
+                if code in ("B1", "B2") and a.baseline_steps:
+                    extra += ["--steps", str(a.baseline_steps)]
+                sfm_in = None  # SfM folder handed to the baseline as input (R1 leak check)
+                if code == "B1":
+                    init = out_dir / f"{a.b1_init}_C-img_{dur}s" / "method_out"
+                    if a.b1_fixed_sfm:
+                        sfm_in = next(iter(sess.sfm.values()), None)
+                        if sfm_in is not None:
+                            extra += ["--sfm-dir", str(sfm_in.folder)]
+                    extra += ["--init-dir", str(init)]
+                if code == "B2":
+                    sfm_in = sess.sfm.get("glomap") or next(iter(sess.sfm.values()), None)
+                    if sfm_in is None:
+                        r["status"] = "CRASH"
+                        r["flags"].append("B2 needs a reference SfM folder")
+                        results.append(r)
+                        write_result(out_dir, r)
+                        continue
+                    extra += ["--sfm-dir", str(sfm_in.folder)]
+                if sfm_in is not None:
+                    try:
+                        assert_sfm_clean(sfm_in, sp)
+                    except splits.LeakError as exc:
+                        r["status"] = "CRASH"
+                        r["error"] = str(exc)
+                        r["flags"].append("LEAK_SFM_INCLUDES_HELDOUT")
+                        write_result(out_dir, r)
+                        results.append(r)
+                        print(f"{sess.session_id} {code} {config} {dur}s -> REFUSED: {exc}", flush=True)
+                        continue
+                st = run_worker(code, spec, inp, mout, a, config, repeats, extra)
+                r["status"] = st.get("status")
+                r["env"] = st.get("env") or env_info()
+                r["versions"] = st.get("versions")
+                r["timing_s"] = st.get("timing_s")
+                r["gpu_mem_peak_gib"] = st.get("gpu_mem_peak_gib")
+                if st.get("error"):
+                    r["error"] = st["error"]
+                if r["status"] == "OK":
+                    mo = MethodOutput.load(mout)
+                    r["size"] = {"n_gaussians": len(mo.gaussians), "ply_mib": file_mib(mout / "gaussians.ply"),
+                                 "spz_mib": file_mib(mout / "splat.spz"), "spz_writer": (st.get("spz") or {}).get("writer")}
+                    if len(mo.gaussians) < EMPTY_MIN_GAUSSIANS:
+                        r["status"] = "EMPTY"
+                        r["flags"].append(f"EMPTY: {len(mo.gaussians)} Gaussians < {EMPTY_MIN_GAUSSIANS}")
+                    else:
+                        evaluate(sess, sp, mo, ref_name, ref_poses, ref_points, metric_ref, r, run_dir, a, align_info, gt)
+                write_result(out_dir, r)
+                results.append(r)
+                print(f"{sess.session_id} {code} {config} {dur}s -> {r['status']}"
+                      + (f"  PSNR {r.get('appearance', {}).get('psnr_db', float('nan')):.2f} dB" if r.get("appearance") else ""), flush=True)
+        if not a.keep_stage:
+            shutil.rmtree(out_dir / f"_stage_{dur}s", ignore_errors=True)
+    (out_dir / "session.json").write_text(json.dumps(session_json, indent=1, default=float), encoding="utf-8")
+    return results
+
+
+def parse_args(argv=None):
+    ap_ = argparse.ArgumentParser(prog="python -m recon.eval run", description=__doc__.split("\n\n")[0])
+    ap_.add_argument("--sessions", required=True, type=Path, help="export root (<region>/<session>/) or one session folder")
+    ap_.add_argument("--out", required=True, type=Path)
+    ap_.add_argument("--methods", default=",".join(PHASE1), help=f"comma list; phase 1 = {PHASE1}, baselines = {BASELINES}, synthetic: SYN-GOOD,SYN-NOISY,SYN-PTS")
+    ap_.add_argument("--configs", default="C-img,C-pose")
+    ap_.add_argument("--durations", default="15,30,60")
+    ap_.add_argument("--gt-root", type=Path, help="gt_lidar root holding <region>/clip/*_enu.laz (T-004)")
+    ap_.add_argument("--ref", help="reference SfM tool to use (default glomap, then colmap)")
+    ap_.add_argument("--run-sfm", action="store_true", help="run GLOMAP + COLMAP reference SfM if derived/sfm_glomap_* is missing")
+    ap_.add_argument("--sfm-cross", default="incremental", choices=["incremental", "none"], help="cross tool for sigma_S")
+    ap_.add_argument("--ttpo", default="off", choices=heldout.TTPO_MODES, help="off (default, HD-23) | full (leaky, sensitivity) | split")
+    ap_.add_argument("--renderer", default="auto", choices=["auto", "gsplat", "cpu"])
+    ap_.add_argument("--device", default="cuda")
+    ap_.add_argument("--no-lpips", dest="lpips", action="store_false")
+    ap_.add_argument("--b1-init", default="FF-VG", help="method whose output initialises B1 (the selected model)")
+    ap_.add_argument("--b1-fixed-sfm", action="store_true", help="SA10 sensitivity")
+    ap_.add_argument("--b2-all-durations", action="store_true")
+    ap_.add_argument("--baseline-steps", type=int, help="override B1/B2 optimisation steps (self-test only)")
+    ap_.add_argument("--weights", default="", help="CODE=hf_repo,... (e.g. FF-MA=facebook/map-anything-apache)")
+    ap_.add_argument("--truth", type=Path, help="synthetic truth .npz (SYN-* methods)")
+    ap_.add_argument("--timeout", type=int, help="override the per-method timeout (s)")
+    ap_.add_argument("--save-renders", type=int, default=99, help="held-out render/GT PNG pairs kept per run (default all: QA re-measures PSNR from them)")
+    ap_.add_argument("--keep-stage", action="store_true")
+    ap_.add_argument("--skip-existing", action="store_true", help="keep finished runs (resume after a stop / spot eviction)")
+    ap_.add_argument("--no-validate", action="store_true")
+    a = ap_.parse_args(argv)
+    a.methods = [m.strip() for m in a.methods.split(",") if m.strip()]
+    a.configs = [c.strip() for c in a.configs.split(",") if c.strip()]
+    a.durations = [int(d) for d in a.durations.split(",") if d.strip()]
+    a.weights = dict(kv.split("=", 1) for kv in a.weights.split(",") if "=" in kv)
+    unknown = [m for m in a.methods if m not in all_specs()]
+    if unknown:
+        ap_.error(f"unknown methods {unknown}")
+    return a
+
+
+def main(argv=None) -> int:
+    a = parse_args(argv)
+    sessions = find_sessions(a.sessions)
+    if not sessions:
+        print(f"no sessions under {a.sessions}")
+        return 2
+    a.out.mkdir(parents=True, exist_ok=True)
+    bad = 0
+    for s in sessions:
+        try:
+            run_session(s, a)
+        except Exception as exc:  # noqa: BLE001 - keep going with the next session
+            bad += 1
+            print(f"SESSION FAILED {s}: {type(exc).__name__}: {exc}", flush=True)
+    p = write_csv(a.out)
+    print(f"results: {p}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

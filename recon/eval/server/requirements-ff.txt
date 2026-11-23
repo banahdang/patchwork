@@ -1,0 +1,17 @@
+# GPU server env "ff" (python 3.12, torch 2.5.1+cu124 installed first by bootstrap.sh).
+# Harness, metrics, reference SfM. Upstream model repos are installed from their clones.
+numpy>=1.26,<2.3
+scipy>=1.11
+scikit-image>=0.22
+pillow>=10
+jsonschema>=4.18,<5          # contracts/validate.py
+laspy[lazrs]>=2.5,<3         # T-004 ground truth (.laz)
+pyproj>=3.6,<4               # T-004 ENU frame (tools/gt_lidar)
+pycolmap==4.2.1              # GLOMAP (global_mapping) + COLMAP (incremental_mapping), HD-03
+lpips==0.1.4                 # APP-3 (AlexNet, v0.1)
+torchmetrics>=1.4            # QA A5c cross-check of SSIM
+nvidia-ml-py>=12             # SPD-4 (import name pynvml)
+einops
+safetensors
+huggingface_hub>=0.24
+pytest>=8

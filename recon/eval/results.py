@@ -1,0 +1,117 @@
+"""Result JSON (one file per session x method x config x duration) and the flat CSV.
+
+Field names follow p0_eval rc3 appendix A ("p0-eval-result/1.0", CR-4 draft) with these
+T-003 additions, all recorded so the rc4 decision can be applied without re-running:
+``appearance.ttpo`` = "off" | "full" | "split" (default "off", HD-23), ``appearance.heldout_leak``,
+``appearance.renderer``, ``sanity.input_view_psnr_db``, ``size.spz_writer``, ``params``.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+from recon.eval import HARNESS_VERSION, RESULT_SCHEMA
+
+CSV_COLUMNS = [
+    ("session_id", "session_id"), ("region", "region"), ("scene", "scene"), ("mode", "mode"), ("capture_path", "capture_path"),
+    ("method", "method"), ("config", "config"), ("pose_given_as_input", "pose_given_as_input"), ("duration_s", "duration_s"), ("status", "status"),
+    ("n_input", "n_input"), ("n_heldout", "n_heldout"),
+    ("time_total_warm_s", "timing_s.total_warm"), ("time_infer_s", "timing_s.infer"), ("time_load_cold_s", "timing_s.load_cold"),
+    ("gpu_mem_nvml_gib", "gpu_mem_peak_gib.nvml"), ("gpu_mem_torch_gib", "gpu_mem_peak_gib.torch"),
+    ("n_gaussians", "size.n_gaussians"), ("ply_mib", "size.ply_mib"), ("spz_mib", "size.spz_mib"),
+    ("ate_pct", "pose.ate_pct"), ("ate_sim3", "pose.ate_sim3"), ("are_deg", "pose.are_deg"),
+    ("rpe1s_trans_pct", "pose.rpe_1s.trans_pct"), ("rpe1s_rot_deg", "pose.rpe_1s.rot_rmse_deg"),
+    ("rpe1f_rot_deg", "pose.rpe_1f.rot_rmse_deg"), ("pose_degenerate", "pose.degenerate"), ("pose_reference", "pose.reference"),
+    ("psnr_db", "appearance.psnr_db"), ("ssim", "appearance.ssim"), ("lpips_alex", "appearance.lpips_alex"),
+    ("hole_pct", "appearance.hole_pct"), ("psnr_cc_db", "appearance.psnr_cc_db"), ("ttpo", "appearance.ttpo"),
+    ("renderer", "appearance.renderer"),
+    ("geo_aligned", "geometry.aligned"), ("ground_med_m", "geometry.ground_med_m"), ("facade_med_m", "geometry.facade_med_m"),
+    ("c2c_p2plane_med_m", "geometry.c2c_all.point_to_plane.median_m"), ("acc025_pct", "geometry.acc025_pct"),
+    ("completeness_pct", "geometry.completeness_pct"), ("scale_observable", "geometry.scale_observable"), ("geo_judgeable", "geometry.judgeable"), ("geo_reason", "geometry.reason"),
+    ("horizontal_observable", "geometry.horizontal_observable"),
+    ("input_view_psnr_db", "sanity.input_view_psnr_db"), ("flags", "flags"),
+]
+
+
+def get(d: dict, dotted: str) -> Any:
+    cur: Any = d
+    for k in dotted.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return None
+        cur = cur[k]
+    return cur
+
+
+def new_result(info: dict, method: str, config: str, duration_s: int) -> dict:
+    return {
+        "schema": RESULT_SCHEMA,
+        "harness_version": HARNESS_VERSION,
+        **info,
+        "method": method,
+        "config": config,
+        "pose_given_as_input": config == "C-pose",  # P-07 (5): pose metrics of such a run are not comparable
+        "duration_s": duration_s,
+        "status": None,
+        "flags": [],
+    }
+
+
+def result_name(r: dict) -> str:
+    return f"{r['method']}_{r['config']}_{r['duration_s']}s.json"
+
+
+def write_result(out_dir: Path, r: dict) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / result_name(r)
+    p.write_text(json.dumps(r, indent=1, ensure_ascii=False, default=_default), encoding="utf-8")
+    return p
+
+
+def _default(o):
+    try:
+        import numpy as np
+
+        if isinstance(o, np.generic):
+            return o.item()
+        if isinstance(o, np.ndarray):
+            return o.tolist()
+    except Exception:
+        pass
+    if isinstance(o, Path):
+        return str(o)
+    return str(o)
+
+
+def collect(results_root: Path) -> list[dict]:
+    rows = []
+    for p in sorted(Path(results_root).glob("*/*/*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if d.get("schema") == RESULT_SCHEMA:
+            d["_path"] = str(p.relative_to(results_root))
+            rows.append(d)
+    return rows
+
+
+def write_csv(results_root: Path, out_csv: Path | None = None) -> Path:
+    rows = collect(results_root)
+    out_csv = out_csv or Path(results_root) / "results.csv"
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([c for c, _ in CSV_COLUMNS] + ["json"])
+        for r in rows:
+            vals = []
+            for _, key in CSV_COLUMNS:
+                v = get(r, key)
+                if isinstance(v, list):
+                    v = " | ".join(map(str, v))
+                elif isinstance(v, float):
+                    v = f"{v:.6g}"
+                vals.append("" if v is None else v)
+            w.writerow(vals + [r["_path"]])
+    return out_csv

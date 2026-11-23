@@ -1,0 +1,11 @@
+# CPU-only: metrics, splits, synthetic end-to-end tests, report generator (workspace / Mac).
+# python -m pytest recon/eval/tests   (LPIPS tests skip without torch + lpips)
+numpy>=1.26
+scipy>=1.11
+scikit-image>=0.22           # tests: SSIM cross-check (A5c)
+pillow>=10
+jsonschema>=4.18,<5
+laspy>=2.5,<3                # synthetic GT writes .las (no lazrs needed)
+pyproj>=3.6,<4
+pytest>=8
+# optional: pycolmap==4.2.1  (reference SfM on CPU)

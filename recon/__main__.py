@@ -1,4 +1,4 @@
-"""python -m recon {ingest|export|purge-raw|preview|blur-selftest} [args...]"""
+"""python -m recon {ingest|export|purge-raw|preview|blur-selftest|eval} [args...]  (eval = python -m recon.eval run; see python -m recon.eval)"""
 
 import sys
 
@@ -8,6 +8,7 @@ COMMANDS = {
     "purge-raw": "recon.io.purge_raw",
     "preview": "recon.viz.preview",
     "blur-selftest": "recon.privacy.selftest",
+    "eval": "recon.eval.run_all",
 }
 
 
