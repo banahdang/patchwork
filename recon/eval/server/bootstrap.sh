@@ -122,7 +122,7 @@ if ! "$PW_VENVS/ff/bin/python" -c "import torch, gsplat, mapanything, vggt, pi3,
   # SPZ: official bindings (MIT) from the pinned clone
   "${FFPIP[@]}" "$PW_EXT/spz"
 fi
-"${FFPIP[@]}" freeze > "$PW_REPORTS/_env/freeze_ff.txt"
+uv pip freeze --python "$PW_VENVS/ff/bin/python" > "$PW_REPORTS/_env/freeze_ff.txt"
 
 # ---------------------------------------------------------------- 6. env "da3": Depth Anything 3 (numpy<2, xformers)
 if [ ! -x "$PW_VENVS/da3/bin/python" ]; then
@@ -135,7 +135,7 @@ if ! "$PW_VENVS/da3/bin/python" -c "import torch, depth_anything_3, scipy, pynvm
   "${DAPIP[@]}" -e "$PW_EXT/Depth-Anything-3"
   "${DAPIP[@]}" scipy pillow "laspy[lazrs]" pyproj nvidia-ml-py jsonschema
 fi
-"${DAPIP[@]}" freeze > "$PW_REPORTS/_env/freeze_da3.txt"
+uv pip freeze --python "$PW_VENVS/da3/bin/python" > "$PW_REPORTS/_env/freeze_da3.txt"
 
 # ---------------------------------------------------------------- 7. env "anysplat" (phase 2)
 if [ "$PHASE2" -eq 1 ]; then
@@ -149,7 +149,7 @@ if [ "$PHASE2" -eq 1 ]; then
     "${ASPIP[@]}" --no-build-isolation -r "$PW_EXT/AnySplat/requirements.txt"
     "${ASPIP[@]}" scipy pillow nvidia-ml-py
   fi
-  "${ASPIP[@]}" freeze > "$PW_REPORTS/_env/freeze_anysplat.txt"
+  uv pip freeze --python "$PW_VENVS/anysplat/bin/python" > "$PW_REPORTS/_env/freeze_anysplat.txt"
 fi
 
 # ---------------------------------------------------------------- 8. weights (Hugging Face, into $HF_HOME)
