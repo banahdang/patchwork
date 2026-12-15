@@ -100,7 +100,12 @@ test('contract constants are in sync with contracts/*.json (T-001)', () => {
   assert.deepEqual(SCENES.map((s) => s[0]), schema.properties.scene_code.enum);
   assert.deepEqual(METHODS.map((s) => s[0]), schema.properties.method_code.enum);
   const files = JSON.parse(readFileSync(join(CONTRACTS, 'session.files.json'), 'utf8'));
-  assert.equal(files.version, SCHEMA_VERSION);
+  // The contract moved on (T-001b: 1.2.x); the validator accepts any 1.x with minor <= its own, so the spike's emitted
+  // version only has to be the same major and not newer than the contract.
+  const [fa, fb] = files.version.split('.').map(Number);
+  const [sa, sb] = SCHEMA_VERSION.split('.').map(Number);
+  assert.equal(sa, fa, 'same major version');
+  assert.ok(sb <= fb, `spike schema ${SCHEMA_VERSION} must not be newer than contract ${files.version}`);
   assert.equal(files.entries['poses.csv'].header.join(','), POSES_HEADER);
   assert.equal(files.entries['imu.csv'].header.join(','), IMU_HEADER);
   assert.equal(files.entries['gps.csv'].header.join(','), GPS_HEADER);

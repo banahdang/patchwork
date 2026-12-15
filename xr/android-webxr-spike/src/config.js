@@ -35,6 +35,12 @@ export const DEFAULTS = Object.freeze({
   mock_deny: '', // 'camera' | 'motion' : simulate a denied permission (mock only)
   mock_cam_w: 540, // simulated camera image width (texels)
   mock_cam_h: 1170, // simulated camera image height (texels)
+  // T-012 test mode
+  test: 0, // 1 = open the guided test mode (ST-01..ST-10) at start
+  sim: 0, // 1 = virtual-clock simulation of the test mode (needs mock=1): no real user, no real phone
+  sim_run: '', // comma list of scenario ids the simulated participant performs, e.g. ST-01,ST-04
+  sim_render: 0, // 1 = also render the 3D scene in the simulation (slow in headless Chrome)
+  fault: '', // simulation only: shutter_save | fps_drop | track_loss | scale_jump | step_blind (defect injection)
 });
 
 const CLAMPS = {
@@ -87,6 +93,10 @@ export function parseConfig(search = '') {
   cfg.splatPos = parseVec(cfg.splat_pos, 3, [0, 0, 0]);
   cfg.splatQuat = parseVec(cfg.splat_quat, 4, [0, 0, 0, 1]);
   cfg.mock = cfg.mock === 1;
+  cfg.test = cfg.test === 1;
+  cfg.sim = cfg.sim === 1 && cfg.mock;
+  cfg.sim_render = cfg.sim_render === 1;
+  if (!['', 'shutter_save', 'fps_drop', 'track_loss', 'scale_jump', 'step_blind'].includes(cfg.fault) || !cfg.sim) cfg.fault = '';
   cfg.auto = cfg.auto === 1 && cfg.mock;
   cfg.depth = cfg.depth === 1;
   cfg.pip = cfg.pip === 1;

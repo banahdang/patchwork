@@ -190,7 +190,20 @@ export function prepareExport(session, frames, imuRows, { allocateSeq }) {
   const pf = preflight(session, kept, clock);
   errors.push(...pf.errors);
   const warnings = pf.warnings.slice();
-  if (dropped.shutter) warnings.push(`셔터 닫힘 구간의 프레임 ${dropped.shutter}개를 제외했습니다`);
+  // IMU rows and GPS fixes inside a closed interval: the recorder never stores them, so anything found
+  // here is a recorder defect. Count them (meta + test report) instead of dropping them silently.
+  const imuOk = (imuRows || []).filter((r) => r.length === 7 && r.every(Number.isFinite));
+  dropped.imu_invalid = (imuRows || []).length - imuOk.length;
+  const imuKept = imuOk.filter((r) => !inIntervals(r[0], intervals));
+  dropped.imu_shutter = imuOk.length - imuKept.length;
+  const inClosedUtc = (g) => Boolean(clock) && intervals.some(([a, b]) => g.t_utc >= clock.map(a) && g.t_utc <= clock.map(b));
+  dropped.gps_shutter = (session.gps_fixes || []).filter(inClosedUtc).length;
+  const leak = dropped.shutter + dropped.imu_shutter + dropped.gps_shutter > 0;
+  if (leak) {
+    warnings.push(
+      `기록기 결함 가능성: 셔터 닫힘 구간에 프레임 ${dropped.shutter}개 · IMU ${dropped.imu_shutter}행 · GPS ${dropped.gps_shutter}개가 저장돼 있었고 내보내기에서 뺐습니다. 시험 모드에서는 이 세션이 FAIL로 기록됩니다`,
+    );
+  }
   if (dropped.size_change) warnings.push(`이미지 크기가 바뀐 프레임 ${dropped.size_change}개를 제외했습니다 (화면 회전?)`);
   if (errors.length) return { ok: false, errors, warnings };
 
@@ -248,7 +261,6 @@ export function prepareExport(session, frames, imuRows, { allocateSeq }) {
   }
 
   // ---- IMU (outside shutter intervals only) ----
-  const imuKept = (imuRows || []).filter((r) => r.length === 7 && r.every(Number.isFinite) && !inIntervals(r[0], intervals));
   imuKept.sort((a, b) => a[0] - b[0]);
   const hasImu = imuKept.length > 0;
 
@@ -348,6 +360,7 @@ export function prepareExport(session, frames, imuRows, { allocateSeq }) {
           frames_saved_on_device: frames.length,
           frames_exported: kept.length,
           dropped_at_export: dropped,
+          recorder_leak: leak,
           skipped_at_capture: session.stats?.skipped || {},
         },
         shutter_events: (session.shutter_events || []).map((e) => ({ ...e, utc: utcOf(e.t) })),

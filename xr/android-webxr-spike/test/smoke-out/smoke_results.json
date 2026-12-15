@@ -2,24 +2,24 @@
  "S1 start screen": {
   "ok": true,
   "support": "immersive-ar 미지원 → 안드로이드 크롬 + Google Play AR 서비스가 필요합니다. 관람자 미리보기는 가능",
-  "build": "20261121T1312Z-5c06f72-dirty",
+  "build": "20261215T0248Z-f329be5-dirty",
   "errors": []
  },
  "S2 viewer preview": {
   "ok": true,
   "hud": {
    "mode": "관람자 · 경로",
-   "fps": "0 (1%↓ 1)",
+   "fps": "7 (1%↓ 4)",
    "extra": "스플랫 40,000 · procedural street (n=40000, seed=7)"
   },
-  "frames": 44,
+  "frames": 58,
   "pixel_std": [
-   63.4,
+   62.6,
    43.2
   ],
   "unique_colours": [
-   1773,
-   1770
+   1809,
+   1781
   ],
   "errors": []
  },
@@ -32,25 +32,25 @@
   "ok": true,
   "banner": "동작 센서가 차단되어 걸음 감지를 할 수 없습니다 (사이트 설정 → 동작 센서 허용). 다른 기능은 정상",
   "steps": "0 (불가)",
-  "saved": 9
+  "saved": 8
  },
  "S3 mock XR full pipeline -> zip -> validate.py": {
   "ok": true,
-  "zip": "SIMULATED_patchwork_se-malmo_20261121_mock_001.zip",
+  "zip": "SIMULATED_patchwork_se-malmo_20261215_mock_001.zip",
   "export": {
    "ok": true,
-   "name": "SIMULATED_patchwork_se-malmo_20261121_mock_001.zip",
-   "bytes": 558140,
-   "frames": 34,
-   "sessionId": "20261121_mock_001",
+   "zipName": "SIMULATED_patchwork_se-malmo_20261215_mock_001.zip",
+   "bytes": 907506,
+   "frames": 56,
+   "sessionId": "20261215_mock_001",
    "seconds": 0.1,
    "warnings": []
   },
   "checks": {
-   "upright_sampled": "17/17",
+   "upright_sampled": "14/14",
    "upright_ok": true,
-   "frames": 34,
-   "poses": 34,
+   "frames": 56,
+   "poses": 56,
    "shutter_intervals": 6,
    "frames_inside_shutter": 0,
    "simulated_marked": true,
@@ -65,20 +65,20 @@
     "shutter_close"
    ],
    "perf": {
-    "frames": 50,
-    "mean_fps": 1.5,
-    "p50_fps": 4,
-    "low1_fps": 4,
+    "frames": 743,
+    "mean_fps": 21.8,
+    "p50_fps": 29.9,
+    "low1_fps": 4.3,
     "splat_count": 40000,
     "splat_source": "procedural street (n=40000, seed=7)",
-    "js_heap_max_mb": 19,
+    "js_heap_max_mb": 45,
     "framebuffer_scale": 1,
     "drawing_buffer": [
      412,
      915
     ]
    },
-   "hud_saved_max": 18,
+   "hud_saved_max": 56,
    "hud_seen_seated": true,
    "hud_scales_seen": [
     1,
@@ -89,15 +89,15 @@
    "hud_fields": {
     "hMode": "모의·원격 (B)",
     "hScale": "×1",
-    "hFps": "1 (1%↓ 1)",
-    "hFrames": "17 +2",
+    "hFps": "29 (1%↓ 5)",
+    "hFrames": "55",
     "hSteps": "26 (켬)",
     "hTrack": "정상 · 상실 0",
-    "hDist": "실제 0.66 m · 트윈 15.25 m",
-    "hBuild": "20261121T1312Z-5c06f72-dirty",
-    "hExtra": "스플랫 40,000 · 경과 00:33 · 힙 19 MB · 동작센서 ok · 카메라 540×1170 → 저장 270×585",
+    "hDist": "실제 0.69 m · 트윈 66.89 m",
+    "hBuild": "20261215T0248Z-f329be5-dirty",
+    "hExtra": "스플랫 40,000 · 경과 00:33 · 힙 18 MB · 동작센서 ok · 카메라 540×1170 → 저장 270×585",
     "banner": null,
-    "saved": 18,
+    "saved": 56,
     "mode": "remote",
     "scale": 1,
     "shutterClosed": false,
@@ -105,7 +105,7 @@
     "motion": "ok",
     "steps": 26
    },
-   "validator": "OK   /home/claude/patchwork/xr/android-webxr-spike/test/smoke-out/sessions/se-malmo/20261121_mock_001  (0 error(s), 0 warning(s))"
+   "validator": "OK   /home/claude/pw-spike/xr/android-webxr-spike/test/smoke-out/sessions/se-malmo/20261215_mock_001  (0 error(s), 0 warning(s))"
   },
   "errors": []
  }

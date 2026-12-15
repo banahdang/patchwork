@@ -11,6 +11,12 @@
 
 import { ALLOWED_SCALES } from '../config.js';
 
+// meta.json declares the closed intervals with 6 decimals. They are stored OUTWARD-rounded here (start down, end up),
+// so that every frame / IMU row / GPS fix the recorder accepts is also outside the declared interval
+// (round-to-nearest would let a sample in the 0.5 us sliver pass the gate but sit "inside" in the file).
+const floor6 = (x) => Math.floor(x * 1e6 + 1e-6) / 1e6;
+const ceil6 = (x) => Math.ceil(x * 1e6 - 1e-6) / 1e6;
+
 export class ModeState {
   constructor({ baseMode = 'remote', scale = 3 } = {}) {
     if (!ALLOWED_SCALES.includes(scale)) throw new Error(`scale must be one of ${ALLOWED_SCALES}`);
@@ -20,6 +26,7 @@ export class ModeState {
     this.saved = null; // {baseMode, scale} at the moment the shutter closed
     this.intervals = []; // [[tClose, tOpen|null], ...]
     this.events = []; // [{type, t}] for the export log
+    this.faultIgnoreShutter = false; // T-012 simulation only: defect injection (?fault=shutter_save)
   }
 
   get mode() {
@@ -36,7 +43,7 @@ export class ModeState {
     if (this.shutterClosed) return false;
     this.shutterClosed = true;
     this.saved = { baseMode: this.baseMode, scale: this.scale };
-    this.intervals.push([t, null]);
+    this.intervals.push([floor6(t), null]);
     this.events.push({ type: 'shutter_close', t });
     return true;
   }
@@ -45,7 +52,7 @@ export class ModeState {
     if (!this.shutterClosed) return false;
     const last = this.intervals[this.intervals.length - 1];
     // Guarantee a strictly positive interval even for two events in one timer tick.
-    last[1] = Math.max(t, last[0] + 1e-6);
+    last[1] = ceil6(Math.max(t, last[0] + 1e-6));
     this.shutterClosed = false;
     if (this.saved) {
       this.baseMode = this.saved.baseMode;
@@ -78,6 +85,7 @@ export class ModeState {
 
   /** Is a camera frame with time t allowed to be saved? (strictly outside every closed interval) */
   frameAllowed(t) {
+    if (this.faultIgnoreShutter) return true;
     if (this.shutterClosed) return false;
     for (const [a, b] of this.intervals) {
       if (t >= a && (b === null || t <= b)) return false;

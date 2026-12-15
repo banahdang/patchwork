@@ -33,6 +33,7 @@ export class Locomotion {
     this.realDistance = 0; // odometer (real, horizontal)
     this.virtSpeed = 0; // m/s (smoothed) for the comfort vignette
     this.realSpeed = 0;
+    this.faultJump = 0; // T-012 simulation only: teleport (m) on every gain change (?fault=scale_jump)
   }
 
   /** Horizontal unit heading from a camera forward vector (-Z of the view). */
@@ -52,6 +53,7 @@ export class Locomotion {
     if (gain === this.gain) return;
     this.rebase();
     this.gain = gain;
+    if (this.faultJump) this.anchorVirt.x += this.faultJump;
   }
 
   /** Queue one detected in-place step (real-equivalent length times the gain). */

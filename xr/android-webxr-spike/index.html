@@ -57,6 +57,9 @@
         </details>
 
         <div class="buttons">
+          <button id="btnTest" class="test-entry">시험 모드 (검수 시험)</button>
+        </div>
+        <div class="buttons">
           <button id="btnAR" class="primary" disabled>AR 시작 (참가자)</button>
           <button id="btnViewer">관람자 미리보기</button>
           <button id="btnMock" class="dev">모의 XR (개발·시험용)</button>
@@ -88,6 +91,7 @@
           <button id="btnRetry" class="primary">다시 시도</button>
           <button id="btnDeniedViewer">관람자 미리보기로 보기</button>
           <button id="btnDeniedBack">처음으로</button>
+          <button id="btnDeniedTest" class="primary hidden">시험 질문으로 →</button>
         </div>
       </section>
 
@@ -105,6 +109,7 @@
           <div class="wide"><span class="k">빌드</span><b id="hBuild">-</b></div>
           <div class="wide small" id="hExtra"></div>
         </div>
+        <div id="testPanel" class="hidden"></div>
         <div id="banner" class="hidden"></div>
         <div id="thumb" class="hidden"><img alt="last saved frame" /><span>마지막 저장 프레임</span></div>
         <div id="reticle" class="hidden"><div class="ring"></div></div>
@@ -132,6 +137,9 @@
           <div class="buttons"><button id="btnMap">지도 시점</button><button id="btnViewerExit">처음으로</button></div>
         </div>
       </div>
+
+      <!-- ===== T-012 test mode screen (outside AR) ===== -->
+      <section id="testScreen" class="screen hidden"></section>
 
       <!-- ===== export panel ===== -->
       <section id="exportPanel" class="screen hidden">

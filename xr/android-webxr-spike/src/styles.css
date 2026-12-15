@@ -106,3 +106,56 @@ button.shutter.closed { background: rgba(76, 195, 138, 0.95); color: #00150b; }
 }
 #viewerInfo { position: absolute; left: 8px; right: 8px; bottom: 10px; background: rgba(27, 34, 40, 0.9); }
 #overlay.viewer #controls, #overlay.viewer #thumb, #overlay.viewer #seatHint { display: none; }
+
+/* ===== T-012 test mode ===== */
+button.test-entry { width: 100%; font-size: 18px; font-weight: 800; padding: 16px; background: #f2b33d; color: #1b1200; border: none; }
+#testScreen { z-index: 30; }
+#testPanel {
+  position: absolute; top: max(6px, env(safe-area-inset-top)); left: 6px; right: 6px; max-height: 58%; overflow-y: auto;
+  background: rgba(14, 19, 24, 0.9); border-radius: 12px; padding: 8px 10px 10px; z-index: 6;
+}
+#overlay.testing #hud { display: none; }
+#overlay.testing #thumb { display: none; }
+#overlay.testing #banner { top: auto; bottom: 236px; }
+.t-safety { font-size: 14px; line-height: 1.35; color: var(--warn); border-left: 3px solid var(--warn); padding: 3px 7px; margin-bottom: 6px; } /* 13 px minimum (QA U1) */
+.t-safety b { color: #ffd27a; }
+.t-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; color: var(--muted); }
+.t-head b { color: var(--fg); font-size: 15px; }
+.t-prog { height: 5px; background: #2a343b; border-radius: 3px; margin: 4px 0 6px; overflow: hidden; }
+.t-prog div { height: 100%; background: var(--accent); }
+.t-text { font-size: 21px; line-height: 1.35; font-weight: 700; margin: 6px 0; }
+#testScreen .t-text { font-size: 20px; }
+.t-timer { font-size: 36px; font-weight: 800; color: var(--accent); text-align: center; }
+.t-wait { font-size: 14px; color: var(--warn); margin: 4px 0; }
+.t-live { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; margin: 6px 0; }
+.t-live i { color: var(--muted); font-style: normal; font-size: 11px; margin-right: 3px; }
+.t-btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.t-btns.small button { font-size: 13px; padding: 7px 10px; }
+.t-btns button { flex: 1 1 auto; }
+button.t-big { font-size: 20px; font-weight: 700; padding: 15px 12px; min-height: 56px; }
+button.danger { color: #ffb4a6; border-color: #7a3a30; }
+.t-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.t-scale { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0 2px; }
+.t-scale button small { display: block; font-size: 10px; font-weight: 400; }
+.t-scale-l { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.t-int { display: flex; align-items: center; justify-content: center; gap: 22px; margin: 10px 0; }
+.t-int b { font-size: 48px; min-width: 90px; text-align: center; }
+.t-thumb { display: block; max-height: 230px; max-width: 46%; float: right; margin: 0 0 6px 8px; border: 2px solid #fff; border-radius: 4px; }
+.t-verdict { font-size: 34px; font-weight: 900; text-align: center; padding: 10px; border-radius: 12px; margin: 8px 0; }
+.t-verdict.pass { background: #17402c; color: var(--ok); }
+.t-verdict.fail { background: #4a1e17; color: #ff8a73; }
+.t-verdict.skip { background: #2a343b; color: var(--muted); }
+.t-checks { list-style: none; margin: 6px 0; padding: 0; font-size: 13px; }
+.t-checks li { display: grid; grid-template-columns: 18px 1fr; gap: 0 6px; padding: 4px 0; border-top: 1px solid #2a343b; }
+.t-checks .m { grid-row: span 2; }
+.t-checks .v { color: var(--muted); }
+.t-checks .v em { font-style: normal; color: #7f8b92; }
+.t-checks .v em.h { color: var(--warn); }
+.t-checks .c-pass .m { color: var(--ok); } .t-checks .c-fail .m { color: var(--bad); } .t-checks .c-fail .l { color: #ff8a73; font-weight: 700; } .t-checks .c-warn .m { color: var(--warn); }
+.t-list { list-style: none; margin: 8px 0; padding: 0; }
+.t-row { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid #2a343b; }
+.t-row small { display: block; color: var(--muted); font-size: 11px; }
+.t-row button { padding: 9px 14px; }
+.t-chip { font-size: 12px; padding: 3px 8px; border-radius: 10px; background: #2a343b; color: var(--muted); }
+.t-chip.pass { background: #17402c; color: var(--ok); } .t-chip.fail { background: #4a1e17; color: #ff8a73; }
+.t-flash { position: sticky; bottom: 0; background: var(--warn); color: #201400; padding: 8px; border-radius: 8px; font-weight: 700; margin-top: 6px; }

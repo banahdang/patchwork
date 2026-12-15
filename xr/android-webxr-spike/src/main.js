@@ -24,12 +24,19 @@ import { prepareExport } from './record/export-session.js';
 import { writeSessionZip, BlobSink } from './record/zip-export.js';
 import { REGIONS, SCENES, METHODS, PSEUDONYM_RE, DEVICE_ID_RE } from './record/contract.js';
 import { MotionInput, GeoInput, permissionState } from './sensors.js';
+import { TestEngine } from './testmode/engine.js';
+import { SCENARIOS } from './testmode/scenarios.js';
+import { TestStore, SafeStorage, REPORT_SCHEMA } from './testmode/persist.js';
+import { TestUI } from './testmode/ui.js';
+import { fitStepThreshold } from './testmode/calibrate.js';
+import { SimClock, SimBody, SimUser } from './testmode/sim.js';
 
 /* global __BUILD__ */
 const BUILD = __BUILD__;
 const cfg = parseConfig(location.search);
 const $ = (id) => document.getElementById(id);
-const nowS = () => performance.now() / 1000;
+let simClock = null; // T-012 simulation: virtual clock (null on a real device)
+const nowS = () => (simClock ? simClock.nowS() : performance.now() / 1000);
 
 // ------------------------------------------------------------------ renderer
 const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'high-performance' });
@@ -69,6 +76,7 @@ const app = {
   session: null,
   walking: false,
   stepCount: 0,
+  lastStepT: null, // time (s) of the sample on which the detector last emitted a step (ST-05 stop lag)
   pipOn: cfg.pip,
   pipLarge: false,
   lastT: null,
@@ -86,6 +94,12 @@ const app = {
   auto: null,
   device: { model: 'Samsung Galaxy S23', os_version: '' },
   lastSessionKey: null,
+  lastFwd: { x: 0, z: -1 },
+  shutterCloses: 0,
+  arClickT: null,
+  latencyFor: null,
+  frameNo: 0,
+  fpsCache: { fps1s: 0, low1: 0 },
 };
 const motion = new MotionInput(onMotionSample);
 const geo = new GeoInput((pos) => app.recorder?.gps(pos));
@@ -282,15 +296,21 @@ async function beginParticipant(kind, worldFrame) {
   app.lastT = null;
   app.t0 = null;
   app.stepCount = 0;
+  app.lastStepT = null;
   app.walking = false;
   app.pipLarge = false;
   app.captureError = null;
   app.contextLost = false;
-  app.steps = new StepDetector();
+  app.shutterCloses = 0;
+  app.frameNo = 0;
+  const cal = test.store?.getCalibration();
+  app.steps = new StepDetector(cfg.fault === 'step_blind' ? { peakMin: 8 } : cal?.peakMin ? { peakMin: cal.peakMin } : {});
   app.fps = new FpsMeter();
   app.tracking = new TrackingMonitor();
   app.modeState = new ModeState({ baseMode: 'remote', scale: cfg.scale });
+  app.modeState.faultIgnoreShutter = cfg.fault === 'shutter_save';
   app.loco = new Locomotion({ gain: app.modeState.effectiveGain, stepLen: cfg.step_len });
+  if (cfg.fault === 'scale_jump') app.loco.faultJump = 0.6;
   if (!app.depth) app.depth = new DepthProximity({ requested: false, nearM: cfg.near_m });
   try {
     app.capture = new CameraCapture(renderer.getContext());
@@ -306,7 +326,11 @@ async function beginParticipant(kind, worldFrame) {
     app: { version: `${BUILD.version}+${BUILD.id}`.slice(0, 40), build: BUILD.id, runtime: app.device.runtime, user_agent: app.device.user_agent },
     device: { model: kind === 'mock' ? 'SIMULATED mock-xr (desktop/headless)' : app.device.model, os_version: app.device.os_version },
     simulated: kind === 'mock',
+    ...(simClock ? { perf: simClock.perf, now: () => simClock.epochMs() } : {}),
   });
+  app.recorder.session.extensions = {
+    test_mode: { active: test.active, report_id: test.store?.state.report_id ?? null, fault_injected: cfg.fault || null, sim: cfg.sim, build: BUILD.id },
+  };
   app.recorder.statsProvider = collectStats;
   app.lastSessionKey = app.recorder.key;
   await app.recorder.start(worldFrame);
@@ -324,6 +348,14 @@ async function beginParticipant(kind, worldFrame) {
   $('thumb').classList.add('hidden');
   show('overlay');
   updateControls();
+  if (test.active) {
+    test.engine.event('session_start', { sessionKey: app.recorder.key });
+    if (test.pendingBegin) {
+      test.pendingBegin = false;
+      test.engine.begin();
+    }
+    $('overlay').classList.add('testing');
+  } else $('overlay').classList.remove('testing');
   app.recorder.event('participant_start', nowS(), { kind, motion: ms, cfg: { scale: cfg.scale, cap_hz: cfg.cap_hz, cap_scale: cfg.cap_scale, bg: cfg.bg, fb_scale: cfg.fb_scale, depth: cfg.depth } });
 }
 
@@ -344,7 +376,7 @@ function collectStats() {
       detector_total: app.steps.count,
       detector_rejected: app.steps.rejected,
       step_len_m: cfg.step_len,
-      thresholds: STEP_DEFAULTS,
+      thresholds: app.steps.o,
       motion_status: motion.status,
     },
     locomotion: app.loco
@@ -371,7 +403,9 @@ const round2 = (x) => Math.round(x * 100) / 100;
 function onMotionSample(t, ax, ay, az, gx, gy, gz) {
   if (app.mode !== 'participant') return;
   app.recorder?.imu(t, ax, ay, az, gx, gy, gz);
+  if (test.active) test.engine.onMotion(t, ax, ay, az);
   const n = app.steps.push(t, ax, ay, az);
+  if (n) app.lastStepT = t;
   if (n && app.walking && app.modeState.mode === 'remote') {
     for (let k = 0; k < n; k++) app.loco.addStep(app.modeState.scale);
     app.stepCount += n;
@@ -432,6 +466,10 @@ function setReticle(p) {
 function participantFrame(tMs, src) {
   const t = tMs / 1000;
   if (app.t0 === null) app.t0 = t;
+  if (cfg.fault === 'track_loss') {
+    const u = t - app.t0;
+    if (u > 12 && (u - 12) % 20 < 3) src = { ...src, pose: null }; // simulated tracking loss: 3 s every 20 s
+  }
   const dt = app.lastT === null ? 0 : t - app.lastT;
   app.lastT = t;
   app.fps.frame(tMs);
@@ -441,6 +479,7 @@ function participantFrame(tMs, src) {
   if (src.pose) {
     const m = src.pose.matrix;
     const fwd = { x: -m[8], y: -m[9], z: -m[10] };
+    app.lastFwd = { x: fwd.x, z: fwd.z };
     const real = { x: src.pose.position[0], y: src.pose.position[1], z: src.pose.position[2] };
     updateSeatedInput(real, fwd, t);
     const r = app.loco.update(real, fwd, dt);
@@ -457,7 +496,7 @@ function participantFrame(tMs, src) {
     camera.projectionMatrix.fromArray(src.proj);
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
   }
-  renderer.render(twin.scene, camera);
+  if (!(cfg.sim && !cfg.sim_render)) renderer.render(twin.scene, camera);
 
   // ---- capture (after rendering; the camera texture is valid for this callback only)
   let rawGl = false;
@@ -485,6 +524,7 @@ function participantFrame(tMs, src) {
   if (rawGl) renderer.resetState();
 
   app.recorder.tick(t);
+  if (test.active) test.engine.onFrame(t, buildSnapshot(t));
   if (tMs - app.lastHud > 250) {
     app.lastHud = tMs;
     updateHud(t);
@@ -576,6 +616,7 @@ function updateHud(t) {
     banner.textContent = b[0];
     banner.classList.toggle('info', b[1] === 'info');
   }
+  if (test.active) test.ui.render();
   const v = cfg.vignette ? Math.max(0, Math.min(0.85, (app.loco.virtSpeed - app.loco.realSpeed) / 2.5)) : 0;
   $('vignette').style.opacity = String(v);
 }
@@ -626,6 +667,7 @@ async function onShutter() {
   const ms = app.modeState;
   if (!ms.shutterClosed) {
     ms.closeShutter(t); // frames stop at the next XR frame (ModeState.frameAllowed)
+    app.shutterCloses += 1;
     app.loco.setGain(ms.effectiveGain);
     app.loco.pendingStep = 0;
     updateControls();
@@ -704,6 +746,7 @@ function bindControls() {
 
 // ------------------------------------------------------------------ XR session
 async function startXR() {
+  app.arClickT = nowS();
   const probs = settingsProblems(loadSettings());
   if (probs.length) {
     $('startMsg').textContent = probs.join(' · ');
@@ -728,7 +771,7 @@ async function startXR() {
     const cam = await permissionState('camera');
     const detail = `${err?.name || 'Error'}: ${err?.message || err} (camera permission: ${cam})`;
     if (cam === 'denied' || err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
-      showDenied(detail);
+      showDenied(detail, { errName: err?.name || 'Error', errMessage: String(err?.message || err), cameraPermission: cam });
     } else {
       show('start');
       $('startMsg').textContent = `AR 세션을 시작할 수 없습니다 — ${detail}. 크롬과 Google Play AR 서비스를 최신으로 업데이트하세요.`;
@@ -738,7 +781,7 @@ async function startXR() {
   const feats = session.enabledFeatures;
   if (feats && !feats.includes('camera-access')) {
     await session.end().catch(() => {});
-    showDenied('세션은 시작됐지만 camera-access 기능이 허용되지 않았습니다');
+    showDenied('세션은 시작됐지만 camera-access 기능이 허용되지 않았습니다', { errName: 'NoCameraAccessFeature', errMessage: 'session started without camera-access', cameraPermission: 'unknown' });
     return;
   }
   app.session = session;
@@ -798,26 +841,42 @@ async function onXREnd() {
   } else backToStart();
 }
 
-function showDenied(detail) {
+function showDenied(detail, info = {}) {
   $('deniedDetail').textContent = detail || '';
   show('denied');
+  $('btnDeniedTest').classList.toggle('hidden', !test.active);
+  if (test.active) {
+    test.deniedCover = true; // the guidance screen stays visible until the participant moves on
+    test.engine.event('denied', {
+      detail,
+      errName: info.errName ?? null,
+      errMessage: info.errMessage ?? null,
+      cameraPermission: info.cameraPermission ?? null,
+      screen_text: $('denied').innerText,
+    });
+  }
 }
 
 // ------------------------------------------------------------------ mock
 async function startMock() {
+  app.arClickT = nowS();
   const probs = settingsProblems(loadSettings());
   if (probs.length) {
     $('startMsg').textContent = probs.join(' · ');
     return;
   }
   if (cfg.mock_deny === 'camera') {
-    showDenied('모의 실행: 카메라 권한 거부를 흉내 냈습니다 (?mock_deny=camera)');
+    showDenied('모의 실행: 카메라 권한 거부를 흉내 냈습니다 (?mock_deny=camera)', { errName: 'MockNotAllowedError', errMessage: 'simulated camera denial (mock_deny=camera)', cameraPermission: 'denied (simulated)' });
     return;
   }
   app.mock = new MockXRSource(renderer, cfg);
   app.depth = new DepthProximity({ requested: false, nearM: cfg.near_m });
   await beginParticipant('mock', 'webxr_local_floor');
   if (cfg.auto) app.auto = makeAutoScript();
+  if (cfg.sim) {
+    app.mock.script = test.sim.body.script();
+    return; // the simulation driver feeds frames (virtual clock)
+  }
   renderer.setAnimationLoop((tMs) => {
     if (app.mode !== 'participant') return;
     participantFrame(tMs, app.mock.frame(tMs));
@@ -907,6 +966,7 @@ async function exportSession(key) {
   const session = await app.store.getSession(key);
   if (!session) {
     status.textContent = '세션을 찾을 수 없습니다';
+    if (test.active) test.engine.event('export_done', { ok: false, errors: ['세션을 찾을 수 없습니다'], sessionKey: key });
     return null;
   }
   const frames = await app.store.listFrameMeta(key);
@@ -923,6 +983,7 @@ async function exportSession(key) {
   if (!prep.ok) {
     status.textContent = '내보낼 수 없습니다 — 아래 문제를 고친 뒤 세션 목록에서 다시 내보내세요';
     window.__t005.lastExport = { ok: false, errors: prep.errors };
+    if (test.active) test.engine.event('export_done', { ok: false, errors: prep.errors, sessionKey: key });
     return null;
   }
   if (session.session_id !== prep.sessionId) {
@@ -950,9 +1011,13 @@ async function exportSession(key) {
   } catch {
     /* ignore */
   }
-  window.__t005.lastExport = { ok: true, name: prep.zipName, bytes: blob.size, frames: prep.kept.length, sessionId: prep.sessionId, seconds: Number(secs), warnings: prep.warnings };
+  window.__t005.lastExport = { ok: true, zipName: prep.zipName, bytes: blob.size, frames: prep.kept.length, sessionId: prep.sessionId, seconds: Number(secs), warnings: prep.warnings };
+  if (test.active || test.store) {
+    test.store?.addSession({ session_key: key, session_id: prep.sessionId, zip_name: prep.zipName, bytes: blob.size, frames: prep.kept.length, export_seconds: Number(secs), simulated: Boolean(session.simulated), exported_utc: new Date().toISOString(), frames_on_device: frames.length, dropped_at_export: prep.meta.extensions.t005.capture.dropped_at_export, recorder_leak: prep.meta.extensions.t005.capture.recorder_leak });
+  }
   link.click(); // may be ignored without user activation; the button stays
   refreshSessions();
+  if (test.active) test.engine.event('export_done', { ok: true, zipName: prep.zipName, bytes: blob.size, frames: prep.kept.length, seconds: Number(secs), sessionKey: key, sessionId: prep.sessionId, dropped: prep.meta.extensions.t005.capture.dropped_at_export, recorder_leak: prep.meta.extensions.t005.capture.recorder_leak });
   return prep;
 }
 
@@ -1042,6 +1107,266 @@ renderer.domElement.addEventListener('webglcontextlost', (e) => {
   window.__t005.errors.push('webglcontextlost');
 });
 
+
+// ------------------------------------------------------------------ T-012 test mode
+const test = { active: false, suspended: false, store: null, engine: null, ui: null, pendingBegin: false, deniedCover: false, sim: null, timer: null };
+
+function buildSnapshot(t) {
+  const ms = app.modeState;
+  const loco = app.loco;
+  const tr = app.tracking;
+  const mem = performance.memory;
+  const last = ms.intervals[ms.intervals.length - 1];
+  const real = loco.real || { x: 0, y: 0, z: 0 };
+  if (app.frameNo++ % 15 === 0) app.fpsCache = { fps1s: app.fps.fps1s, low1: app.fps.low1 }; // sorting the ring every frame is wasteful
+  const b = bannerText(t);
+  return {
+    t,
+    real: { x: real.x, y: real.y, z: real.z },
+    virt: { x: loco.virt.x, z: loco.virt.z },
+    fwd: { x: app.lastFwd.x, z: app.lastFwd.z },
+    saved: app.recorder.saved,
+    inFlight: app.recorder.inFlight,
+    shutterClosed: ms.shutterClosed,
+    mode: ms.mode,
+    scale: ms.scale,
+    gain: loco.gain,
+    tracking: tr.state,
+    trackTime: { ...tr.time },
+    trackCounts: { ...tr.counts },
+    realDist: loco.realDistance,
+    virtDist: loco.virtDistance,
+    pendingStep: loco.pendingStep,
+    virtSpeed: loco.virtSpeed,
+    detected: app.steps.count,
+    lastStepT: app.lastStepT,
+    moved: app.stepCount,
+    walking: app.walking,
+    motionStatus: motion.status,
+    heapMb: mem ? Math.round(mem.usedJSHeapSize / 1e6) : null,
+    banner: b ? b[0] : null,
+    contextLost: app.contextLost,
+    depth: app.depth ? { status: app.depth.status, nearest: app.depth.nearest ?? null } : null,
+    fps1s: app.fpsCache.fps1s,
+    low1: app.fpsCache.low1,
+    shutterCloses: app.shutterCloses,
+    lastCloseT: last ? last[0] : null,
+    lastOpenT: last && last[1] !== null ? last[1] : null,
+    worldYawDeg: (twin.world.rotation.y * 180) / Math.PI,
+  };
+}
+
+function testEnv() {
+  const d = app.device || {};
+  return {
+    build: BUILD.id,
+    app_version: `${BUILD.version}+${BUILD.id}`,
+    tz_offset_min: new Date().getTimezoneOffset(),
+    cap_hz: cfg.cap_hz,
+    depth: cfg.depth,
+    simulated: app.kind === 'mock' || cfg.mock,
+    fault: cfg.fault || null,
+    device: { model: d.model, os_version: d.os_version, runtime: d.runtime, user_agent: d.user_agent, chrome: d.chrome },
+    page: {
+      url_search: location.search,
+      screen: [screen.width, screen.height],
+      inner: [window.innerWidth, window.innerHeight],
+      dpr: window.devicePixelRatio,
+      xr_supported: xrSupported,
+      secure_context: window.isSecureContext,
+      js_heap_limit_mb: performance.memory ? Math.round(performance.memory.jsHeapSizeLimit / 1e6) : null,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    },
+    settings: (() => {
+      const s = loadSettings();
+      return { region_id: s.region_id, area_slug: s.area_slug, scene_code: s.scene_code, method_code: s.method_code, gps_enabled: s.gps_enabled };
+    })(),
+  };
+}
+
+const testHost = {
+  env: testEnv,
+  snapshot: () => (app.recorder && app.modeState ? buildSnapshot(nowS()) : null),
+  inAR: () => app.mode === 'participant',
+  appMode: () => app.mode,
+  testActive: () => test.active && !test.suspended,
+  coverScreenVisible: () => test.deniedCover,
+  startProblems: () => {
+    const p = settingsProblems(loadSettings());
+    if (!cfg.mock && !xrSupported) p.push('이 브라우저는 immersive-ar를 지원하지 않습니다');
+    return p;
+  },
+  startAR: (why) => {
+    if (why === 'test-begin') {
+      test.pendingBegin = true;
+      app.latencyFor = test.engine.cur?.def.id ?? null;
+    }
+    return cfg.mock ? startMock() : startXR();
+  },
+  endAR: () => endParticipant(false),
+  requestExport: () => endParticipant(true),
+  startLatencyS: () => (app.latencyFor && app.latencyFor === test.engine.cur?.def.id && app.t0 !== null && app.arClickT !== null ? Math.round((app.t0 - app.arClickT) * 100) / 100 : null),
+  setScale: (k) => {
+    if (app.mode === 'participant' && !app.modeState.shutterClosed) onScale(k);
+  },
+  setWalking: (on) => {
+    if (app.mode !== 'participant') return;
+    app.walking = on;
+    updateControls();
+  },
+  thumbUrl: () => app.thumbUrl,
+  exportLink: () => {
+    const a = $('exportLink');
+    return a && a.href && !a.classList.contains('hidden') ? { name: a.download, url: a.href } : null;
+  },
+  saveZip: () => $('exportLink').click(),
+  toStart: () => {
+    test.suspended = true;
+    test.ui.render(true);
+    backToStart();
+    $('btnTest').textContent = '시험 모드로 돌아가기';
+  },
+  showTestScreen: () => {
+    test.deniedCover = false;
+    test.ui.render(true);
+  },
+  exitTestMode: () => {
+    test.active = false;
+    test.suspended = false;
+    test.ui.showHome = false;
+    test.ui.render(true);
+    $('overlay').classList.remove('testing');
+    backToStart();
+    $('btnTest').textContent = '시험 모드 (검수 시험)';
+  },
+  downloadReport: () => {
+    const rep = test.store.buildReport(testEnv());
+    window.__t005.lastReport = rep;
+    const blob = new Blob([JSON.stringify(rep, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'test_report.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 2000);
+  },
+  fitAndApplyCalibration: (samples, actual) => {
+    const res = fitStepThreshold(samples, actual);
+    if (res.ok) {
+      if (cfg.fault !== 'step_blind') app.steps = new StepDetector({ peakMin: res.peakMin }); // the fault keeps the detector blind after calibration
+      test.store.setCalibration({
+        peakMin: res.peakMin,
+        lo: res.lo,
+        hi: res.hi,
+        actual: res.actual,
+        default_count: res.default_count,
+        device: app.device?.model,
+        utc: new Date().toISOString(),
+        simulated: app.kind === 'mock',
+        samples: samples.map(([t, x, y, z]) => [Math.round(t * 1000) / 1000, Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000, Math.round(z * 1000) / 1000]),
+      });
+    }
+    return res;
+  },
+  auditShutter: async () => {
+    const key = app.lastSessionKey;
+    const frames = await app.store.listFrameMeta(key);
+    const iv = app.modeState.closedIntervals(app.recorder.session.t_end ?? nowS());
+    const inside = frames.filter((f) => iv.some(([a, b]) => f.tDevice >= a && f.tDevice <= b));
+    // IMU rows and GPS fixes in the device store (what the recorder kept, before any export filter)
+    await app.recorder.flushImu();
+    const imu = await app.store.getImuRows(key);
+    const imuIn = imu.filter((r) => iv.some(([a, b]) => r[0] >= a && r[0] <= b)).length;
+    const sess = app.recorder.session; // live copy (the stored one is written every 10 s)
+    const off = (app.recorder.now() / 1000) - (app.recorder.perf.now() / 1000); // device seconds -> UTC seconds
+    const gpsIn = (sess?.gps_fixes || []).filter((g) => iv.some(([a, b]) => g.t_utc >= a + off && g.t_utc <= b + off)).length;
+    const sk = app.recorder.session.stats.skipped;
+    return { total: frames.length, in_intervals: inside.length, intervals: iv.length, imu_total: imu.length, imu_in_intervals: imuIn, gps_total: (sess?.gps_fixes || []).length, gps_in_intervals: gpsIn, blocked: { frames: sk.shutter, imu: sk.imu_shutter, gps: sk.gps_shutter }, deleted_after_close: { frames: sk.deleted_after_store, imu: sk.imu_deleted_after_close, gps: sk.gps_deleted_after_close } };
+  },
+  shutterTimes: () => {
+    const ms = app.modeState;
+    const utc = (t) => new Date(Math.round((simClock ? simClock.epochMs() : Date.now()) - (nowS() - t) * 1000)).toISOString();
+    const iv = ms.intervals;
+    const last = iv[iv.length - 1];
+    return {
+      intervals: iv.map(([a, b]) => [Math.round(a * 1e6) / 1e6, b === null ? null : Math.round(b * 1e6) / 1e6]),
+      count: iv.length,
+      last_close_t: last ? last[0] : null,
+      last_open_t: last ? last[1] : null,
+      last_close_utc: last ? utc(last[0]) : null,
+      last_open_utc: last && last[1] !== null ? utc(last[1]) : null,
+    };
+  },
+  sessionCount: async () => (await app.store.listSessions()).length,
+  sessionKey: () => app.lastSessionKey,
+  lastRunOf: (id) => test.store.lastRun(id),
+  battery: async () => {
+    try {
+      const b = await navigator.getBattery?.();
+      return b ? Math.round(b.level * 100) : undefined;
+    } catch {
+      return undefined;
+    }
+  },
+};
+
+function initTestMode() {
+  test.store = new TestStore(SafeStorage.fromWindow());
+  test.engine = new TestEngine({ host: testHost, scenarios: SCENARIOS, store: test.store, simulated: cfg.mock, onChange: () => test.ui?.render(true) });
+  test.ui = new TestUI({ engine: test.engine, store: test.store, host: testHost, panel: $('testPanel'), screen: $('testScreen') });
+  $('btnTest').onclick = () => {
+    test.active = true;
+    test.suspended = false;
+    test.ui.showHome = true;
+    test.ui.render(true);
+    $('btnTest').textContent = '시험 모드로 돌아가기';
+  };
+  $('btnDeniedTest').onclick = () => testHost.showTestScreen();
+  test.timer = setInterval(() => test.active && test.ui.render(), 300);
+  window.__t005.test = { engine: test.engine, store: test.store, ui: test.ui, host: testHost, state: test };
+  window.__t005.act = { scale: onScale, shutter: onShutter, walk: onWalk };
+  if (cfg.test) $('btnTest').click();
+}
+
+function initSim() {
+  simClock = new SimClock(performance.now() + 5000);
+  const body = new SimBody();
+  const ids = cfg.sim_run ? cfg.sim_run.split(',').map((x) => x.trim()).filter(Boolean) : [];
+  const user = new SimUser({
+    engine: test.engine,
+    ui: test.ui,
+    body,
+    act: { scale: (k) => onScale(k), shutter: () => onShutter(), walk: () => onWalk(), hold: (on) => { app.pressActive = on; } },
+    now: () => simClock.nowS(),
+  });
+  user.host = testHost;
+  user.runList(ids);
+  test.sim = { body, user, stop: false, frames: 0 };
+  window.__t005.sim = test.sim;
+  const chan = new MessageChannel();
+  const step = () => {
+    if (test.sim.stop) return;
+    if (app.mode === 'participant' && app.kind === 'mock' && app.mock?.script) {
+      let dt = 1000 / 60;
+      if (cfg.fault === 'fps_drop' && app.t0 !== null && simClock.nowS() - app.t0 > 20) dt = 50; // simulated frame-rate collapse (20 fps)
+      const ms = simClock.advance(dt);
+      participantFrame(ms, app.mock.frame(ms));
+      test.sim.frames += 1;
+      user.tick();
+      chan.port2.postMessage(0);
+    } else {
+      simClock.advance(1000 / 60);
+      user.tick();
+      setTimeout(step, 6);
+    }
+  };
+  chan.port1.onmessage = step;
+  setTimeout(step, 50);
+}
+
 // ------------------------------------------------------------------ boot
 async function boot() {
   document.querySelectorAll('[data-build]').forEach((el) => (el.textContent = BUILD.id));
@@ -1054,6 +1379,8 @@ async function boot() {
   await detectSupport();
   await refreshSessions();
   show('start');
+  initTestMode();
+  if (cfg.sim) initSim();
   window.__t005.ready = true;
   // dev/test shortcuts
   if (cfg.mock && cfg.auto) startMock();

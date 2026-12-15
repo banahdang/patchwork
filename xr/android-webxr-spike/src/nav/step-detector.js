@@ -16,14 +16,14 @@
 
 export const STEP_DEFAULTS = Object.freeze({
   gravityTau: 0.6, // s, gravity low-pass
-  smoothTau: 0.04, // s, vertical signal low-pass (~4 Hz)
+  smoothTau: 0.04, // s, vertical signal low-pass (~4 Hz); T-012 keeps the original value: 0.08 lowered the small-amplitude sensitivity (README 11.4)
   energyTau: 0.6, // s, RMS trackers
   peakMin: 0.9, // m/s^2, vertical peak threshold
-  rearm: 0.15, // m/s^2, signal must fall below this between peaks (hysteresis)
+  rearm: 0.5, // m/s^2, signal must fall below this between peaks (hysteresis)
   peakMax: 14, // m/s^2, larger peaks are knocks/drops, not steps
-  minInterval: 0.3, // s (max ~3.3 steps/s)
+  minInterval: 0.35, // s (max ~2.9 steps/s)
   maxInterval: 1.4, // s, longer gaps end the walking bout
-  horizRatio: 1.3, // reject when horizontal RMS > horizRatio * vertical RMS + horizSlack
+  horizRatio: 2.0, // reject when horizontal RMS > horizRatio * vertical RMS + horizSlack
   horizSlack: 0.4,
 });
 
@@ -46,6 +46,7 @@ export class StepDetector {
     this.pending = null; // time of an isolated first peak
     this.count = 0;
     this.rejected = 0;
+    this.stepTimes = this.o.recordTimes ? [] : null; // offline evaluation only (tools/step_eval.mjs)
   }
 
   /**
@@ -105,9 +106,11 @@ export class StepDetector {
         if (gap <= o.maxInterval) {
           if (this.pending !== null) {
             emitted = 2; // the held first step + this one
+            if (this.stepTimes) this.stepTimes.push(this.pending, tp);
             this.pending = null;
           } else {
             emitted = 1;
+            if (this.stepTimes) this.stepTimes.push(tp);
           }
         } else {
           this.pending = tp; // isolated: wait for a second peak

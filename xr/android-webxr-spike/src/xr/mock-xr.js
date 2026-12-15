@@ -29,6 +29,7 @@ export class MockXRSource {
     this.texture.magFilter = THREE.LinearFilter;
     this.t0 = null;
     this.lastDraw = -1;
+    this.script = null; // T-012 simulation: {pose(t), accel(ts)} replaces the looping demo trajectory
   }
 
   _draw(t, pose) {
@@ -66,7 +67,7 @@ export class MockXRSource {
   frame(tMs) {
     if (this.t0 === null) this.t0 = tMs;
     const t = (tMs - this.t0) / 1000;
-    const pose = mockPose(t);
+    const pose = this.script ? this.script.pose(t) : mockPose(t);
     if (tMs - this.lastDraw > 90) {
       this._draw(t, pose);
       this.lastDraw = tMs;
@@ -78,7 +79,7 @@ export class MockXRSource {
     const accel = [];
     const from = this.lastAccelT ?? t - 1 / 60;
     for (let ts = Math.ceil(from * 60 + 1e-9) / 60; ts <= t + 1e-9; ts += 1 / 60) {
-      accel.push([tMs / 1000 - (t - ts), ...mockAccel(ts, mockPose(ts).inPlace)]);
+      accel.push([tMs / 1000 - (t - ts), ...(this.script ? this.script.accel(ts) : mockAccel(ts, mockPose(ts).inPlace))]);
     }
     this.lastAccelT = t;
     return {

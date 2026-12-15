@@ -64,7 +64,7 @@ export class SessionRecorder {
       shutter_events: [],
       events: [],
       gps_fixes: [],
-      stats: { skipped: { shutter: 0, tracking: 0, no_camera_image: 0, encoder_busy: 0, discarded_after_close: 0, size_change: 0 } },
+      stats: { skipped: { shutter: 0, tracking: 0, no_camera_image: 0, encoder_busy: 0, discarded_after_close: 0, discarded_before_store: 0, deleted_after_store: 0, size_change: 0, imu_shutter: 0, gps_shutter: 0, imu_deleted_after_close: 0, gps_deleted_after_close: 0 } },
       t_start: null,
       t_end: null,
       ended: false,
@@ -79,6 +79,7 @@ export class SessionRecorder {
     this.maxInFlight = 4;
     this.imuBuf = [];
     this.imuChunk = 0;
+    this.lastChunk = null;
     this.lastPair = -Infinity;
     this.lastPersist = -Infinity;
     this.lastThumb = null;
@@ -155,6 +156,7 @@ export class SessionRecorder {
     if (!jpeg) return false;
     if (!this.modeState.frameAllowed(ticket.tDevice) || !this.recording) {
       this.session.stats.skipped.discarded_after_close += 1;
+      this.session.stats.skipped.discarded_before_store += 1; // never reached the store
       return false;
     }
     const bytes = jpeg.size ?? jpeg.length ?? 0;
@@ -170,12 +172,17 @@ export class SessionRecorder {
 
   /** Shutter closed at t: remove anything already stored with a timestamp at/after t. */
   async onShutterClosed(t) {
+    // the interval start as declared in meta (outward-rounded by ModeState): everything stamped at/after it goes
+    const iv = this.modeState.intervals[this.modeState.intervals.length - 1];
+    if (iv && iv[1] === null) t = Math.min(t, iv[0]);
     this.session.shutter_events.push({ type: 'close', t: round6(t) });
     const n = await this.store.deleteFramesWhere(this.key, (m) => m.tDevice >= t);
     if (n) {
       this.saved -= n;
       this.session.stats.skipped.discarded_after_close += n;
+      this.session.stats.skipped.deleted_after_store += n; // had reached the store, removed again
     }
+    await this._trimSensorsAfter(t);
     this.session.clock_pairs.push(takeClockPair('shutter close', this.perf, this.now));
     await this.persist();
   }
@@ -186,9 +193,40 @@ export class SessionRecorder {
     await this.persist();
   }
 
-  /** DeviceMotion sample (t in s; acceleration incl. gravity m/s^2; gyro rad/s). */
+  /** A sample or fix that arrived after the shutter tap but is stamped at/after it never stays in the buffers. */
+  async _trimSensorsAfter(t) {
+    // rows of the most recently written chunk (a flush may have happened between the tap and this handler)
+    const lc = this.lastChunk;
+    if (lc) {
+      let max = -Infinity;
+      for (let k = 0; k + 7 <= lc.data.length; k += 7) max = Math.max(max, lc.data[k]);
+      if (max >= t) {
+        const keep = [];
+        for (let k = 0; k + 7 <= lc.data.length; k += 7) if (!(lc.data[k] >= t)) keep.push(...lc.data.subarray(k, k + 7));
+        this.session.stats.skipped.imu_deleted_after_close += lc.data.length / 7 - keep.length / 7;
+        lc.data = Float64Array.from(keep);
+        await this.store.putImuChunk(this.key, lc.i, lc.data);
+      }
+    }
+    const rows = this.imuBuf.length / 7;
+    const keep = [];
+    for (let i = 0; i < this.imuBuf.length; i += 7) if (!(this.imuBuf[i] >= t)) keep.push(...this.imuBuf.slice(i, i + 7));
+    this.imuBuf = keep;
+    this.session.stats.skipped.imu_deleted_after_close += rows - keep.length / 7;
+    const closeEpoch = this.now() / 1000 - (this.perf.now() / 1000 - t);
+    const before = this.session.gps_fixes.length;
+    this.session.gps_fixes = this.session.gps_fixes.filter((g) => !(g.t_utc >= closeEpoch));
+    this.session.stats.skipped.gps_deleted_after_close += before - this.session.gps_fixes.length;
+  }
+
+  /** DeviceMotion sample (t in s; acceleration incl. gravity m/s^2; gyro rad/s).
+   * Same rule as the frames: nothing is stored inside a closed interval (counted in stats.skipped.imu_shutter). */
   imu(t, ax, ay, az, gx, gy, gz) {
-    if (!this.recording || this.modeState.shutterClosed) return;
+    if (!this.recording) return;
+    if (!this.modeState.frameAllowed(t)) {
+      this.session.stats.skipped.imu_shutter += 1;
+      return;
+    }
     if (![t, ax, ay, az, gx, gy, gz].every(Number.isFinite)) return;
     this.imuBuf.push(t, ax, ay, az, gx, gy, gz);
     if (this.imuBuf.length >= IMU_CHUNK_ROWS * 7) this.flushImu();
@@ -199,12 +237,18 @@ export class SessionRecorder {
     const data = Float64Array.from(this.imuBuf);
     this.imuBuf = [];
     const i = this.imuChunk++;
+    this.lastChunk = { i, data }; // kept so that a shutter tap can still remove rows stamped at/after it (see _trimSensorsAfter)
     return this.store.putImuChunk(this.key, i, data);
   }
 
   /** W3C GeolocationPosition-like fix. */
   gps(fix) {
-    if (!this.recording || this.modeState.shutterClosed) return;
+    if (!this.recording) return;
+    // a fix is stamped with the time it arrives (device clock), same rule as frames and IMU
+    if (!this.modeState.frameAllowed(this.perf.now() / 1000)) {
+      this.session.stats.skipped.gps_shutter += 1;
+      return;
+    }
     const c = fix.coords;
     this.session.gps_fixes.push({
       t_utc: fix.timestamp / 1000,

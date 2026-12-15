@@ -96,3 +96,47 @@ test('non-finite samples are ignored', () => {
   assert.equal(det.push(0, NaN, 1, 2), 0);
   assert.equal(det.push(0.1, null, 1, 2), 0);
 });
+
+// ---- T-012 QA round 1 (6.2): small in-place steps must not get harder to detect ----
+import { measure, VARIANTS, marchSignal } from '../tools/step_sensitivity.mjs';
+import { fitStepThreshold, countSteps } from '../src/testmode/calibrate.js';
+import { STEP_DEFAULTS } from '../src/nav/step-detector.js';
+
+test('default sensitivity: a gentle march (peak bounce 1.0 m/s^2) is counted at every cadence (smoothTau 0.08 failed this)', () => {
+  for (const cad of [1.5, 1.8, 2.2]) {
+    const m = measure(STEP_DEFAULTS, 1.0, cad);
+    assert.ok(m.default_ok, `cadence ${cad}: ${m.default_count} steps`);
+  }
+  // the first T-012 default (smoothTau 0.08) lost this case: the test would have failed
+  const lost = measure(VARIANTS['T-012 1차 (smoothTau 0.08)'], 1.0, 1.8);
+  assert.equal(lost.default_ok, false);
+  assert.ok(STEP_DEFAULTS.smoothTau <= 0.05, 'smoothTau stays at the original ~4 Hz low-pass');
+});
+
+test('20-step calibration revives a march that is too small for the default threshold', () => {
+  for (const amp of [0.6, 0.5, 0.4]) {
+    for (const cad of [1.5, 1.8, 2.2]) {
+      const m = measure(STEP_DEFAULTS, amp, cad);
+      assert.equal(m.default_count, 0, `amp ${amp} cadence ${cad}: the default threshold sees nothing (that is why the calibration exists)`);
+      assert.ok(m.calibrated_ok, `amp ${amp} cadence ${cad}: calibration did not recover (${JSON.stringify(m.calibrated)})`);
+      assert.ok(m.calibrated.peakMin < STEP_DEFAULTS.peakMin, 'calibrated threshold is lower than the default');
+    }
+  }
+});
+
+test('calibration can recover at least as small a march as the original (HEAD) defaults could', () => {
+  const head = VARIANTS['HEAD (T-005 원래 기본값)'];
+  for (const cad of [1.5, 1.8, 2.2]) {
+    for (const amp of [0.3, 0.4, 0.5]) {
+      const a = measure(head, amp, cad).calibrated_ok;
+      const b = measure(STEP_DEFAULTS, amp, cad).calibrated_ok;
+      assert.ok(b || !a, `amp ${amp} cadence ${cad}: HEAD recovers it but the current defaults do not`);
+    }
+  }
+});
+
+test('calibration refuses a march that is below the grid (no false success)', () => {
+  const s = marchSignal(0.1, 1.8);
+  assert.equal(fitStepThreshold(s, 20).ok, false);
+  assert.equal(countSteps(s, { peakMin: 0.3 }), 0);
+});

@@ -1,0 +1,441 @@
+{
+  "schema_version": "1.1.0",
+  "session_id": "20261215_mock_001",
+  "session_uuid": "89ab2c81-a7ec-41e4-af68-88f81368269a",
+  "region_id": "se-malmo",
+  "device": {
+    "id": "mock",
+    "model": "SIMULATED mock-xr (desktop/headless)",
+    "platform": "android",
+    "has_lidar": false
+  },
+  "app": {
+    "name": "patchwork-webxr-spike",
+    "version": "0.1.0+20261215T0248Z-f329be5-dirty",
+    "mode": "mock-xr",
+    "runtime": "Chrome/153.0.0.0; WebXR immersive-ar + camera-access (ARCore via Play Services for AR)"
+  },
+  "time": {
+    "start_utc": "2026-12-15T02:56:49.303Z",
+    "end_utc": "2026-12-15T02:57:22.902Z",
+    "timezone": "Europe/Madrid"
+  },
+  "clock_sync": {
+    "device_clock": "webxr_performance_now",
+    "method": "native_pair",
+    "pairs": [
+      {
+        "t_device": 0.5536,
+        "utc": "2026-12-15T02:56:49.291Z",
+        "note": "session start"
+      },
+      {
+        "t_device": 11.0434,
+        "utc": "2026-12-15T02:56:59.780Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 18.2204,
+        "utc": "2026-12-15T02:57:06.957Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 19.0716,
+        "utc": "2026-12-15T02:57:07.809Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 19.0721,
+        "utc": "2026-12-15T02:57:07.809Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 19.0723,
+        "utc": "2026-12-15T02:57:07.809Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 19.0725,
+        "utc": "2026-12-15T02:57:07.809Z",
+        "note": "shutter close"
+      },
+      {
+        "t_device": 34.6104,
+        "utc": "2026-12-15T02:57:23.347Z",
+        "note": "export"
+      }
+    ],
+    "uncertainty_s": 0.05
+  },
+  "contributor": {
+    "pseudonym_id": "p-smoke0001",
+    "tier": "team"
+  },
+  "consent": {
+    "status": "granted",
+    "basis": "team_internal",
+    "form_version": "team-internal-2026-11",
+    "recorded_utc": "2026-11-21T09:00:00.000Z",
+    "research_use": true,
+    "public_release": false,
+    "home_zone": true
+  },
+  "environment": "indoor",
+  "scene_code": "S9",
+  "method_code": "M2",
+  "capture": {
+    "pose_source": "arcore",
+    "frame_selection": "interval",
+    "rgb": {
+      "format": "jpg",
+      "count": 56
+    },
+    "has_depth": false,
+    "has_imu": true,
+    "shutter_closed_intervals": [
+      [
+        10.7992,
+        15.8952
+      ],
+      [
+        17.7181,
+        17.7189
+      ],
+      [
+        17.9795,
+        17.9799
+      ],
+      [
+        18.2441,
+        18.2446
+      ],
+      [
+        18.2449,
+        18.4462
+      ],
+      [
+        18.4465,
+        18.6664
+      ]
+    ]
+  },
+  "gps": {
+    "source": "none"
+  },
+  "world_frame": {
+    "type": "webxr_local_floor",
+    "heading": "arbitrary"
+  },
+  "pose_convention": {
+    "id": "patchwork-gl-c2w-v1",
+    "handedness": "right",
+    "world_up": "+y",
+    "camera_right": "+x",
+    "camera_up": "+y",
+    "camera_forward": "-z",
+    "transform": "camera_to_world",
+    "quaternion_order": "xyzw",
+    "quaternion_type": "hamilton",
+    "position_unit": "m",
+    "time_unit": "s"
+  },
+  "privacy": {
+    "faces_blurred": false,
+    "plates_blurred": false
+  },
+  "notes": "SIMULATED mock-XR session (desktop/headless test) - not real capture data. T-005 S23 WebXR spike export (D2). Images: XRWebGLBinding.getCameraImage, scaled x0.5, JPEG. Poses: XRViewerPose.views[0].transform (raw, no axis change). Shutter-closed intervals contain no frames, IMU or GPS.",
+  "extensions": {
+    "t005": {
+      "simulated": true,
+      "build": "20261215T0248Z-f329be5-dirty",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/153.0.0.0 Safari/537.36",
+      "page_time_origin_ms": 1797303408737.5,
+      "capture": {
+        "hz": 2,
+        "scale": 0.5,
+        "jpeg_quality": 0.9,
+        "camera_image": {
+          "width": 540,
+          "height": 1170
+        },
+        "stored_image": {
+          "width": 270,
+          "height": 585
+        },
+        "frames_saved_on_device": 56,
+        "frames_exported": 56,
+        "dropped_at_export": {
+          "shutter": 0,
+          "size_change": 0,
+          "non_increasing": 0,
+          "bad_pose": 0,
+          "imu_invalid": 0,
+          "imu_shutter": 0,
+          "gps_shutter": 0
+        },
+        "recorder_leak": false,
+        "skipped_at_capture": {
+          "shutter": 10,
+          "tracking": 0,
+          "no_camera_image": 0,
+          "encoder_busy": 0,
+          "discarded_after_close": 1,
+          "discarded_before_store": 1,
+          "deleted_after_store": 0,
+          "size_change": 0,
+          "imu_shutter": 336,
+          "gps_shutter": 0,
+          "imu_deleted_after_close": 37,
+          "gps_deleted_after_close": 0
+        }
+      },
+      "shutter_events": [
+        {
+          "type": "close",
+          "t": 10.7992,
+          "utc": "2026-12-15T02:56:59.536Z"
+        },
+        {
+          "type": "open",
+          "t": 15.8952,
+          "utc": "2026-12-15T02:57:04.632Z"
+        },
+        {
+          "type": "close",
+          "t": 17.7181,
+          "utc": "2026-12-15T02:57:06.455Z"
+        },
+        {
+          "type": "open",
+          "t": 17.7189,
+          "utc": "2026-12-15T02:57:06.456Z"
+        },
+        {
+          "type": "close",
+          "t": 17.9795,
+          "utc": "2026-12-15T02:57:06.716Z"
+        },
+        {
+          "type": "open",
+          "t": 17.9799,
+          "utc": "2026-12-15T02:57:06.717Z"
+        },
+        {
+          "type": "close",
+          "t": 18.2441,
+          "utc": "2026-12-15T02:57:06.981Z"
+        },
+        {
+          "type": "open",
+          "t": 18.2446,
+          "utc": "2026-12-15T02:57:06.981Z"
+        },
+        {
+          "type": "close",
+          "t": 18.2449,
+          "utc": "2026-12-15T02:57:06.982Z"
+        },
+        {
+          "type": "open",
+          "t": 18.4462,
+          "utc": "2026-12-15T02:57:07.183Z"
+        },
+        {
+          "type": "close",
+          "t": 18.4465,
+          "utc": "2026-12-15T02:57:07.183Z"
+        },
+        {
+          "type": "open",
+          "t": 18.6664,
+          "utc": "2026-12-15T02:57:07.403Z"
+        }
+      ],
+      "mode_events": [
+        {
+          "type": "scale",
+          "t": 4.7213,
+          "value": 10,
+          "utc": "2026-12-15T02:56:53.458Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 10.7992,
+          "utc": "2026-12-15T02:56:59.536Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 15.8952,
+          "utc": "2026-12-15T02:57:04.632Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 17.7181,
+          "utc": "2026-12-15T02:57:06.455Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 17.7189,
+          "utc": "2026-12-15T02:57:06.456Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 17.9795,
+          "utc": "2026-12-15T02:57:06.716Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 17.9799,
+          "utc": "2026-12-15T02:57:06.717Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 18.2441,
+          "utc": "2026-12-15T02:57:06.981Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 18.2446,
+          "utc": "2026-12-15T02:57:06.981Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 18.2449,
+          "utc": "2026-12-15T02:57:06.982Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 18.4462,
+          "utc": "2026-12-15T02:57:07.183Z"
+        },
+        {
+          "type": "shutter_close",
+          "t": 18.4465,
+          "utc": "2026-12-15T02:57:07.183Z"
+        },
+        {
+          "type": "shutter_open",
+          "t": 18.6664,
+          "utc": "2026-12-15T02:57:07.403Z"
+        },
+        {
+          "type": "scale",
+          "t": 21.6762,
+          "value": 1,
+          "utc": "2026-12-15T02:57:10.413Z"
+        }
+      ],
+      "events": [
+        {
+          "type": "participant_start",
+          "t": 0.5746,
+          "kind": "mock",
+          "motion": "waiting",
+          "cfg": {
+            "scale": 3,
+            "cap_hz": 2,
+            "cap_scale": 0.5,
+            "bg": "sky",
+            "fb_scale": 1,
+            "depth": false
+          },
+          "utc": "2026-12-15T02:56:49.312Z"
+        },
+        {
+          "type": "walking",
+          "t": 7.4096,
+          "on": true,
+          "motion": "ok",
+          "utc": "2026-12-15T02:56:56.147Z"
+        }
+      ],
+      "tracking": {
+        "counts": {
+          "lost": 0,
+          "weak": 0,
+          "reset": 0,
+          "jump": 0
+        },
+        "seconds_by_state": {
+          "normal": 34,
+          "weak": 0,
+          "lost": 0
+        },
+        "events": [
+          {
+            "type": "tracking",
+            "t": 0.566366,
+            "value": "normal"
+          }
+        ]
+      },
+      "steps": {
+        "counted_for_walking": 26,
+        "detector_total": 27,
+        "detector_rejected": 0,
+        "step_len_m": 0.7,
+        "thresholds": {
+          "gravityTau": 0.6,
+          "smoothTau": 0.04,
+          "energyTau": 0.6,
+          "peakMin": 0.9,
+          "rearm": 0.5,
+          "peakMax": 14,
+          "minInterval": 0.35,
+          "maxInterval": 1.4,
+          "horizRatio": 2,
+          "horizSlack": 0.4
+        },
+        "motion_status": "ok"
+      },
+      "locomotion": {
+        "gain": 1,
+        "real_distance_m": 0.75,
+        "virtual_distance_m": 66.95
+      },
+      "perf": {
+        "frames": 743,
+        "mean_fps": 21.8,
+        "p50_fps": 29.9,
+        "low1_fps": 4.3,
+        "splat_count": 40000,
+        "splat_source": "procedural street (n=40000, seed=7)",
+        "js_heap_max_mb": 45,
+        "framebuffer_scale": 1,
+        "drawing_buffer": [
+          412,
+          915
+        ]
+      },
+      "depth_sensing": {
+        "requested": false,
+        "status": "off",
+        "usage": null,
+        "data_format": null,
+        "near_threshold_m": 0.6,
+        "min_distance_seen_m": null,
+        "warnings": 0
+      },
+      "runtime": {
+        "capture_gl": {
+          "captured": 57,
+          "completed": 57,
+          "forced": 0,
+          "lost": 0
+        },
+        "jpeg_encoder": "worker",
+        "gps_status": "off",
+        "context_lost": false
+      },
+      "imu_mapping": "ax,ay,az = DeviceMotionEvent.accelerationIncludingGravity x,y,z; gx,gy,gz = rotationRate beta,gamma,alpha (deg/s -> rad/s) per W3C; provisional until measured (ADR 5.2)",
+      "privacy": "Nothing leaves the device until the participant exports. Frames, IMU and GPS are not recorded while the shutter is closed.",
+      "test_mode": {
+        "active": false,
+        "report_id": "4a69a9ca-7b2b-4c7b-a6ca-2003308eb433",
+        "fault_injected": null,
+        "sim": false,
+        "build": "20261215T0248Z-f329be5-dirty"
+      }
+    }
+  }
+}
