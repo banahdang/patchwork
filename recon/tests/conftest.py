@@ -58,3 +58,11 @@ def converted(tmp_path_factory):
     return {"root": root, "day": day, "rc": rc, "gt": gt, "backend": backend,
             "video": root / "sessions" / "se-malmo" / "20261208_iph13mini_001",
             "nc": root / "sessions" / "se-malmo" / "20261208_iph13mini_002"}
+
+
+def confirm_blur(sessions: Path, which: list[str], now: str | None = None) -> int:
+    """What the person does after conversion (T-014b): make the sample sheet, 'look' at it, record the confirmation."""
+    from recon.io import blur_confirm, purge_raw
+
+    blur_confirm.main(["--sessions", str(sessions), "--sheet", *which])
+    return purge_raw.main(["--sessions", str(sessions), "--confirm-blur", *which, "--sample-viewed", "--preview-upright"] + (["--now", now] if now else []))

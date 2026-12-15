@@ -146,7 +146,8 @@ def summarize(out: Path) -> dict:
         if shots[f]["kind"] != "video" or f not in sess_of:
             continue
         r = next((r for r in by_sess.get(sess_of[f], []) if r["method"] == "SYN-GOOD"), None)
-        key = "결과 없음" if r is None else ((r.get("geo_judgeable") or "-") + ("/" + r["geo_reason"] if r.get("geo_reason") else ""))
+        key = "결과 없음" if r is None else ((r.get("geo_judgeable") or "-") + ("/" + r["geo_reason"] if r.get("geo_reason") else "")
+                                                      + ("/" + r["align_reason"] if r.get("align_reason") else ""))
         geo_reasons[key] = geo_reasons.get(key, 0) + 1
 
     # per-block funnel
@@ -244,7 +245,10 @@ def summarize(out: Path) -> dict:
         o = obs[eid]
         errs = [x for x in o["inbox"] if x.endswith("(e)")]
         warns = [x for x in o["inbox"] if x.endswith("(w)")]
-        stage = "inbox" if errs else ("convert" if any(c.startswith(("FAILED", "STOPPED")) for c in o["convert"]) else ("partial" if warns else None))
+        # T-014a: a capture file without a memo line is now listed by the converter (status "unreferenced", exit 1, T-014b)
+        stops = ("FAILED", "STOPPED", "UNREFERENCED") if eid == "E04" else ("FAILED", "STOPPED")
+        stage = "inbox" if errs else ("convert" if any(c.startswith(stops) and not c.startswith("UNREFERENCED_ALLOWED") for c in o["convert"])
+                                      else ("partial" if warns else None))
         put(eid, stage, (", ".join(sorted(set(o["inbox"]))) or "-") + (" (경고만, 변환기는 이 파일을 조용히 건너뜀)" if stage == "partial" else ""), o)
     for eid in ("E06", "E07", "E11", "E14", "E25", "E26"):
         o = obs[eid]
@@ -293,11 +297,15 @@ def summarize(out: Path) -> dict:
     fails = [k for k in s5 if not R["sfm"].get(k, {}).get("glomap") or R["sfm"].get(k, {}).get("registered_pct", 0) < 90]
     put("E21", "sfm" if fails else None, f"S5 {len(s5)}세션 중 SfM 실패·등록<90 % {len(fails)}", {k: R["sfm"].get(k) for k in s5})
     e22 = [sess_of[f] for f in tagged.get("E22", []) if f in sess_of]
-    rel = [k for k in e22 if any(r.get("geo_judgeable") == "relative_only" for r in by_sess.get(k, []))]
-    reasons = sorted({(r.get("geo_judgeable") or "-") + "/" + (r.get("geo_reason") or "-") for k in e22 for r in by_sess.get(k, [])})
+    # T-014a: a facade-only cloud now has no ground plane -> ALIGN_FAILED/NO_GROUND_PLANE (scale not judgeable at all);
+    # that is the stricter form of "relative_only" and counts as caught
+    rel = [k for k in e22 if any(r.get("geo_judgeable") == "relative_only" or r.get("align_reason") == "NO_GROUND_PLANE"
+                                 for r in by_sess.get(k, []))]
+    reasons = sorted({(r.get("geo_judgeable") or "-") + "/" + (r.get("geo_reason") or "-") + ("/" + r["align_reason"] if r.get("align_reason") else "")
+                      for k in e22 for r in by_sess.get(k, [])})
     s3 = [k for k, v in R["maps"]["plan_sessions"].items() if v["scene"] == "S3" and v["kind"] == "video"]
     s3rel = [k for k in s3 if any(r.get("geo_judgeable") == "relative_only" for r in by_sess.get(k, []))]
-    put("E22", "harness" if rel else None, f"정면 전용 {len(e22)}세션: relative_only {len(rel)} (판정/사유 {reasons}); 계획 S3 {len(s3)}세션 중 relative_only {len(s3rel)}",
+    put("E22", "harness" if rel else None, f"정면 전용 {len(e22)}세션: relative_only 또는 NO_GROUND_PLANE {len(rel)} (판정/사유 {reasons}); 계획 S3 {len(s3)}세션 중 relative_only {len(s3rel)}",
         {"e22": e22, "relative": rel})
     lund = [k for k, v in R["maps"]["plan_sessions"].items() if "lund" in v["place"] and v["kind"] == "video" and v["scene"] in {f"S{i}" for i in range(1, 9)}]
     cov = R["gt"].get("coverage_before", {})

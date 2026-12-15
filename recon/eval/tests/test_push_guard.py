@@ -24,6 +24,9 @@ def base(tmp_path_factory):
     sessions = root / "sessions" / "zz-misc"
     sessions.mkdir(parents=True)
     shutil.copytree(info["session"], sessions / synth_scene.SESSION_ID)
+    from recon.tests.conftest import confirm_blur
+
+    assert confirm_blur(root / "sessions", ["all"], "2026-12-14T09:00:00Z") == 0  # T-014b: the person's blur confirmation (admin/)
     assert exp.main(["--sessions", str(root / "sessions"), "--out", str(root / "push_export"), "--all"]) == 0
     return root
 
@@ -34,6 +37,7 @@ def env(tmp_path, base):
     data = tmp_path / "data"
     data.mkdir()
     shutil.copytree(base / "push_export", data / "export")
+    shutil.copytree(base / "admin", data / "admin")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     log = tmp_path / "calls.log"

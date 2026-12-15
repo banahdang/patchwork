@@ -7,7 +7,8 @@
 #
 # Safe to re-run: finished steps are skipped. Log: $PW_DATA/bootstrap.log.
 # The private repo is cloned with a read-only deploy key (preferred) or a read-only token
-# in PATCHWORK_GIT_TOKEN (used once, never written to disk).
+# in PATCHWORK_GIT_TOKEN (used once, never written to disk). PW_SKIP_GIT=1 (Hugging Face Jobs, T-013):
+# the code is already unpacked at $PW_REPO from a bundle; no clone, pull or deploy key.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +23,7 @@ for arg in "$@"; do
     --phase2) PHASE2=1 ;;
     --no-weights) WEIGHTS=0 ;;
     --no-selftest) SELFTEST=0 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) die "unknown option $arg" ;;
   esac
 done
@@ -58,7 +59,12 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 command -v uv >/dev/null || die "uv not on PATH"
 
 # ---------------------------------------------------------------- 3. this repository (private)
-if [ ! -d "$PW_REPO/.git" ]; then
+if [ "${PW_SKIP_GIT:-0}" = "1" ]; then
+  # T-013 (Hugging Face Jobs): the code arrives as a tar bundle (tools/open_data/make_bundle.sh); no clone, no deploy key
+  [ -d "$PW_REPO/recon/eval" ] || die "PW_SKIP_GIT=1 but no code at $PW_REPO (unpack the bundle first)"
+  log "repo from bundle (PW_SKIP_GIT=1): no clone/pull"
+  cat "$PW_REPO/BUNDLE_INFO.txt" > "$PW_REPORTS/_env/patchwork_commit.txt" 2>/dev/null || echo "bundle (no BUNDLE_INFO.txt)" > "$PW_REPORTS/_env/patchwork_commit.txt"
+elif [ ! -d "$PW_REPO/.git" ]; then
   if [ -n "${PATCHWORK_GIT_TOKEN:-}" ]; then
     log "clone with a read-only token (not stored)"
     git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$PATCHWORK_GIT_TOKEN" | base64 -w0)" \
@@ -83,7 +89,7 @@ else
   log "update repo"
   git -C "$PW_REPO" pull --ff-only || log "WARNING: git pull failed (local changes?) - continuing with the current checkout"
 fi
-git -C "$PW_REPO" rev-parse HEAD > "$PW_REPORTS/_env/patchwork_commit.txt"
+if [ "${PW_SKIP_GIT:-0}" != "1" ]; then git -C "$PW_REPO" rev-parse HEAD > "$PW_REPORTS/_env/patchwork_commit.txt"; fi
 
 # ---------------------------------------------------------------- 4. upstream model repositories
 : > "$PW_REPORTS/_env/upstream_commits.txt"

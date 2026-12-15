@@ -1,0 +1,28 @@
+{
+  "description": "Area place registry (T-014b, E08). One row per memo area= name: region, area, centre (WGS84 lat/lon) and radius_m. The converter compares the median GPX position of a session with the row of its memo area=; farther than radius_m stops the line with R_AREA_FAR (a GPX clock shifted by whole hours puts the session at the wrong place without any other sign). Unknown area names only give W_AREA_UNKNOWN. Add your own rows to PATCHWORK_data/admin/areas.json (same format, rows there win over rows here) - see recon/README.md. Values are rough: centre = middle of the place you will walk around, radius_m = half the longest distance you may move there plus about 100 m, but keep it below ~1.5 km for single places so that a 1 h clock shift (about 3-5 km of walking) is noticed.",
+  "areas": [
+    {"region": "se-malmo", "area": "malmo", "lat": 55.6050, "lon": 13.0038, "radius_m": 7000, "note": "whole of Malmo: only a coarse safety net"},
+    {"region": "se-malmo", "area": "gamla-staden", "lat": 55.6066, "lon": 12.9990, "radius_m": 500},
+    {"region": "se-malmo", "area": "lilla-torg", "lat": 55.6046, "lon": 12.9988, "radius_m": 300},
+    {"region": "se-malmo", "area": "stortorget", "lat": 55.6047, "lon": 13.0010, "radius_m": 300},
+    {"region": "se-malmo", "area": "centralen", "lat": 55.6090, "lon": 13.0002, "radius_m": 500},
+    {"region": "se-malmo", "area": "triangeln", "lat": 55.6012, "lon": 13.0061, "radius_m": 500},
+    {"region": "se-malmo", "area": "davidshall", "lat": 55.6001, "lon": 13.0002, "radius_m": 400},
+    {"region": "se-malmo", "area": "foreningsgatan", "lat": 55.5935, "lon": 13.0040, "radius_m": 400},
+    {"region": "se-malmo", "area": "operan", "lat": 55.5980, "lon": 13.0010, "radius_m": 400},
+    {"region": "se-malmo", "area": "regementsgatan", "lat": 55.6000, "lon": 12.9850, "radius_m": 500},
+    {"region": "se-malmo", "area": "amiralsgatan", "lat": 55.5970, "lon": 13.0150, "radius_m": 500},
+    {"region": "se-malmo", "area": "mollevangen", "lat": 55.5905, "lon": 13.0080, "radius_m": 700},
+    {"region": "se-malmo", "area": "mollevangstorget", "lat": 55.5912, "lon": 13.0105, "radius_m": 400},
+    {"region": "se-malmo", "area": "varnhem", "lat": 55.6040, "lon": 13.0210, "radius_m": 700},
+    {"region": "se-malmo", "area": "vastra-hamnen", "lat": 55.6130, "lon": 12.9780, "radius_m": 1200},
+    {"region": "se-malmo", "area": "norra-hamnen", "lat": 55.6200, "lon": 13.0050, "radius_m": 800},
+    {"region": "se-malmo", "area": "hyllie", "lat": 55.5640, "lon": 12.9750, "radius_m": 1000},
+    {"region": "se-malmo", "area": "lund", "lat": 55.7040, "lon": 13.1935, "radius_m": 3500, "note": "HD-31: Lund captures are area=lund inside region se-malmo"},
+    {"region": "es-sapobla", "area": "sapobla", "lat": 39.7697, "lon": 3.0236, "radius_m": 2500},
+    {"region": "kr-seoul", "area": "seoul", "lat": 37.5663, "lon": 126.9779, "radius_m": 15000, "note": "coarse safety net"},
+    {"region": "kr-seoul", "area": "jongno", "lat": 37.5729, "lon": 126.9794, "radius_m": 2500},
+    {"region": "kr-seoul", "area": "gangnam", "lat": 37.4979, "lon": 127.0276, "radius_m": 3000},
+    {"region": "kr-seoul", "area": "yeouido", "lat": 37.5219, "lon": 126.9245, "radius_m": 2500}
+  ]
+}

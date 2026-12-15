@@ -1,6 +1,6 @@
 """HD-12 last gate before anything leaves the Mac (called by server/mac/push_sessions.sh).
 
-    python -m recon.eval.server.push_guard <export root> [region/session_id ...]
+    python -m recon.eval.server.push_guard <export root> [region/session_id ...] [--confirmations FILE]
 
 Exit 0 = every session to be sent passed; non-zero = send NOTHING. Per session:
 
@@ -9,6 +9,10 @@ Exit 0 = every session to be sent passed; non-zero = send NOTHING. Per session:
 2. ``meta.privacy`` says faces and plates are blurred, ``privacy/blur_report.json`` covers every frame and
    ``raw/raw_manifest.json`` exists (``recon.io.export.check_blurred``, the same check the export used).
 3. The session passes the contract validator (``contracts.validate``, 1.2.1).
+3b. (T-014b, QA D2/D15) A person's blur confirmation exists for exactly this ``blur_report.json``
+   (``admin/blur_confirmations.json``: default ``<export root>/../admin/``, or ``--confirmations``): sample sheet
+   (20 random + 5 low-confidence frames) looked at and picture upright. Missing record, a record from before this rule
+   or a different report hash blocks the whole push.
 4. Extension whitelist: images jpg/png, others csv/json/txt (``.npy`` only below ``derived/``).
    Everything else (heic, m4v, avi, mkv, webm, dng, mov, mp4, zip, gpx, ...), files without an extension,
    symlinks and anything in ``raw/`` except ``raw_manifest.json`` are refused.
@@ -23,6 +27,7 @@ import json
 import sys
 from pathlib import Path
 
+from recon.io import blur_confirm
 from recon.io import raw_manifest as rawman
 from recon.io.common import sha256_file, validate_session
 from recon.io.export import ExportError, check_blurred
@@ -80,7 +85,7 @@ def find_sessions(root: Path) -> list[str]:
     return sorted(p.parent.relative_to(root).as_posix() for p in root.glob("*/*/meta.json") if p.parent.parent.name not in SKIP_DIRS)
 
 
-def check_session(root: Path, sid: str, listed: dict[str, dict[str, str]]) -> list[str]:
+def check_session(root: Path, sid: str, listed: dict[str, dict[str, str]], confirmations: Path | None = None) -> list[str]:
     errs = []
     sdir = root / sid
     if sid not in listed:
@@ -100,13 +105,18 @@ def check_session(root: Path, sid: str, listed: dict[str, dict[str, str]]) -> li
         check_blurred(sdir)
     except (ExportError, OSError, KeyError, ValueError) as exc:
         return [f"{sid}: {exc}"]
+    conf = Path(confirmations) if confirmations else blur_confirm.default_confirmations(root)
+    # root = <PATCHWORK_data>/export, so the default record file is <PATCHWORK_data>/admin/blur_confirmations.json
+    bad = blur_confirm.check_session_confirmation(sdir, sid, conf)
+    if bad:
+        return [f"{sid}: {bad[0]} (record file {conf})"]
     rep = validate_session(sdir, check_parent=True)
     if rep.errors:
         errs.append(f"{sid}: contract validation failed: " + "; ".join(str(e) for e in list(rep.errors)[:3]))
     return errs
 
 
-def check_push(root: Path, ids: list[str] | None = None) -> list[str]:
+def check_push(root: Path, ids: list[str] | None = None, confirmations: Path | None = None) -> list[str]:
     """All reasons to refuse sending (empty list = OK). Never raises for bad data."""
     root = Path(root)
     mp = root / MANIFEST
@@ -144,18 +154,26 @@ def check_push(root: Path, ids: list[str] | None = None) -> list[str]:
         return errs
     listed = _listed(manifest)
     for sid in sessions:
-        errs += check_session(root, sid, listed)
+        errs += check_session(root, sid, listed, confirmations)
     return errs
 
 
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    confirmations = None
+    if "--confirmations" in args:
+        i = args.index("--confirmations")
+        if i + 1 >= len(args):
+            print("--confirmations needs a file", file=sys.stderr)
+            return 2
+        confirmations = Path(args[i + 1]).expanduser()
+        del args[i : i + 2]
     if not args:
-        print("usage: python -m recon.eval.server.push_guard <export root> [region/session_id ...]", file=sys.stderr)
+        print("usage: python -m recon.eval.server.push_guard <export root> [region/session_id ...] [--confirmations FILE]", file=sys.stderr)
         return 2
     root, ids = Path(args[0]).expanduser(), args[1:]
     try:
-        errs = check_push(root, ids)
+        errs = check_push(root, ids, confirmations)
     except Exception as exc:  # noqa: BLE001 - fail closed
         errs = [f"guard crashed: {type(exc).__name__}: {exc}"]
     if errs:
@@ -166,7 +184,7 @@ def main(argv=None) -> int:
             print(f"  ... and {len(errs) - 30} more", file=sys.stderr)
         return 2
     n = len(ids) if ids else len(find_sessions(root))
-    print(f"push guard OK: {n} session(s) pass (manifest, blur, contract, extensions)")
+    print(f"push guard OK: {n} session(s) pass (manifest, blur, human blur confirmation, contract, extensions)")
     for s in (ids or find_sessions(root)):
         print(f"  will send: {s}")
     return 0

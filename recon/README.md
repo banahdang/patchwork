@@ -51,8 +51,9 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 **④ 확인**
 1. 세션마다 `derived/preview_0.1.0/preview.png`를 연다(빨간 상자 = 블러한 곳). 첫 세션은 반드시 눈으로 본다.
 2. `python contracts/validate.py --recursive $D/sessions`
-3. 블러가 맞으면 확인 기록: `python -m recon.io.purge_raw --sessions $D/sessions --confirm-blur all` — 이때부터 **7일 안에** 원본을 지운다(3절 4번).
-4. `python -m recon.io.export --sessions $D/sessions --out $D/export --all` → `export/`만 클라우드로.
+3. **블러 확인(T-014b, 사람이 보는 유일한 관문)**: `python -m recon.io.blur_confirm --sessions $D/sessions --sheet all`이 세션마다 **고정 표본 25장**(무작위 20 + 검출 신뢰도가 가장 낮은 5, 씨앗 = 세션 ID)을 한 장의 시트(`admin/blur_samples/<지역>__<세션>/sample_sheet.png`)로 만든다. 타일을 **전부** 보고(주황 테두리 = 신뢰도 최저, 빨간 상자 = 블러한 곳) 상자 밖에 읽히는 얼굴·번호판이 없고 화면이 똑바로 서 있으면:
+   `python -m recon.io.purge_raw --sessions $D/sessions --confirm-blur all --sample-viewed --preview-upright` — 이때부터 **7일 안에** 원본을 지운다(3절 4번). 두 확인 항목 없이는, 또 시트를 만들기 전에는 기록되지 않는다. (`mac_convert.sh`는 이 단계를 자동으로 열고 질문 2개로 대신 기록한다.)
+4. `python -m recon.io.export --sessions $D/sessions --out $D/export --all` → `export/`만 클라우드로. **블러 확인 기록이 없거나 블러 보고서가 기록 뒤에 바뀐 세션은 export·push_guard가 거부한다.**
 
 > 테스트는 `pip install --require-hashes -r recon/requirements-vm.lock` 환경에서 `python -m pytest -q recon/tests` (EgoBlur 가중치가 없으면 해당 통합 시험 2개는 건너뜀).
 
@@ -129,6 +130,26 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 | `R_CLOCK_FIT`, `R_DROPPED_FRAMES`, `R_FRAMES_FEW` | NeRFCapture zip 시각 잔차 > 1.5 s / 이미지 없는 프레임 / 프레임 < 10 | zip을 다시 압축했는지, 촬영 중단 |
 | `R_VALIDATOR_WARNING` | validate.py 경고 (`W_APP_VERSION` 제외) | 경고 내용 |
 
+**`--accept-warnings`로 풀리지 않는 위험 경고 (T-014b)** — 조용히 틀린 위치·뒤집힌 프레임은 나중에 고칠 수 없어서 코드마다 자기 옵션이 따로 있다:
+
+| 코드 | 뜻 | 풀려면 (확인한 뒤) |
+|---|---|---|
+| `R_AREA_FAR` | 세션의 GPX 중앙 위치가 메모 `area=`의 기준 위치(`recon/io/areas.json`)에서 반경보다 멀다 | `--allow-area-far` |
+| `R_GPX_CLOCK_SUSPECT` | 영상 구간의 절반 넘게 GPX 시간 범위 밖이거나, GPX를 정확히 ±1·±2시간 옮기면 맞는다("GPX 시계가 N시간 밀림": 로컬 시각을 UTC로 읽은 경우가 전형) | `--allow-gpx-clock-suspect` |
+| `R_ROTATION_CONTENT` | 화면 속 맑은 하늘이 **아래**에 있다(회전 메타데이터는 맞는데 픽셀이 뒤집힘). `env=outdoor`인 영상만 본다. 하늘이 안 보이거나 흐리면 판정하지 않는다 | `--allow-upside-down` |
+
+`area=`가 레지스트리에 없으면 `W_AREA_UNKNOWN`(경고만, 변환함): 그 장소는 위치 검사를 못 한다.
+**메모 줄 없는 촬영 파일(T-014b)**: 날 폴더의 `.mov/.mp4/.m4v/.zip`에 메모 줄이 없으면 끝 요약에 `capture files WITHOUT a memo line` 목록이 나오고 종료 코드가 1이다(그 파일은 변환되지 않는다). 줄을 추가하거나 파일을 폴더 밖으로 옮긴다. 그대로 두려면 `--allow-unreferenced`.
+
+**area 장소 레지스트리에 장소 추가하기** — 새 장소에서 찍기 전에 한 줄 더한다. `PATCHWORK_data/admin/areas.json`을 만들어(없으면) 아래 형식으로 쓴다. 이 파일의 줄이 `recon/io/areas.json`(저장소에 들어 있는 기본값: 말뫼 중심 몇 곳·`lund`·`sapobla`·`seoul` 등)보다 **우선**한다. 다른 경로면 `--areas 파일`.
+```json
+{"areas": [
+  {"region": "se-malmo", "area": "mitt-torg", "lat": 55.6040, "lon": 13.0000, "radius_m": 400}
+]}
+```
+- `area`는 메모 `area=` 값(소문자, 지역 이름 없이 `mitt-torg`). `lat`/`lon` = 걸어 다닐 곳의 가운데(지도 앱에서 길게 눌러 복사), `radius_m` = 그 장소에서 움직일 최대 거리의 절반 + 100 m쯤. 단일 장소는 **1.5 km 미만**으로 둔다: GPX가 1시간 밀리면 위치가 보통 3~5 km 달라지므로 반경이 크면 못 잡는다. 도시 전체 같은 큰 반경(`malmo` 7 km)은 날짜·지역이 통째로 틀린 것만 잡는다.
+- 줄을 잘못 쓰면 변환기가 시작하지 못하고(`E_AREAS`) 어느 파일인지 알려 준다.
+
 중단은 아니지만 알려 주는 것(T-011): `W_SHORT_CAPTURE` — 영상이 메모 `len=`보다 뚜렷이 짧음(조기 종료). 변환은 하고 meta에 남긴다. 그 길이의 분석만 빠진다.
 줄 오류(T-011): `E_DUPLICATE_SOURCE` — 같은 내용(sha256)의 촬영 파일이 이름만 바꿔 두 번 들어옴. 사본과 그 메모 줄을 지운다.
 
@@ -145,14 +166,17 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
    ```bash
    python -m recon.io.export --sessions $D/sessions --out $D/export --all     # export/ 폴더만 업로드
    ```
-   `raw/`에는 `raw_manifest.json`(sha256·크기·메타데이터)만 들어간다. 블러 기록이 없는 세션은 거부한다.
+   `raw/`에는 `raw_manifest.json`(sha256·크기·메타데이터)만 들어간다. 블러 기록이 없거나 **사람의 블러 확인 기록(아래 4번)이 없는** 세션은 거부한다.
 4. **원본 삭제** (HD-12: 블러를 확인한 뒤 **7일 안에**, T-009 4.3-3):
    ```bash
    python -m recon.io.purge_raw --sessions $D/sessions                       # 상태: 확인됨/지울 수 있음/기한 초과, 지울 목록
-   python -m recon.io.purge_raw --sessions $D/sessions --confirm-blur all    # 미리보기를 확인한 뒤 "블러 확인" 기록 (블러 보고서를 다시 검사한 뒤에만 기록)
+   python -m recon.io.blur_confirm --sessions $D/sessions --sheet all       # 고정 표본 시트 만들기 (무작위 20 + 신뢰도 최저 5, 씨앗 = 세션 ID)
+   python -m recon.io.purge_raw --sessions $D/sessions --confirm-blur all --sample-viewed --preview-upright
+   #   시트의 타일을 전부 본 뒤에만: 읽히는 얼굴·번호판 없음(--sample-viewed) + 화면이 똑바로 섬(--preview-upright). 시트가 없으면 거부
    python -m recon.io.purge_raw --sessions $D/sessions --yes                 # 실제 삭제 (sha256 재확인, 기록: admin/raw_purge_log.csv)
    ```
-   - **블러 확인 기록이 있는 세션**은 바로 지울 수 있다(`--yes` 필요). 기록 위치: `admin/blur_confirmations.json`(세션 밖. 계약상 raw_manifest.json은 `present`·`purged_utc`만 바뀔 수 있고 내보내지지도 않는다).
+   - **블러 확인 기록이 있는 세션**은 바로 지울 수 있다(`--yes` 필요). 기록 위치: `admin/blur_confirmations.json`(세션 밖. 계약상 raw_manifest.json은 `present`·`purged_utc`만 바뀔 수 있고 내보내지지도 않는다). 기록에는 `privacy/blur_report.json`의 sha256과 표본 프레임 번호가 들어가고, **export·push_guard·원본 삭제 모두 이 기록이 그 세션의 지금 블러 보고서와 맞는지 확인한다**(다시 변환했거나 보고서가 바뀌었으면 다시 확인해야 한다). T-014b 이전의 기록(날짜만 있는 것)은 효력이 없다.
+   - 한계: 이 기록은 "이 블러 보고서에 대해 확인 절차가 있었다"는 증거이지 누가 했는지의 인증이 아니다(admin 폴더를 쓸 수 있는 사람은 위조할 수 있다). 블러 뒤 2차 재훑기는 아직 없다(T-014b 보고서의 설계안).
    - **기록이 없으면 지우지 않는다**(몇 달이 지나도). 하루 더 두고 싶으면 `--min-days-after-confirm N`.
    - 확인 뒤 7일이 지났는데 원본이 남아 있으면 상태 출력에 `WARNING OVERDUE`가 나온다(`--deadline-days`로 조정, `--strict`면 종료 코드 3).
    - 세션 `raw/`의 영상·zip과 `_inbox`의 같은 원본을 지우고, 다 지운 날 폴더는 `inbox_archive/`로 옮긴다. GPX까지: `--include-gpx`.
@@ -167,6 +191,7 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 - 검출이 없는 NeRFCapture·스파이크 프레임은 zip 안 바이트 그대로, 블러한 프레임만 다시 인코딩(PNG 무손실 / JPEG 95).
 - 기록: `privacy/blur_report.json`(백엔드·모델 파일 sha256·임계값·프레임별 상자, **프레임별 저장 파일 sha256**), `meta.privacy`.
 - 블러 뒤 rgb/ 파일이 바뀌었거나(손으로 복사·덮어쓰기) 프레임 sha256이 없는 세션은 블러 확인(`--confirm-blur`)·export·push_guard가 모두 거부한다(T-011).
+- 검출기가 놓친 얼굴은 어떤 자동 관문도 모른다. 그래서 사람이 보는 표본(무작위 20 + 신뢰도 최저 5)이 유일한 관문이고, export·push_guard가 그 확인 기록을 요구한다(T-014b). 첫날 데이터는 EgoBlur selftest가 PASS인 뒤에만 서버로 보낸다.
 - 실패 시 멈춤: 가중치·torch·onnxruntime이 없으면 아무 세션도 만들지 않는다(종료 코드 2). 블러 끄는 옵션은 없다.
 
 | 백엔드 | 모델 | 라이선스 | 속도 (1080×1920 1장) |
@@ -180,5 +205,5 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 - 같은 장소 묶음(HD-15): `meta.extensions.recon_converter.evidence.place_link` = 장소 키, 같은 장소 세션 목록, D1-N이면 D1-V M1과의 시작 시간 차(`dt_from_d1v_m1_start_s`).
 
 ### 모듈
-`io/ingest.py`(CLI) · `io/to_session.py`(계획 → 생성 → 검증 → 이동) · `io/video_loader.py` · `io/nerfcapture_loader.py` · `io/spike_loader.py` · `io/gpx.py` · `io/raw_manifest.py` · `io/export.py` · `io/purge_raw.py` · `io/registry.py` · `privacy/blur.py` · `privacy/backends.py` · `privacy/selftest.py` · `viz/preview.py` · `viz/compare_poses.py`(COLMAP 대조, `requirements-dev.txt`) · `tests/`.
+`io/ingest.py`(CLI) · `io/to_session.py`(계획 → 생성 → 검증 → 이동) · `io/video_loader.py` · `io/nerfcapture_loader.py` · `io/spike_loader.py` · `io/gpx.py` · `io/raw_manifest.py` · `io/export.py` · `io/purge_raw.py` · `io/blur_confirm.py`(고정 표본·시트·확인 기록) · `io/areas.py` + `io/areas.json`(area 장소 레지스트리) · `io/registry.py` · `privacy/blur.py` · `privacy/backends.py` · `privacy/selftest.py` · `viz/preview.py` · `viz/compare_poses.py`(COLMAP 대조, `requirements-dev.txt`) · `tests/`.
 `python -m recon {ingest|export|purge-raw|preview|blur-selftest}`로도 부를 수 있다.

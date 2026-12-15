@@ -174,6 +174,9 @@ def main(argv=None) -> int:
     ap.add_argument("--scale", choices=["small", "full"], default="small")
     ap.add_argument("--seed", type=int, default=20261215)
     ap.add_argument("--jobs", type=int, default=2, help="parallel harness sessions")
+    ap.add_argument("--eval-sessions", type=int, default=0,
+                    help="T-014a: run SfM + harness on only this many sessions (one per scene first; 0 = all). Partial check, "
+                         "the funnel/verdict numbers of a limited run are not comparable with a full one")
     a = ap.parse_args(argv)
     from tools.sim import capture, errors, gt, inbox, plan
 
@@ -325,11 +328,18 @@ def main(argv=None) -> int:
 
     t_confirm = "2026-12-14T09:00:00Z"
     with T.stage("6 블러 확인 기록 + 원본 삭제 상태") as st:
-        rc, txt = _quiet(purge_raw.main, ["--sessions", str(sessions_root), "--confirm-blur", "all", "--now", t_confirm])
+        # T-014b: a confirmation needs the fixed review sample (sheet) and both explicit statements. The rehearsal stands in
+        # for the person who looked at every tile; the E16 copy is confirmed too, so the later gates (export hash check,
+        # push_guard) are what is measured for it - a real reviewer would see its unblurred faces on the sheet.
+        from recon.io import blur_confirm
+
+        rc_sheet, txt_sheet = _quiet(blur_confirm.main, ["--sessions", str(sessions_root), "--sheet", "all"])
+        rc, txt = _quiet(purge_raw.main, ["--sessions", str(sessions_root), "--confirm-blur", "all", "--sample-viewed", "--preview-upright",
+                                          "--now", t_confirm])
         conf = json.loads((data / "admin" / "blur_confirmations.json").read_text()) if (data / "admin" / "blur_confirmations.json").is_file() else {}
         rc_ok, _ = _quiet(purge_raw.main, ["--sessions", str(sessions_root), "--now", "2026-12-16T09:00:00Z", "--strict"])
         rc_late, txt_late = _quiet(purge_raw.main, ["--sessions", str(sessions_root), "--now", "2026-12-22T09:00:00Z", "--strict"])
-        st.update(confirm_rc=rc, confirmed=len(conf.get("sessions", conf)) if isinstance(conf, dict) else None, confirm_out=txt[-300:],
+        st.update(sheet_rc=rc_sheet, sheet_out=txt_sheet[-200:], confirm_rc=rc, confirmed=len(conf.get("sessions", conf)) if isinstance(conf, dict) else None, confirm_out=txt[-300:],
                   status_day2_rc=rc_ok, status_day8_rc=rc_late, overdue_lines=txt_late.count("WARNING OVERDUE"))
     R["purge"] = T.rows[-1]
 
@@ -356,6 +366,8 @@ def main(argv=None) -> int:
         pd = work / "data"
         pd.mkdir()
         os.symlink(export_dir, pd / "export")
+        if (data / "admin").is_dir():  # T-014b: push_guard reads the blur confirmations from <PATCHWORK_DATA>/admin
+            os.symlink(data / "admin", pd / "admin")
         env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", VERDA_ENV=str(work / "verda.env"), PATCHWORK_DATA=str(pd),
                    PW_PY=sys.executable, HOME=str(work))
         p = subprocess.run(["bash", str(REPO / "recon/eval/server/mac/push_sessions.sh"), "--no-gt"], env=env, capture_output=True, text=True)
@@ -440,6 +452,15 @@ def main(argv=None) -> int:
     plan_sess = {sess_of_file[s.file]: s for s in shots if s.file in sess_of_file}
     err_sess = {sess_of_file[s.file]: s for s in eshots if s.file in sess_of_file}
     eval_dirs = [p.parent for p in sorted(srv_sessions.glob("*/*/meta.json")) if p.parent.name in plan_sess or p.parent.name in err_sess]
+    if a.eval_sessions:
+        sh_of = {**err_sess, **plan_sess}
+        seen, first, rest = set(), [], []
+        for p in eval_dirs:
+            sc = getattr(getattr(sh_of.get(p.name), "place", None), "scene", None)
+            (rest if sc in seen else first).append(p)
+            seen.add(sc)
+        eval_dirs = (first + rest)[: a.eval_sessions]
+        R["eval_sessions_limited"] = [p.name for p in eval_dirs]
     sfm_rows = {}
     with T.stage("10b 참조 SfM (pycolmap GLOMAP + COLMAP)") as st:
         for sd in eval_dirs:

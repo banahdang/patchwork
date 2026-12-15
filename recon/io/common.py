@@ -74,7 +74,25 @@ RISK_CODES = {
     "R_VALIDATOR_WARNING": "contracts/validate.py produced a warning",
     "R_DEVICE_MISMATCH": "the video's device model differs from the _inbox device token",
     "R_TZ_LOCATION": "the session time zone has a different UTC offset than the nearest tz-database zone to the GPS position",
+    "R_AREA_FAR": "the median GPX position is farther from the memo area= (recon/io/areas.json) than its radius: GPX clock shifted, wrong area= or wrong day GPX",
+    "R_GPX_CLOCK_SUSPECT": "the GPX track does not cover the video (or looks shifted by whole hours): positions of this session would be wrong",
+    "R_ROTATION_CONTENT": "the picture content looks upside down although the rotation metadata checks out: frames would be stored upside down",
 }
+
+#: Risks that --accept-warnings does NOT release: each needs its own option (a silent wrong position / upside-down frames
+#: cannot be fixed afterwards and corrupt place keys, ground-truth selection and the evaluation).
+HARD_RISKS = {
+    "R_AREA_FAR": "--allow-area-far",
+    "R_GPX_CLOCK_SUSPECT": "--allow-gpx-clock-suspect",
+    "R_ROTATION_CONTENT": "--allow-upside-down",
+}
+
+
+def risk_released(code: str, accept_warnings: bool, allow: frozenset | set = frozenset()) -> bool:
+    """True when a risk finding does not stop the memo line: hard risks only with their own option, the others with --accept-warnings."""
+    if code in HARD_RISKS:
+        return code in allow
+    return bool(accept_warnings)
 
 #: Validator warnings that are not risky (all others are treated as risks).
 BENIGN_VALIDATOR_WARNINGS = {"W_APP_VERSION"}

@@ -9,8 +9,14 @@ a staging folder with frames blurred in memory -> contracts/validate.py ->
 move into sessions/{region}/{session_id}/ -> append converted.csv -> previews.
 Lines that fail stay in _inbox and are reported; nothing half-built remains.
 
+Hard stops (T-014b): ``--accept-warnings`` does NOT release R_AREA_FAR (GPX position far from the memo area=),
+R_GPX_CLOCK_SUSPECT (GPX does not cover the video / looks shifted by whole hours) and R_ROTATION_CONTENT (picture
+upside down); each has its own option (--allow-area-far, --allow-gpx-clock-suspect, --allow-upside-down). A capture
+file in a day folder without a memo line is listed as UNREFERENCED at the end and makes the exit status 1
+(--allow-unreferenced to accept it).
+
 Exit status: 0 = every line converted or already converted, 1 = some line
-failed or was stopped, 2 = usage error / blur backend unavailable.
+failed or was stopped (or a capture file has no memo line), 2 = usage error / blur backend unavailable.
 """
 
 from __future__ import annotations
@@ -26,7 +32,8 @@ from pathlib import Path
 
 from recon.io import gpx as gpxmod
 from recon.io import raw_manifest as rawman
-from recon.io.common import CONVERTER_VERSION, ConversionError, Findings, cinbox, now_utc_iso, sha256_file, utc_iso, write_json
+from recon.io import areas as areasmod
+from recon.io.common import CONVERTER_VERSION, HARD_RISKS, ConversionError, Findings, cinbox, now_utc_iso, risk_released, sha256_file, utc_iso, write_json
 from recon.io.registry import load_contributors
 from recon.io.to_session import LineContext, Options, SessionPlan, allocate_ids, build_session, plan_line
 from recon.privacy.backends import make_backend
@@ -101,6 +108,11 @@ def main(argv=None, *, backend=None) -> int:
     ap.add_argument("--inbox", required=True, help="_inbox folder or one day folder _inbox/YYYYMMDD_device")
     ap.add_argument("--out", required=True, help="sessions root (PATCHWORK_data/sessions)")
     ap.add_argument("--accept-warnings", action="store_true", help="convert lines with risk warnings (after you checked them)")
+    ap.add_argument("--allow-area-far", action="store_true", help="convert lines whose GPX position is farther from area= than its radius (R_AREA_FAR) after you checked the GPX clock / area=")
+    ap.add_argument("--allow-gpx-clock-suspect", action="store_true", help="convert lines whose GPX does not cover the video or looks shifted by whole hours (R_GPX_CLOCK_SUSPECT)")
+    ap.add_argument("--allow-upside-down", action="store_true", help="convert videos whose picture looks upside down (R_ROTATION_CONTENT) after you looked at the file")
+    ap.add_argument("--allow-unreferenced", action="store_true", help="accept capture files without a memo line (listed, exit status stays 0)")
+    ap.add_argument("--areas", help="your area registry (default: <out>/../admin/areas.json; rows there win over recon/io/areas.json)")
     ap.add_argument("--dry-run", action="store_true", help="plan and check only; write nothing")
     ap.add_argument("--only", action="append", default=[], metavar="FILE", help="convert only this memo file= (repeatable)")
     ap.add_argument("--contributors", help="contributor registry (default: <out>/../admin/contributors.json)")
@@ -124,7 +136,14 @@ def main(argv=None, *, backend=None) -> int:
     if not inbox.is_dir():
         ap.error(f"--inbox {inbox} is not a folder")
     out_root.mkdir(parents=True, exist_ok=True)
-    opts = Options(args.extract_fps, args.video_time_anchor, args.video_pose_source, args.jpeg_quality, args.accept_warnings)
+    allow = frozenset(c for c, flag in HARD_RISKS.items() if getattr(args, flag[2:].replace("-", "_")))
+    areas_path = Path(args.areas) if args.areas else out_root.parent / "admin" / "areas.json"
+    try:
+        area_reg = areasmod.load_registry(areas_path)
+    except ConversionError as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return 2
+    opts = Options(args.extract_fps, args.video_time_anchor, args.video_pose_source, args.jpeg_quality, args.accept_warnings, allow, area_reg)
     contributors_path = Path(args.contributors) if args.contributors else out_root.parent / "admin" / "contributors.json"
     models_dir = Path(args.models_dir) if args.models_dir else out_root.parent / "models" / "blur"
     results: list[dict] = []
@@ -156,6 +175,14 @@ def main(argv=None, *, backend=None) -> int:
         except ConversionError as exc:
             gpx, gpx_err = [], str(exc)
         memo = (day / cinbox.MEMO_NAME).read_text(encoding="utf-8-sig").splitlines() if (day / cinbox.MEMO_NAME).is_file() else []
+        referenced = set()
+        for line in memo:
+            if line.strip() and not line.lstrip().startswith("#"):
+                referenced.add((cinbox.parse_memo_line(line)[0].get("file") or "").lower())
+        for f in sorted(day.iterdir()):  # T-014b / QA E04: a capture file without a memo line used to vanish from the output
+            if f.is_file() and f.suffix.lower() in cinbox.CAPTURE_SUFFIXES and f.name.lower() not in referenced and not args.only:
+                results.append({"line": f"{day.name}/{f.name}", "status": "unreferenced_allowed" if args.allow_unreferenced else "unreferenced",
+                                "error": "capture file has no memo line (memo.txt): it was NOT converted. Add a line `file=" + f.name + " scene=.. method=.. ...` or move the file out of the day folder"})
         for ln, line in enumerate(memo, start=1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -190,12 +217,15 @@ def main(argv=None, *, backend=None) -> int:
                 continue
             todo.append(plan)
 
-    stopped = [p for p in todo if p.findings.risks and not opts.accept_warnings]
+    stopped = [p for p in todo if any(not risk_released(r.code, opts.accept_warnings, opts.allow) for r in p.findings.risks)]
     go = [p for p in todo if p not in stopped]
     allocate_ids(go, out_root)  # stopped lines get no id, so seq has no gaps
     link_places(go)
     for p in stopped:
-        results.append(_plan_result(p, "stopped", "risk warnings (check, then re-run with --accept-warnings): " + "; ".join(str(f) for f in p.findings.risks)))
+        open_risks = [r for r in p.findings.risks if not risk_released(r.code, opts.accept_warnings, opts.allow)]
+        hard = sorted({HARD_RISKS[r.code] for r in open_risks if r.code in HARD_RISKS})
+        how = "check, then re-run with " + " ".join(([] if not any(r.code not in HARD_RISKS for r in open_risks) else ["--accept-warnings"]) + hard)
+        results.append(_plan_result(p, "stopped", f"risk warnings ({how}): " + "; ".join(str(f) for f in open_risks)))
 
     if args.dry_run:
         for p in go:
@@ -260,7 +290,11 @@ def _plan_result(p: SessionPlan, status: str, error: str | None = None, **kw) ->
     return r
 
 
+OK_STATUSES = ("converted", "already", "planned", "unreferenced_allowed")
+
+
 def _finish(results: list[dict], as_json: bool, dry: bool = False) -> int:
+    unref = [r for r in results if r["status"] in ("unreferenced", "unreferenced_allowed")]
     if as_json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
     else:
@@ -277,9 +311,16 @@ def _finish(results: list[dict], as_json: bool, dry: bool = False) -> int:
             for f in r.get("findings", []):
                 if f["level"] != "error" and (r["status"] != "converted" or f["level"] == "risk" or f["code"].startswith("W_")):
                     print(f"          {f['level']:5s} [{f['code']}] {f['message']}")
-        n_ok = sum(r["status"] in ("converted", "already", "planned") for r in results)
-        print(f"\n{n_ok}/{len(results)} line(s) {'planned' if dry else 'converted or already converted'}")
-    return 0 if all(r["status"] in ("converted", "already", "planned") for r in results) else 1
+        n_line = [r for r in results if r not in unref]
+        n_ok = sum(r["status"] in ("converted", "already", "planned") for r in n_line)
+        print(f"\n{n_ok}/{len(n_line)} line(s) {'planned' if dry else 'converted or already converted'}")
+        if unref:  # T-014b / QA E04
+            print(f"\n== capture files WITHOUT a memo line ({len(unref)}) - not converted" + ("" if all(r["status"] == "unreferenced" for r in unref) else " (accepted by --allow-unreferenced)"))
+            for r in unref:
+                print(f"   {r['line']}")
+            if any(r["status"] == "unreferenced" for r in unref):
+                print("   -> add a memo line for each (or move the file out of the day folder), then run again. Exit status 1.")
+    return 0 if all(r["status"] in OK_STATUSES for r in results) else 1
 
 
 if __name__ == "__main__":

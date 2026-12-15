@@ -16,7 +16,7 @@ from recon.io import raw_manifest as rawman
 from recon.privacy.backends import ColorMarkerBackend
 from recon.privacy.blur import scaled_box
 from recon.tests import synth
-from recon.tests.conftest import make_day, needs_ffmpeg
+from recon.tests.conftest import confirm_blur, make_day, needs_ffmpeg
 
 REPO = Path(__file__).resolve().parents[2]
 pytestmark = needs_ffmpeg
@@ -207,8 +207,11 @@ def test_spike_zips_are_renumbered_consistently(tmp_path):
 
 
 def test_export_ships_manifest_not_media(converted, tmp_path):
+    root = tmp_path / "PATCHWORK_data"
+    shutil.copytree(converted["root"], root)
+    assert confirm_blur(root / "sessions", ["all"], "2027-01-10T09:00:00Z") == 0  # T-014b: export needs the person's blur confirmation
     out = tmp_path / "export"
-    assert exp.main(["--sessions", str(converted["root"] / "sessions"), "--out", str(out), "--all"]) == 0
+    assert exp.main(["--sessions", str(root / "sessions"), "--out", str(out), "--all"]) == 0
     for s in out.glob("se-malmo/*"):
         raw = sorted(p.name for p in (s / "raw").iterdir())
         assert raw == ["raw_manifest.json"]
@@ -248,10 +251,10 @@ def test_purge_never_deletes_without_blur_confirmation(converted, tmp_path, caps
 
 def test_purge_after_confirmation_is_immediate_and_needs_yes(converted, tmp_path, capsys):
     root, sess = _purge_copy(converted, tmp_path)
-    assert purge_raw.main(["--sessions", str(sess), "--confirm-blur", "all", "--now", T0]) == 0
+    assert confirm_blur(sess, ["all"], T0) == 0
     rec = root / "admin" / "blur_confirmations.json"
     assert json.loads(rec.read_text())[V]["confirmed_utc"] == T0
-    assert purge_raw.main(["--sessions", str(sess), "--confirm-blur", "all", "--now", "2027-01-11T00:00:00Z"]) == 0
+    assert confirm_blur(sess, ["all"], "2027-01-11T00:00:00Z") == 0
     assert json.loads(rec.read_text())[V]["confirmed_utc"] == T0  # first confirmation date is kept
     capsys.readouterr()
     same_day = "2027-01-10T10:00:00Z"
@@ -274,7 +277,7 @@ def test_purge_after_confirmation_is_immediate_and_needs_yes(converted, tmp_path
 
 def test_purge_min_days_after_confirm_holds_back(converted, tmp_path):
     _, sess = _purge_copy(converted, tmp_path)
-    purge_raw.main(["--sessions", str(sess), "--confirm-blur", "all", "--now", T0])
+    confirm_blur(sess, ["all"], T0)
     assert purge_raw.main(["--sessions", str(sess), "--min-days-after-confirm", "2", "--now", "2027-01-11T09:00:00Z", "--yes"]) == 0
     assert (sess / V / "raw/IMG_0518.MOV").exists()
     assert purge_raw.main(["--sessions", str(sess), "--min-days-after-confirm", "2", "--now", "2027-01-12T09:00:00Z", "--yes"]) == 0
@@ -283,7 +286,7 @@ def test_purge_min_days_after_confirm_holds_back(converted, tmp_path):
 
 def test_status_warns_when_originals_outlive_the_7_day_deadline(converted, tmp_path, capsys):
     _, sess = _purge_copy(converted, tmp_path)
-    purge_raw.main(["--sessions", str(sess), "--confirm-blur", "all", "--now", T0])
+    confirm_blur(sess, ["all"], T0)
     capsys.readouterr()
     day7 = "2027-01-17T09:00:00Z"  # exactly 7 days: still within the deadline
     assert purge_raw.main(["--sessions", str(sess), "--now", day7, "--strict"]) == 0
@@ -308,11 +311,11 @@ def test_confirm_blur_refuses_incomplete_blur_and_unconfirmed_is_not_overdue(con
     rep = json.loads(rp.read_text())
     rep["frames_processed"] -= 1
     rp.write_text(json.dumps(rep))
-    assert purge_raw.main(["--sessions", str(sess), "--confirm-blur", V, "--now", T0]) == 1
+    assert confirm_blur(sess, [V], T0) == 1
     assert "REFUSED" in capsys.readouterr().out and V not in json.loads((root / "admin" / "blur_confirmations.json").read_text())
     # a confirmed session whose report later breaks is not deleted either
     other = "se-malmo/20261208_iph13mini_002"
-    assert purge_raw.main(["--sessions", str(sess), "--confirm-blur", other, "--now", T0]) == 0
+    assert confirm_blur(sess, [other], T0) == 0
     rp2 = sess / other / "privacy" / "blur_report.json"
     r2 = json.loads(rp2.read_text())
     r2["frames_processed"] = 0

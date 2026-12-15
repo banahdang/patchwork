@@ -144,7 +144,35 @@ def to_view_frame(g: Gaussians, cams: np.ndarray, r: dict, align: Optional[dict]
             frame = "ENU (y-up)"
         g = g.transformed(T.s, T.R, T.t)
         cams = T.apply(cams)
-    return g, cams, frame
+    g, cams, note = fit_view_range(g, cams)
+    return g, cams, frame + note
+
+
+# T-014a / QA 2nd section: the fallback SPZ writer stores positions as 24-bit fixed point with 12 fractional bits
+# (|x| < 2048). The SfM reference frame has an arbitrary gauge (positions up to 6033 seen), so the view frame is
+# centred on the cameras and, if still too large, shrunk; Gaussians beyond the range are dropped (counted).
+VIEW_RANGE = 1800.0  # < 2048 with margin
+
+
+def fit_view_range(g: Gaussians, cams: np.ndarray, limit: float = VIEW_RANGE) -> tuple[Gaussians, np.ndarray, str]:
+    if len(g) == 0 or np.abs(g.means).max() < limit and (len(cams) == 0 or np.abs(cams).max() < limit):
+        return g, cams, ""
+    c = np.median(cams, 0) if len(cams) else np.median(g.means, 0)
+    g = g.transformed(1.0, np.eye(3), -c)
+    cams = cams - c
+    note = ", 카메라 중심 이동"
+    r = np.linalg.norm(g.means, axis=1)
+    ref = max(float(np.percentile(r, 99)), float(np.abs(cams).max(initial=0.0)))
+    if ref > 0.5 * limit:
+        k = 0.5 * limit / ref
+        g = g.transformed(k, np.eye(3), np.zeros(3))
+        cams = cams * k
+        note += f", ×{k:.3g} 축소"
+    keep = np.abs(g.means).max(1) < limit
+    if not keep.all():
+        g = g.subset(np.flatnonzero(keep))
+        note += f", 범위 밖 {int((~keep).sum())}개 제외"
+    return g, cams, note
 
 
 def thin(g: Gaussians, max_n: int) -> Gaussians:
@@ -189,7 +217,8 @@ def build(results_root: Path, out: Path, duration: Optional[int], max_splat_mib:
         ref = html.escape(str(sj.get("reference") or "–"))
         al = "–"
         if align:
-            fail = "중립 점군 미구현 → 기하 판정 불가(실패 아님)" if align.get("reason") == "NOT_IMPLEMENTED" else "정렬 실패 → 기하 판정 불가"
+            fail = ("중립 점군 미구현 → 기하 판정 불가(실패 아님)" if align.get("reason") == "NOT_IMPLEMENTED"
+                    else f"정렬 불수용({html.escape(', '.join(align.get('reject_reasons') or [str(align.get('reason') or '-')]))}) → 기하 판정 불가")
             al = ("정렬 성공" if align.get("accepted") else fail) + (
                 f" (적합도 {align['icp']['fitness']:.2f}, 잔차 {align['icp']['inlier_rmse_m']:.3f} m, {align['icp']['dof']}자유도)" if align.get("icp") else "")
             for fl in align.get("flags", []):
@@ -221,10 +250,15 @@ def build(results_root: Path, out: Path, duration: Optional[int], max_splat_mib:
                     continue
                 g = read_ply(run / "gaussians.ply")
                 cams = np.load(run / "cameras.npz")["c2w"][:, :3, 3]
-                g, cams, frame = to_view_frame(g, cams, r, align)
-                g = thin(g, max_gaussians)
                 tmp = run.parent / "_viewer.spz"
-                save_spz(tmp, g)
+                try:
+                    g, cams, frame = to_view_frame(g, cams, r, align)
+                    g = thin(g, max_gaussians)
+                    save_spz(tmp, g)
+                except (ValueError, FloatingPointError) as exc:  # one bad splat must not stop the page (QA 2nd section)
+                    tmp.unlink(missing_ok=True)
+                    opts.append(f"<option disabled>{html.escape(r['method'])}: 스플랫 건너뜀 ({html.escape(str(exc)[:120])})</option>")
+                    continue
                 mib = tmp.stat().st_size / (1 << 20)
                 sid = len(splats)
                 if mib <= max_splat_mib:

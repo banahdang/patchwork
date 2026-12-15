@@ -6,7 +6,8 @@
 Copies each session **without the media in raw/** (original video, NeRFCapture
 zip, spike zip, day GPX): ``raw/`` in the copy holds only ``raw_manifest.json``
 (sha256, size, metadata). Refuses a session unless meta.privacy says faces and
-plates are blurred and privacy/blur_report.json covers every frame. Each copy
+plates are blurred, privacy/blur_report.json covers every frame and a person's blur confirmation for exactly that
+report exists (admin/blur_confirmations.json, T-014b; see recon/io/blur_confirm.py). Each copy
 is re-validated; until contract CR-1 is accepted the validator reports the
 missing ``capture.video.file`` of video sessions, which is accepted here only
 when the manifest lists that exact file. Writes ``export_manifest.json``
@@ -21,6 +22,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from recon.io import blur_confirm
 from recon.io import raw_manifest as rawman
 from recon.io.common import now_utc_iso, sha256_file, validate_session, write_json
 
@@ -79,6 +81,18 @@ def check_blurred(session: Path) -> dict:
     return meta
 
 
+def check_human_confirmation(session: Path, confirmations: Path | None = None) -> None:
+    """T-014b (QA D2/D15): the person's blur check is the only gate that sees a missed face, so nothing is exported or sent
+    without a valid record for exactly this blur report in admin/blur_confirmations.json."""
+    session = Path(session)
+    meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
+    label = f"{meta['region_id']}/{meta['session_id']}"
+    conf = Path(confirmations) if confirmations else blur_confirm.default_confirmations(session.parent.parent)
+    errs = blur_confirm.check_session_confirmation(session, label, conf)
+    if errs:
+        raise ExportError(f"{session.name}: {errs[0]} (record file {conf})")
+
+
 def validate_exported(path: Path, meta: dict):
     """validate.py report for an exported session.
 
@@ -90,8 +104,9 @@ def validate_exported(path: Path, meta: dict):
     return list(rep.errors), [], rep.warnings
 
 
-def export_session(session: Path, out_root: Path) -> dict:
+def export_session(session: Path, out_root: Path, confirmations: Path | None = None) -> dict:
     meta = check_blurred(session)
+    check_human_confirmation(session, confirmations)
     dst = out_root / meta["region_id"] / meta["session_id"]
     if dst.exists():
         raise ExportError(f"{dst} already exists (delete it to export again)")
@@ -125,6 +140,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True, help="export folder (upload this)")
     ap.add_argument("ids", nargs="*", help="region/session_id ... (or --all)")
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--confirmations", help="blur confirmation records (default: <sessions>/../admin/blur_confirmations.json)")
     args = ap.parse_args(argv)
     root, out = Path(args.sessions).expanduser(), Path(args.out).expanduser()
     if args.all:
@@ -137,7 +153,7 @@ def main(argv=None) -> int:
     done, bad = [], 0
     for s in sessions:
         try:
-            r = export_session(s, out)
+            r = export_session(s, out, Path(args.confirmations).expanduser() if args.confirmations else None)
             done.append(r)
             print(f"EXPORTED {r['session']}  ({r['files']} files" + (f"; pending CR-1: {len(r['accepted_pending_cr'])} accepted" if r["accepted_pending_cr"] else "") + ")")
         except (ExportError, OSError, json.JSONDecodeError, KeyError) as exc:

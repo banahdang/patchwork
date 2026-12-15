@@ -31,6 +31,7 @@ CSV_COLUMNS = [
     ("geo_aligned", "geometry.aligned"), ("ground_med_m", "geometry.ground_med_m"), ("facade_med_m", "geometry.facade_med_m"),
     ("c2c_p2plane_med_m", "geometry.c2c_all.point_to_plane.median_m"), ("acc025_pct", "geometry.acc025_pct"),
     ("completeness_pct", "geometry.completeness_pct"), ("scale_observable", "geometry.scale_observable"), ("geo_judgeable", "geometry.judgeable"), ("geo_reason", "geometry.reason"),
+    ("align_status", "geometry.align_status"), ("align_reason", "geometry.align_reason"),
     ("horizontal_observable", "geometry.horizontal_observable"),
     ("input_view_psnr_db", "sanity.input_view_psnr_db"), ("flags", "flags"),
 ]

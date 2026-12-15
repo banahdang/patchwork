@@ -8,7 +8,8 @@ HD-12: "after the blur is confirmed, delete the originals **within 7 days**". So
 
 * A session is deletable as soon as its blur confirmation is recorded
   (``PATCHWORK_data/admin/blur_confirmations.json``, written by ``--confirm-blur``, which first
-  re-checks the blur report; kept outside the session because the contract allows only
+  re-checks the blur report and (T-014b) needs the sample sheet of ``recon.io.blur_confirm`` plus ``--sample-viewed`` and
+  ``--preview-upright``; export and push_guard require the same record; kept outside the session because the contract allows only
   ``present``/``purged_utc`` to change in raw_manifest.json and never exports it). ``--min-days-after-confirm`` (default 0) can hold deletion back.
 * No confirmation record -> never deleted (listed as ``skip ... blur not confirmed``).
 * Originals still present more than ``--deadline-days`` (default 7) after the confirmation are
@@ -35,6 +36,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recon.io import blur_confirm
 from recon.io import raw_manifest as rawman
 from recon.io.common import cinbox, parse_utc, sha256_file, write_json
 from recon.io.export import ExportError, check_blurred
@@ -81,6 +83,11 @@ def scan(root: Path, include_gpx: bool, now: datetime) -> tuple[list[dict], list
             except ExportError as exc:
                 info["blur_ok"] = False
                 skipped.append(f"{label}: {exc}")
+            else:
+                bad = blur_confirm.check_record(s, conf.get(label))  # T-014b: an old/other record does not allow deleting the originals
+                if bad:
+                    info["blur_ok"] = False
+                    skipped.append(f"{label}: {bad[0]} - originals not deleted")
         for f in man["files"]:
             sha_to_session[f["sha256"]] = info
         for f in man["files"]:
@@ -133,14 +140,22 @@ def overdue(root: Path, deadline_days: float, include_gpx: bool, now: datetime) 
     return [s for s in sessions if s["present"] and s["confirmed_days"] is not None and s["confirmed_days"] > deadline_days]
 
 
-def confirm_blur(root: Path, which: list[str], now: datetime, by: str = "") -> int:
-    """Record the blur check in admin/blur_confirmations.json (after the blur report is re-checked); the first date is kept."""
+def confirm_blur(root: Path, which: list[str], now: datetime, by: str = "", sample_viewed: bool = False, preview_upright: bool = False) -> int:
+    """Record the human blur check in admin/blur_confirmations.json (T-014b: only after the fixed sample sheet exists and the
+    person states that every sample tile was looked at and the picture stands upright; the record carries the sha256 of
+    the blur report). The first confirmation date is kept (HD-12 deadline)."""
     sessions, _, _ = scan(root, False, now)
     by_label = {s["label"]: s for s in sessions}
     labels = sorted(by_label) if which == ["all"] else which
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    admin = root.parent / "admin"
     bad = 0
     conf = read_confirmations(root)
+    if not (sample_viewed and preview_upright):
+        print("REFUSED  the blur confirmation needs both statements: --sample-viewed (every tile of the sample sheet looked at: no readable "
+              "face or plate) and --preview-upright (the picture stands upright). Make the sheet: python -m recon.io.blur_confirm --sessions "
+              f"{root} --sheet all")
+        return 1
     for lab in labels:
         s = by_label.get(lab)
         if s is None:
@@ -153,11 +168,19 @@ def confirm_blur(root: Path, which: list[str], now: datetime, by: str = "") -> i
             print(f"REFUSED  {lab}: {exc}")
             bad += 1
             continue
-        if lab in conf:
-            print(f"already confirmed  {lab}  ({conf[lab]['confirmed_utc']})")
-        else:
-            conf[lab] = {"confirmed_utc": stamp} | ({"by": by} if by else {})
-            print(f"CONFIRMED  {lab}  at {stamp}  (delete the originals within 7 days)")
+        info = blur_confirm.read_sample(admin, lab)
+        if info is None or info.get("blur_report_sha256") != blur_confirm.report_sha256(s["dir"]):
+            print(f"REFUSED  {lab}: no sample sheet for this blur report yet - make it, look at it, then confirm: "
+                  f"python -m recon.io.blur_confirm --sessions {root} --sheet {lab}")
+            bad += 1
+            continue
+        old = conf.get(lab)
+        if old and not blur_confirm.check_record(s["dir"], old):
+            print(f"already confirmed  {lab}  ({old['confirmed_utc']})")
+            continue
+        rec = blur_confirm.make_record(s["dir"], info["sample"], now_stamp=stamp, by=by, first=(old or {}).get("confirmed_utc"))
+        conf[lab] = rec
+        print(f"CONFIRMED  {lab}  at {stamp}  ({len(info['sample']['low_conf'])} low-confidence + {len(info['sample']['random'])} random frames; delete the originals within 7 days)")
     write_json(confirm_path(root), conf)
     return 1 if bad else 0
 
@@ -167,6 +190,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sessions", required=True)
     ap.add_argument("--confirm-blur", nargs="+", metavar="REGION/SESSION", help="record that the blur was checked ('all' = every session whose blur report is complete)")
     ap.add_argument("--confirmed-by", default="", help="optional note stored with --confirm-blur")
+    ap.add_argument("--sample-viewed", action="store_true", help="with --confirm-blur: I looked at every tile of the sample sheet (20 random + 5 low-confidence frames) and no face/plate is readable")
+    ap.add_argument("--preview-upright", action="store_true", help="with --confirm-blur: the picture stands upright (not upside down / mirrored)")
     ap.add_argument("--min-days-after-confirm", type=float, default=0.0, help="hold deletion back this many days after the confirmation (default 0 = delete at once)")
     ap.add_argument("--deadline-days", type=float, default=7.0, help="HD-12 deadline after the confirmation; originals still present later are reported OVERDUE (default 7)")
     ap.add_argument("--strict", action="store_true", help="exit code 3 when something is overdue")
@@ -178,7 +203,7 @@ def main(argv=None) -> int:
     root = Path(args.sessions).expanduser().resolve()
     now = _now(args.now)
     if args.confirm_blur:
-        return confirm_blur(root, args.confirm_blur, now, args.confirmed_by)
+        return confirm_blur(root, args.confirm_blur, now, args.confirmed_by, args.sample_viewed, args.preview_upright)
     cands, skipped = candidates(root, args.min_days_after_confirm, args.include_gpx, now)
     total = sum(c["bytes"] for c in cands)
     late = overdue(root, args.deadline_days, args.include_gpx, now)

@@ -1,0 +1,83 @@
+"""Download only what one DL3DV scene needs (inside a Hugging Face Job; needs HF_TOKEN with the terms accepted).
+
+    python -m tools.open_data.fetch_dl3dv --repo DL3DV/DL3DV-Benchmark --scene <hash> --dest /data/dl3dv \
+        --frames 60,120 [--image-dirs gaussian_splat/images_4,gaussian_splat/images]
+
+1. COLMAP model files of every known layout (cameras/images/points3D.bin only; never database.db or *.h5).
+2. The first layout whose model is present -> registered frames -> the union of the uniform picks for --frames.
+3. Image folders in preference order: download ONE frame, check its size against camera / N, and only then the
+   selected frames of the first folder that fits (so a distorted images_4 next to an undistorted model is skipped).
+Writes <dest>/<hash>/fetch.json (layout, image_dir, frame names, bytes) for the converter and the log.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from tools.open_data import dl3dv_to_session as dc  # noqa: E402
+
+ALLOWED_REPOS = ("DL3DV/DL3DV-Benchmark", "DL3DV/DL3DV-10K-Sample")
+DEFAULT_IMAGE_DIRS = ("gaussian_splat/images_4", "gaussian_splat/images_2", "gaussian_splat/images",
+                      "nerfstudio/images_4", "colmap/images_4")
+
+
+def model_patterns(h: str) -> list[str]:
+    return [f"{h}/{sp}/{f}" for _, sp, _, _ in dc.LAYOUTS for f in dc.MODEL_FILES]
+
+
+def fetch(repo: str, h: str, dest: Path, counts: list[int], image_dirs: list[str], token=None) -> dict:
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    if repo not in ALLOWED_REPOS:
+        raise SystemExit(f"refused: {repo} is not an allowed public dataset {ALLOWED_REPOS}")
+    t0 = time.time()
+    dest = Path(dest)
+    snapshot_download(repo, repo_type="dataset", allow_patterns=model_patterns(h), local_dir=dest, token=token)
+    scene = dest / h
+    m = dc.load_model(scene)
+    idx = dc.selection_union(len(m.names), counts)
+    names = [m.names[i] for i in idx]
+    tried = []
+    for rel in [d for d in image_dirs if d.split("/")[0] == m.layout or (m.layout == "plain" and "/" not in d)]:
+        try:
+            p = hf_hub_download(repo, f"{h}/{rel}/{names[0]}", repo_type="dataset", local_dir=dest, token=token)
+        except Exception as exc:  # noqa: BLE001 - folder missing in this layout
+            tried.append(f"{rel}: {type(exc).__name__}")
+            continue
+        wh = dc.image_size(Path(p))
+        if not dc.size_matches(wh, m.camera, dc.dir_factor(rel)):
+            tried.append(f"{rel}: {wh[0]}x{wh[1]} != camera {m.camera.width}x{m.camera.height}/{dc.dir_factor(rel)}")
+            continue
+        snapshot_download(repo, repo_type="dataset", allow_patterns=[f"{h}/{rel}/{n}" for n in names], local_dir=dest, token=token)
+        nbytes = sum((scene / rel / n).stat().st_size for n in names)
+        info = {"repo": repo, "scene": h, "layout": m.layout, "camera": [m.camera.model, m.camera.width, m.camera.height],
+                "image_dir": rel, "n_registered": len(m.names), "n_frames": len(names), "bytes": nbytes, "tried": tried,
+                "seconds": round(time.time() - t0, 1)}
+        (scene / "fetch.json").write_text(json.dumps(info, indent=1))
+        return info
+    raise SystemExit(f"{h}: no image folder fits the {m.layout} model: {tried}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m tools.open_data.fetch_dl3dv")
+    ap.add_argument("--repo", default="DL3DV/DL3DV-Benchmark")
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--dest", required=True, type=Path)
+    ap.add_argument("--frames", default="60,120")
+    ap.add_argument("--image-dirs", default=",".join(DEFAULT_IMAGE_DIRS))
+    a = ap.parse_args(argv)
+    info = fetch(a.repo, a.scene, a.dest, [int(x) for x in a.frames.split(",") if x], [d for d in a.image_dirs.split(",") if d])
+    print(json.dumps(info))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

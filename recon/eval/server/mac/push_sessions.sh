@@ -24,9 +24,10 @@ done
 
 [ -d "$SRC" ] || { echo "ERROR: $SRC not found. Make the export first: python -m recon.io.export --sessions \$D/sessions --out \$D/export --all" >&2; exit 1; }
 
-# HD-12 guard: per session, the export manifest CONTENT (sha256), blur flags + blur_report, contract 1.2.1,
-# and an extension whitelist (jpg/png/csv/json/txt). Any violation stops the whole push before ssh/rsync.
-if ! (cd "$REPO_ROOT" && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PW_PY" -m recon.eval.server.push_guard "$SRC" "${IDS[@]+"${IDS[@]}"}"); then
+# HD-12 guard: per session, the export manifest CONTENT (sha256), blur flags + blur_report, the person's blur confirmation for
+# exactly that blur report (T-014b, admin/blur_confirmations.json), contract 1.2.1, and an extension whitelist (jpg/png/csv/json/txt).
+# Any violation stops the whole push before ssh/rsync.
+if ! (cd "$REPO_ROOT" && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PW_PY" -m recon.eval.server.push_guard "$SRC" "${IDS[@]+"${IDS[@]}"}" --confirmations "$PATCHWORK_DATA/admin/blur_confirmations.json"); then
   exit 2
 fi
 

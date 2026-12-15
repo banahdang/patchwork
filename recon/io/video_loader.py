@@ -341,3 +341,69 @@ def check_rotation(probe: VideoProbe) -> dict:
             f"Frames would be stored upside down / mirrored.",
         )
     return {"expected_k": probe.expected_k, "best_k": best, "mean_abs_diff": diffs, "status": status}
+
+
+# --------------------------------------------------------------------------
+# Content upright check (T-014b, QA E10): the ffmpeg-vs-metadata check above cannot see a file whose pixels and
+# rotation metadata contradict each other. This looks at the picture itself: a clear blue sky is smooth and sits
+# at the top of an upright frame. Conservative on purpose: grey/overcast/night frames give no vote, and the converter only
+# runs it for env=outdoor memo lines. Known false alarm: a smooth blue area at the BOTTOM (shaded snow, a pool, a blue floor).
+# --------------------------------------------------------------------------
+
+SKY_MIN_FRACTION = 0.15  # share of a frame band that must look like sky for a vote
+SKY_OTHER_RATIO = 0.1  # ... and the opposite band must have at most this share of it (a few blue objects are tolerated)
+
+
+def sky_fractions(rgb: np.ndarray) -> tuple[float, float]:
+    """(share of 'clear sky' pixels in the top 40 % rows, same in the bottom 40 %) of an upright RGB frame.
+    Sky pixel: blue clearly above red, bright enough, and locally smooth."""
+    h = rgb.shape[0]
+    step = max(1, h // 160)
+    small = rgb[::step, ::step].astype(np.float32)
+    r, g, b = small[..., 0], small[..., 1], small[..., 2]
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
+    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1]))
+    smooth = (gx + gy) < 6.0
+    sky = (b - r >= 35) & (b >= 120) & smooth
+    n = sky.shape[0]
+    k = max(1, int(round(0.4 * n)))
+    return float(sky[:k].mean()), float(sky[-k:].mean())
+
+
+def content_orientation(frames: list[np.ndarray]) -> dict:
+    """Vote over upright frames. stored_upside_down: True (sky at the bottom), False (sky on top), None (no clear sky: unknown)."""
+    up = down = 0
+    for fr in frames:
+        top, bottom = sky_fractions(fr)
+        if top >= SKY_MIN_FRACTION and bottom <= SKY_OTHER_RATIO * top:
+            up += 1
+        elif bottom >= SKY_MIN_FRACTION and top <= SKY_OTHER_RATIO * bottom:
+            down += 1
+    verdict = True if down > up and down >= 2 else (False if up > down else None)
+    return {"stored_upside_down": verdict, "votes_upright": up, "votes_upside_down": down, "frames_checked": len(frames)}
+
+
+def sample_frames_small(path: str | Path, duration_s: float, n: int = 5, height: int = 240) -> list[np.ndarray]:
+    """n upright frames spread over the clip (ffmpeg seeks; works on ffmpeg 4.4), scaled to ``height`` rows."""
+    exe = require_tool("ffmpeg")
+    check_ffmpeg_supported("ffmpeg")
+    out = []
+    for i in range(n):
+        t = max(0.0, duration_s * (i + 0.5) / n - 0.05)
+        cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{t:.3f}", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+               "-vf", f"scale=-2:{height}", "-f", "image2pipe", "-c:v", "ppm", "-"]
+        r = subprocess.run(cmd, capture_output=True, timeout=120)
+        if r.returncode != 0 or not r.stdout:
+            continue
+        import io as _io
+
+        fr = _read_ppm(_io.BytesIO(r.stdout))
+        if fr is not None:
+            out.append(np.array(fr))
+    return out
+
+
+def check_content_upright(probe: "VideoProbe") -> dict:
+    """Sky-position vote over a few frames of the autorotated clip; see ``content_orientation``."""
+    return content_orientation(sample_frames_small(probe.path, probe.duration_s))

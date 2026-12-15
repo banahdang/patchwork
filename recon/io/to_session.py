@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from PIL import Image
 
+from recon.io import areas as areasmod
 from recon.io import gpx as gpxmod
 from recon.io import nerfcapture_loader as ncl
 from recon.io import raw_manifest as rawman
@@ -75,6 +76,8 @@ class Options:
     video_pose_source: str = "sfm"  # ADR 0001 5.3 (D1-V -> sfm); "none" if no SfM is planned
     jpeg_quality: int = 95
     accept_warnings: bool = False
+    allow: frozenset = frozenset()  # risk codes released by their own option (common.HARD_RISKS): --allow-area-far etc.
+    areas: dict | None = None  # area registry {(region, area): AreaEntry}; None = recon/io/areas.json only
 
 
 @dataclass
@@ -209,6 +212,35 @@ def _gps_checks(plan: SessionPlan) -> None:
     plan.evidence["gpx_pin_offset_s"] = None if pin is None else round(plan.start_u - pin.t_utc, 1)
 
 
+def _area_checks(plan: SessionPlan, opts: Options) -> None:
+    """T-014b / QA E08: the GPX position must fit the memo area=; a GPX clock off by whole hours must be noticed."""
+    f, ctx = plan.findings, plan.ctx
+    if not ctx.gpx:
+        return
+    registry = opts.areas if opts.areas is not None else areasmod.load_registry()
+    area_short = (ctx.fields.get("area") or "").lower()
+    entry = registry.get((plan.region_id, area_short)) if area_short else None
+    far = False
+    if plan.gps_points and entry:
+        chk = areasmod.area_check(entry, plan.gps_points)
+        plan.evidence["area_check"] = dict(chk, area=area_short)
+        far = chk["far"]
+        if far:
+            f.risk(
+                "R_AREA_FAR",
+                f"GPX median position {chk['median_lat']:.5f},{chk['median_lon']:.5f} is {chk['distance_m']:.0f} m from area={area_short} "
+                f"(radius {chk['radius_m']:.0f} m, recon/io/areas.json): GPX clock off, wrong area=, or wrong day's GPX? "
+                f"The session would be placed at the wrong spot. After checking: --allow-area-far",
+            )
+    elif plan.gps_points and area_short:
+        f.info("W_AREA_UNKNOWN", f"WARNING: area={area_short} is not in the area registry ({plan.region_id}): the GPX position could not be checked "
+               "against the place. Add a line to PATCHWORK_data/admin/areas.json (recon/README.md).")
+    clk = areasmod.clock_check(ctx.gpx, plan.start_u, plan.end_u, entry, far)
+    plan.evidence["gpx_clock_check"] = {k: clk[k] for k in ("overlap", "shift_h", "suspect")}
+    if clk["suspect"]:
+        f.risk("R_GPX_CLOCK_SUSPECT", f"{clk['reason']}. After checking the GPX file: --allow-gpx-clock-suspect")
+
+
 def plan_line(ctx: LineContext, contributors: dict, opts: Options) -> SessionPlan:
     fields = ctx.fields
     src = ctx.source
@@ -228,6 +260,7 @@ def plan_line(ctx: LineContext, contributors: dict, opts: Options) -> SessionPla
         _plan_spike(plan)
     if kind != "spike":
         _gps_checks(plan)
+        _area_checks(plan, opts)
     _time_checks(plan)
     return plan
 
@@ -270,6 +303,13 @@ def _plan_video(plan: SessionPlan, opts: Options) -> None:
     if plan.rotation_check["status"] == "ambiguous":
         f.info("I_ROTATION_AMBIGUOUS", "WARNING: rotation check inconclusive (the first frame looks (nearly) the same turned any way, so a wrong rotation sign "
                f"could not be ruled out; display rotation {probe.rotation_deg} deg, diffs {plan.rotation_check['mean_abs_diff']}). Look at the preview: the scene must be upright.")
+    cc = vl.check_content_upright(probe) if plan.ctx.fields.get("env") == "outdoor" else {"stored_upside_down": None, "votes_upright": 0, "votes_upside_down": 0, "frames_checked": 0}
+    plan.rotation_check["content"] = cc  # T-014b / QA E10 (sky position vote; indoor lines are not judged)
+    plan.rotation_check["stored_upside_down"] = cc["stored_upside_down"]
+    if cc["stored_upside_down"]:
+        f.risk("R_ROTATION_CONTENT", f"the picture looks upside down: clear sky is at the BOTTOM of {cc['votes_upside_down']} of {cc['frames_checked']} sampled upright frames "
+               f"(rotation metadata {probe.rotation_deg} deg agrees with ffmpeg, so pixels and metadata contradict each other: frames would be stored upside down). "
+               "Look at the file in QuickTime; if it really is upside down, re-export/re-record it. If it is fine (e.g. a reflection): --allow-upside-down")
     plan.evidence.update({"creation_times": [{"source": c.source, "raw": c.raw} for c in probe.creation], "time_anchor": opts.video_time_anchor})
     target = plan.ctx.fields.get("len")
     if target and probe.duration_s + 1.0 < 0.9 * int(target):  # T-011 E12: a 41 s clip labelled len=60 used to pass silently
@@ -658,7 +698,7 @@ def build_session(plan: SessionPlan, out_root: Path, staging_root: Path, backend
             "evidence": plan.evidence,
             "rotation_check": plan.rotation_check,
             "findings": plan.findings.to_list(),
-            "accepted_risks": [f.code for f in plan.findings.risks] if opts.accept_warnings else [],
+            "accepted_risks": [f.code for f in plan.findings.risks],  # a line with risks only gets here when every risk was released
         }
         write_json(stage / "meta.json", meta)
         rawman.write_manifest(stage, rawman.build_manifest(stage / "raw", roles, metadata, sid))

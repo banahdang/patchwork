@@ -34,7 +34,7 @@ from recon.eval.metrics import appearance as ap
 from recon.eval.metrics import geometry as gm
 from recon.eval.metrics import pose as pm
 from recon.eval.metrics.resources import env_info, file_mib
-from recon.eval.results import new_result, write_csv, write_result
+from recon.eval.results import get, new_result, write_csv, write_result
 from recon.eval.session import Session, find_sessions, load_session
 
 TIMEOUTS_S = {"feedforward": 600, "baseline_B1": 1800, "baseline_B2": 14400, "synthetic": 600}
@@ -272,7 +272,12 @@ def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optio
     if not align_info.get("accepted"):
         if align_info.get("reason") == "NOT_IMPLEMENTED":
             return {"aligned": False, "reason": "NOT_IMPLEMENTED", "note": "neutral reference cloud not implemented -> GEO not judgeable (not D)"}
-        return {"aligned": False, "reason": "ALIGN_FAILED", "note": "session alignment failed or missing -> GEO not judgeable (not D)"}
+        # T-014a: keep the specific cause (NO_GROUND_PLANE, UP_TILT, CAM_HEIGHT, SCALE_*, GROUND_FITNESS_LOW, FEW_GROUND_POINTS,
+        # GPS_PATH_MISMATCH, GEO_RANGE_ERROR) next to the umbrella reason the reports count
+        why = align_info.get("reason") or ("GEO_RANGE_ERROR" if "GEO_RANGE_ERROR" in (align_info.get("flags") or []) else "UNKNOWN")
+        return {"aligned": False, "reason": "ALIGN_FAILED", "align_status": align_info.get("status") or "ALIGN_FAILED", "align_reason": why,
+                "align_reject_reasons": align_info.get("reject_reasons") or [why],
+                "note": f"session alignment not accepted ({why}) -> GEO not judgeable (not D)"}
     if pose_align is None:
         return {"aligned": False, "reason": "NO_POSE_ALIGN", "note": "no pose alignment to the reference"}
     to_ref = gm.Sim3(pose_align["scale"], np.asarray(pose_align["R"]), np.asarray(pose_align["t"]))
@@ -292,7 +297,8 @@ def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optio
            "scale_observable": align_info["icp"]["observability"].get("scale_observable"),
            "horizontal_observable": align_info["icp"]["observability"].get("horizontal_observable"),
            "align_fitness": align_info["icp"]["fitness"], "align_inlier_rmse_m": align_info["icp"]["inlier_rmse_m"],
-           "n_ground": int(ground.sum()), "n_facade": int(facade.sum()), "rmse_cut_m": 2.0}
+           "n_ground": int(ground.sum()), "n_facade": int(facade.sum()), "rmse_cut_m": 2.0,
+           "align_status": align_info.get("status") or "ALIGNED", "align_reason": None, "align_plausibility": align_info.get("plausibility")}
     # R2: with an unobservable scale the metre values rest on the camera-height prior (1.45 m): usable to compare
     # methods against each other (same alignment), not as absolute accuracy, and never highlighted as best.
     # T-011 D12: a 6-DoF re-alignment with the scale fixed to the prior reports scale_observable=None (not False);
@@ -336,6 +342,36 @@ def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optio
     return out
 
 
+def synthetic_oracle(results: list[dict]) -> Optional[dict]:
+    """T-014a / QA D14 (4): rehearsal-only check of an *accepted* session alignment with the synthetic oracle method.
+
+    SYN-GOOD is the ground-truth scene with small noise, so after a right alignment its ground median is centimetres.
+    Above ORACLE_GROUND_MED_MAX_M the session alignment is wrong whatever its own checks said. Real data has no
+    SYN-GOOD run, so this returns None there (the check cannot fire)."""
+    vals = [(r["duration_s"], get(r, "geometry.ground_med_m")) for r in results
+            if r.get("method") == "SYN-GOOD" and get(r, "geometry.aligned") and isinstance(get(r, "geometry.ground_med_m"), (int, float))]
+    if not vals:
+        return None
+    worst = max(v for _, v in vals)
+    if worst <= geo_align.ORACLE_GROUND_MED_MAX_M:
+        return None
+    return {"method": "SYN-GOOD", "ground_med_m": {str(d): v for d, v in vals}, "max_m": worst,
+            "threshold_m": geo_align.ORACLE_GROUND_MED_MAX_M}
+
+
+def blank_geometry(r: dict, oracle: dict) -> None:
+    """Empty every geometry value of a run whose session alignment the oracle rejected (kept under geometry.withheld)."""
+    g = r.get("geometry")
+    if not isinstance(g, dict) or not g.get("aligned"):
+        return
+    r["geometry"] = {"aligned": False, "reason": "ALIGN_FAILED", "align_status": geo_align.ALIGN_IMPLAUSIBLE,
+                     "align_reason": geo_align.ALIGN_IMPLAUSIBLE, "oracle": oracle,
+                     "note": f"synthetic oracle: SYN-GOOD ground median {oracle['max_m']:.2f} m > {oracle['threshold_m']} m -> "
+                             "session alignment implausible, geometry values withheld",
+                     "withheld": {k: g.get(k) for k in ("ground_med_m", "acc025_pct", "completeness_pct", "judgeable")}}
+    r.setdefault("flags", []).append(f"ALIGN_IMPLAUSIBLE: SYN-GOOD ground median {oracle['max_m']:.2f} m > {oracle['threshold_m']} m")
+
+
 def session_alignment(sess: Session, ref_poses: dict, ref_points, gt, out_dir: Path) -> Optional[dict]:
     if gt is None or not sess.gps:
         return None
@@ -350,7 +386,8 @@ def session_alignment(sess: Session, ref_poses: dict, ref_points, gt, out_dir: P
     try:
         info = geo_align.align_session(ref_points, T, t, t0, sess.gps, gt, sess.path_kind, sess.meta.get("method_code"))
     except gm.GeoRangeError as exc:
-        info = {"accepted": False, "error": str(exc), "flags": ["GEO_RANGE_ERROR"]}
+        info = {"accepted": False, "status": "ALIGN_FAILED", "reason": "GEO_RANGE_ERROR", "reject_reasons": ["GEO_RANGE_ERROR"],
+                "error": str(exc), "flags": ["GEO_RANGE_ERROR"]}
     (out_dir / "session_alignment.json").write_text(json.dumps(info, indent=1, default=float))
     if info.get("transform"):
         from recon.eval.metrics.geometry import Sim3
@@ -495,6 +532,13 @@ def run_session(path: Path, a) -> list[dict]:
                       + (f"  PSNR {r.get('appearance', {}).get('psnr_db', float('nan')):.2f} dB" if r.get("appearance") else ""), flush=True)
         if not a.keep_stage:
             shutil.rmtree(out_dir / f"_stage_{dur}s", ignore_errors=True)
+    oracle = synthetic_oracle(results)
+    if oracle:
+        session_json["alignment"] = {**(align_info or {}), "accepted": False, "status": geo_align.ALIGN_IMPLAUSIBLE,
+                                     "reason": geo_align.ALIGN_IMPLAUSIBLE, "oracle": oracle}
+        for r in results:
+            blank_geometry(r, oracle)
+            write_result(out_dir, r)
     (out_dir / "session.json").write_text(json.dumps(session_json, indent=1, default=float), encoding="utf-8")
     return results
 
