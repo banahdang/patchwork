@@ -57,6 +57,23 @@ def frames_not_from_blur(session: Path, rep: dict) -> list[str]:
     return bad
 
 
+def not_blurred_reasons(meta: dict, rep: dict) -> list[str]:
+    """T-015 (QA T-013 d): markers meaning "no blur was applied" (public-dataset sessions made by tools/open_data:
+    blur_report.status 'not_required...', per_frame blurred:false, privacy.method 'NOT BLURRED...'). Such a session
+    is never exported or pushed; open data takes its own path (HF Jobs, region zz-misc) and does not use export/push_guard."""
+    why = []
+    st = rep.get("status")
+    if isinstance(st, str) and st.strip().lower().startswith(("not_required", "not required", "none", "skipped")):
+        why.append(f"blur_report.status is '{st}'")
+    n = sum(1 for r in rep.get("per_frame", []) if isinstance(r, dict) and r.get("blurred") is False)
+    if n:
+        why.append(f"{n} per_frame entr{'y has' if n == 1 else 'ies have'} blurred:false")
+    method = str((meta.get("privacy") or {}).get("method", ""))
+    if method.upper().startswith("NOT BLURRED"):
+        why.append("privacy.method says NOT BLURRED")
+    return why
+
+
 def check_blurred(session: Path) -> dict:
     meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
     pv = meta.get("privacy") or {}
@@ -66,6 +83,10 @@ def check_blurred(session: Path) -> dict:
     if not rp.is_file():
         raise ExportError(f"{session.name}: privacy/blur_report.json missing")
     rep = json.loads(rp.read_text(encoding="utf-8"))
+    nb = not_blurred_reasons(meta, rep)
+    if nb:
+        raise ExportError(f"{session.name}: this session was NOT blurred ({'; '.join(nb)}). Public open-data sessions never go through "
+                          "export / push / purge; a user capture must be converted again with the blur (T-015)")
     n = meta["capture"]["rgb"]["count"]
     ids = {r["frame_id"] for r in rep.get("per_frame", [])}
     on_disk = {int(p.stem) for p in (session / "rgb").iterdir() if p.stem.isdigit()}

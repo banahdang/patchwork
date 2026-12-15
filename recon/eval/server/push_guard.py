@@ -7,7 +7,8 @@ Exit 0 = every session to be sent passed; non-zero = send NOTHING. Per session:
 1. ``export_manifest.json`` is read (not only checked for existence): the session must be listed by
    the export step and every file's sha256 must match; an unlisted or changed file is a forgery/stale copy.
 2. ``meta.privacy`` says faces and plates are blurred, ``privacy/blur_report.json`` covers every frame and
-   ``raw/raw_manifest.json`` exists (``recon.io.export.check_blurred``, the same check the export used).
+   ``raw/raw_manifest.json`` exists (``recon.io.export.check_blurred``, the same check the export used). T-015: a session marked
+   "not blurred" (blur_report.status not_required, per_frame blurred:false, privacy.method NOT BLURRED) is refused, no override.
 3. The session passes the contract validator (``contracts.validate``, 1.2.1).
 3b. (T-014b, QA D2/D15) A person's blur confirmation exists for exactly this ``blur_report.json``
    (``admin/blur_confirmations.json``: default ``<export root>/../admin/``, or ``--confirmations``): sample sheet

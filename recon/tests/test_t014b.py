@@ -347,3 +347,79 @@ def test_mac_scripts_use_the_sample_and_the_guard_record():
     assert "--confirmations" in ps and "blur_confirmations.json" in ps
     for f in ("mac_convert.sh", "push_sessions.sh"):
         assert subprocess.run(["bash", "-n", str(REPO / "recon/eval/server/mac" / f)]).returncode == 0
+
+
+# ----------------------------------------------------------------------------------- T-015: "not blurred" sessions are refused
+
+
+@pytest.mark.parametrize("edit,msg", [
+    (lambda r, m: r.update(status="not_required: public dataset"), "status is 'not_required"),
+    (lambda r, m: r["per_frame"][0].update(blurred=False), "blurred:false"),
+    (lambda r, m: m["privacy"].update(method="NOT BLURRED: public dataset"), "NOT BLURRED"),
+])
+def test_not_blurred_session_refused_by_export_and_push_guard(two, edit, msg, capsys):
+    """QA T-013 d: a session marked 'no blur' (open-data markers) never passes check_blurred, so export, push_guard and purge refuse it
+    even with a valid human confirmation record. There is no option to override."""
+    from recon.eval.server import push_guard
+
+    root, sess = two
+    assert confirm_blur(sess, ["all"], "2027-01-10T09:00:00Z") == 0
+    assert exp.main(["--sessions", str(sess), "--out", str(root / "export"), "--all"]) == 0  # normal sessions pass
+    d = sess / V1
+    rp, mp = d / "privacy" / "blur_report.json", d / "meta.json"
+    rep, meta = json.loads(rp.read_text()), json.loads(mp.read_text())
+    edit(rep, meta)
+    rp.write_text(json.dumps(rep)); mp.write_text(json.dumps(meta))
+    with pytest.raises(exp.ExportError, match="NOT blurred") as e:
+        exp.check_blurred(d)
+    assert msg in str(e.value)
+    assert exp.main(["--sessions", str(sess), "--out", str(root / "export2"), V1]) == 1
+    # the same markers in an already exported copy: push_guard
+    ex = root / "export" / V1
+    rp2, mp2 = ex / "privacy" / "blur_report.json", ex / "meta.json"
+    r2, m2 = json.loads(rp2.read_text()), json.loads(mp2.read_text())
+    edit(r2, m2)
+    rp2.write_text(json.dumps(r2)); mp2.write_text(json.dumps(m2))
+    errs = push_guard.check_session(root / "export", V1, push_guard._listed(json.loads((root / "export" / "export_manifest.json").read_text())))
+    assert any("NOT blurred" in x or "differs from the export manifest" in x for x in errs)
+    assert purge_raw.main(["--sessions", str(sess), "--now", "2027-01-10T10:00:00Z", "--yes"]) == 0
+    assert (sess / V1 / "raw" / "IMG_0518.MOV").exists()
+
+
+def test_mac_convert_asks_per_session_and_per_stopped_line():
+    """T-015 (QA T-014b c): --allow-* / --accept-warnings are not passed to every line, Q1/Q2 are asked per session. Not executed (needs a Mac):
+    static checks of the script, plus the helper that lists the stopped lines is run on a plan JSON."""
+    import re
+    import shutil as sh
+    import sys
+
+    path = REPO / "recon/eval/server/mac/mac_convert.sh"
+    mc = path.read_text()
+    # user-given blanket options are split off and never reach the ingest calls that convert all lines
+    assert re.search(r'--allow-\*\|--accept-warnings\) BLANKET\+=', mc)
+    calls = [l for l in mc.splitlines() if "-m recon.io.ingest" in l]
+    assert len(calls) == 4  # plan, plan json, first conversion, one line
+    assert not [l for l in calls if "$flags" in l and "--only" not in l]  # per-line options only together with --only FILE
+    assert sum("$flags" in l for l in calls) == 1 and "BLANKET" not in "".join(calls)
+    # Q1 and Q2 sit inside a loop over the sessions and the confirmation names that one session
+    loop = mc[mc.index("while IFS=$'\\t' read -r -u 3 label f"):]
+    assert loop.index("Q1") < loop.index("Q2") < loop.index('--confirm-blur "$label"') < loop.index("done 3< ")
+    assert "--confirm-blur all" not in mc
+    assert subprocess.run(["bash", "-n", str(path)]).returncode == 0
+    if sh.which("shellcheck"):
+        assert subprocess.run(["shellcheck", "-S", "warning", str(path)], capture_output=True, text=True).returncode == 0
+    helper = mc.split("<<'PYEOF'\n")[1].split("\nPYEOF")[0]
+    plan = [
+        {"line": "20261208_iph13mini/IMG_1.MOV", "status": "stopped", "findings": [{"level": "risk", "code": "R_AREA_FAR", "message": "far"}]},
+        {"line": "20261208_iph13mini/IMG_2.MOV", "status": "stopped", "findings": [{"level": "risk", "code": "R_ROTATION_CONTENT", "message": "up"}, {"level": "risk", "code": "R_OTHER", "message": "x"}]},
+        {"line": "20261208_iph13mini/IMG_3.MOV", "status": "planned", "findings": []},
+    ]
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as t:
+        json.dump(plan, t)
+    out = subprocess.run([sys.executable, "-I", "-", t.name], input=helper, capture_output=True, text=True, check=True).stdout.splitlines()
+    rows = [l.split("\t") for l in out]
+    assert [r[0] for r in rows] == ["20261208_iph13mini/IMG_1.MOV", "20261208_iph13mini/IMG_2.MOV"]  # the planned line is not listed
+    assert rows[0][1] == "--allow-area-far"  # only its own option
+    assert rows[1][1] == "--allow-upside-down --accept-warnings"

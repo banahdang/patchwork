@@ -167,6 +167,20 @@ def test_guard_rejects_non_public_sessions(synth, tmp_path):
     assert any("not produced by" in b for b in dc.guard_public_only(exp))
 
 
+def test_open_data_session_is_refused_by_export_check_and_does_not_use_it(synth, tmp_path):
+    """T-015 (QA T-013 d): a DL3DV session (status not_required, blurred:false) fails recon.io.export.check_blurred - so export, push_guard
+    and purge_raw refuse it with no override - while tools/open_data itself never calls export/push_guard (HF Jobs path is unaffected)."""
+    import re
+
+    from recon.io import export as exp
+
+    s = dc.convert(synth["scene"], tmp_path / "export", 60, 1)
+    with pytest.raises(exp.ExportError, match="NOT blurred"):
+        exp.check_blurred(s)
+    for f in list((REPO / "tools" / "open_data").glob("*.py")) + list((REPO / "tools" / "open_data").glob("*.sh")):
+        assert not re.search(r"push_guard|export_session|check_blurred", f.read_text()), f.name
+
+
 def _entry(env: dict, tmp_path: Path) -> subprocess.CompletedProcess:
     e = {k: v for k, v in os.environ.items() if not k.startswith(("STAGE", "SCENES", "OUT_REPO", "HF_TOKEN", "DATASET"))}
     e.update({"PW_HOME": str(tmp_path / "home"), **env})
@@ -194,10 +208,46 @@ def test_entry_dry_plan(tmp_path):
     ({"STAGE": "smoke"}, "OUT_REPO"),
     ({"STAGE": "smoke", "OUT_REPO": "x/y"}, "HF_TOKEN"),
     ({"STAGE": "dry", "DURATIONS": "45"}, "DURATIONS"),
+    ({"STAGE": "dry", "SPENT_USD": "abc"}, "SPENT_USD must be a non-negative number"),
+    ({"STAGE": "dry", "SPENT_USD": ""}, "SPENT_USD must be"),
+    ({"STAGE": "dry", "SPENT_USD": "-1"}, "SPENT_USD must be"),
+    ({"STAGE": "dry", "BUDGET_CAP_USD": "1e3"}, "BUDGET_CAP_USD must be"),
+    ({"STAGE": "dry", "PRICE_PER_H": "x"}, "PRICE_PER_H must be"),
+    ({"STAGE": "dry", "DEADLINE_MIN": "soon"}, "DEADLINE_MIN must be"),
+    ({"STAGE": "dry", "SPENT_USD": "30"}, "already reaches BUDGET_CAP_USD"),
+    ({"STAGE": "dry", "SPENT_USD": "31.5"}, "already reaches BUDGET_CAP_USD"),
 ])
 def test_entry_rejects_bad_settings(tmp_path, env, msg):
     p = _entry(env, tmp_path)
     assert p.returncode == 2 and msg in p.stderr
+
+
+def test_entry_cap_applies_before_the_first_scene(tmp_path):
+    """T-015 (QA T-013 b): SPENT 29.5 + ~1 USD for the first scene would pass the 30 USD cap -> no scene step runs, exit 3, state stopped."""
+    p = _entry({"STAGE": "dry", "SCENES": H1, "SPENT_USD": "29.5"}, tmp_path)
+    assert p.returncode == 3, (p.stdout, p.stderr)
+    assert "STOP: estimated total" in p.stdout
+    run = tmp_path / "home" / "run"
+    steps = [r["step"] for r in csv.DictReader(open(run / "timings.csv"))]
+    assert not any(x.startswith(("fetch_", "convert_", "eval_")) for x in steps)
+    assert json.loads((run / "status.json").read_text())["state"].startswith("stopped:budget_or_deadline_before_aaaaaaaa")
+    ok = _entry({"STAGE": "dry", "SCENES": H1, "SPENT_USD": "28.9"}, tmp_path / "ok")  # 28.9 + 1.0 <= 30: first scene allowed
+    assert ok.returncode == 0 and "fetch_aaaaaaaa" in ok.stdout
+
+
+def test_entry_path_survives_login_shell_reset(tmp_path):
+    """T-015 (QA T-013 e): called as `bash -lc`, the entry re-adds nvcc/conda directories itself (here via PW_EXTRA_PATH + a fake nvcc)."""
+    fake = tmp_path / "cuda" / "bin"
+    fake.mkdir(parents=True)
+    (fake / "nvcc").write_text("#!/bin/sh\necho nvcc fake\n")
+    (fake / "nvcc").chmod(0o755)
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("STAGE", "SCENES", "OUT_REPO", "HF_TOKEN", "DATASET"))}
+    e.update({"PW_HOME": str(tmp_path / "home"), "STAGE": "dry", "PW_EXTRA_PATH": str(fake), "PATH": "/usr/bin:/bin"})
+    p = subprocess.run(["bash", "-lc", f"bash {ENTRY}"], env=e, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    plan = (tmp_path / "home" / "run" / "plan.txt").read_text()
+    assert f"nvcc={fake}/nvcc" in plan and str(fake) in plan
+    assert "/usr/local/cuda/bin" in ENTRY.read_text()  # the real default locations are listed in the script
 
 
 def test_entry_failure_skips_rest_and_reports(tmp_path):

@@ -43,7 +43,7 @@ RUN_SFM="${RUN_SFM:-0}"
 IMAGE_DIRS="${IMAGE_DIRS:-}"
 DATA_MOUNT="${DATA_MOUNT:-}"
 PRICE_PER_H="${PRICE_PER_H:-1.80}"
-SPENT_USD="${SPENT_USD:-0}"
+SPENT_USD="${SPENT_USD-0}"   # empty (SPENT_USD=) is an error below, not 0
 BUDGET_ALERT_USD="${BUDGET_ALERT_USD:-20}"
 BUDGET_CAP_USD="${BUDGET_CAP_USD:-30}"
 DEADLINE_MIN="${DEADLINE_MIN:-0}"
@@ -56,6 +56,20 @@ RUN="${RUN_DIR:-$PW_HOME/run}"
 LOGS="$RUN/logs"
 export PW_DATA="$PW_HOME/data" PW_REPORTS="$RUN/reports" PW_SESSIONS="$RUN/sessions" PW_SKIP_GIT=1
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+# T-015 (QA T-013 e): the job command may be `bash -lc ...`; /etc/profile of Ubuntu images then resets root's PATH and drops
+# nvcc (/usr/local/cuda/bin) and conda. Re-add every directory that exists, at the END (never shadows what is already first).
+# PW_EXTRA_PATH = more directories (colon separated), e.g. a conda bin.
+add_path() { [ -d "$1" ] || return 0; case ":$PATH:" in *":$1:"*) ;; *) PATH="$PATH:$1" ;; esac; }
+IFS=':' read -r -a _extra_dirs <<< "${PW_EXTRA_PATH:-}"
+for _d in "${_extra_dirs[@]}" /usr/local/cuda/bin /usr/local/cuda-*/bin /usr/local/nvidia/bin /opt/conda/bin /opt/miniconda/bin /root/miniconda3/bin \
+          /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  [ -n "$_d" ] && add_path "$_d"
+done
+export PATH
+if [ -z "${CUDA_HOME:-}" ]; then
+  for _d in /usr/local/cuda /usr/local/cuda-*; do [ -d "$_d" ] && { export CUDA_HOME="$_d"; break; }; done
+fi
+[ -n "${CUDA_HOME:-}" ] && [ -d "$CUDA_HOME/lib64" ] && case ":${LD_LIBRARY_PATH:-}:" in *":$CUDA_HOME/lib64:"*) ;; *) export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;; esac
 FAILED=""
 STEP_N=0
 
@@ -74,6 +88,12 @@ if [ "$STAGE" = one ] || [ "$STAGE" = batch ]; then
   [ "${#SCENE_LIST[@]}" -ge 1 ] || usage_error "STAGE=$STAGE needs SCENES"
   [ "$STAGE" = one ] && SCENE_LIST=("${SCENE_LIST[0]}")
 fi
+# T-015 (QA T-013 b): a non-numeric money setting used to count as 0 and silently lifted the cost cap
+for _v in SPENT_USD PRICE_PER_H BUDGET_ALERT_USD BUDGET_CAP_USD; do
+  [[ "${!_v}" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] || usage_error "$_v must be a non-negative number (got '${!_v}')"
+done
+[[ "$DEADLINE_MIN" =~ ^[0-9]+$ ]] || usage_error "DEADLINE_MIN must be a whole number of minutes (got '${DEADLINE_MIN}')"
+awk -v a="$SPENT_USD" -v c="$BUDGET_CAP_USD" 'BEGIN{exit !(a>=c)}' && usage_error "SPENT_USD=$SPENT_USD already reaches BUDGET_CAP_USD=$BUDGET_CAP_USD: nothing is started"
 [[ "$FRAMES" =~ ^[0-9]+(,[0-9]+)*$ ]] || usage_error "FRAMES must look like 60,120"
 [[ "$DURATIONS" =~ ^(15|30|60)(,(15|30|60))*$ ]] || usage_error "DURATIONS must use 15, 30, 60"
 [[ "$METHODS" =~ ^[A-Z0-9-]+(,[A-Z0-9-]+)*$ ]] || usage_error "METHODS must be a comma list of codes"
@@ -90,6 +110,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "frames=$FRAMES durations=$DURATIONS methods=$METHODS long_side=$LONG_SIDE ref=$REF run_sfm=$RUN_SFM selftest=$SELFTEST"
   echo "price=$PRICE_PER_H USD/h spent_before=$SPENT_USD alert=$BUDGET_ALERT_USD cap=$BUDGET_CAP_USD deadline_min=$DEADLINE_MIN"
   echo "out_repo=${OUT_REPO:-none} pw_home=$PW_HOME bundle=$BUNDLE data_mount=${DATA_MOUNT:-none}"
+  echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
 elapsed_s() { echo $(( $(date +%s) - T_START )); }
@@ -252,7 +273,7 @@ over_budget_or_time() {  # 0 = stop before the next scene
   if awk -v t="$total" -v c="$BUDGET_CAP_USD" -v per="$1" 'BEGIN{exit !(t+per>c)}'; then
     say "STOP: estimated total $total USD + next scene ~$1 USD would pass the cap $BUDGET_CAP_USD USD"; return 0
   fi
-  if [ "$DEADLINE_MIN" -gt 0 ] && [ $(( $(elapsed_s) / 60 )) -ge "$DEADLINE_MIN" ]; then
+  if [ "$STAGE" != dry ] && [ "$DEADLINE_MIN" -gt 0 ] && [ $(( $(elapsed_s) / 60 )) -ge "$DEADLINE_MIN" ]; then
     say "STOP: DEADLINE_MIN=$DEADLINE_MIN reached"; return 0
   fi
   return 1
@@ -264,6 +285,7 @@ finish() {
   [ -n "${STOPPED:-}" ] && [ -z "$FAILED" ] && state="stopped:$STOPPED"
   do_upload "$state"
   say "done: $state, ~$(job_cost) USD this job (estimate)"
+  [ -n "${STOPPED_FIRST:-}" ] && return 3   # nothing was run: not a success
   [ -z "$FAILED" ]
 }
 trap 'FAILED="${FAILED:-signal}"; finish; exit 1' INT TERM
@@ -289,7 +311,10 @@ if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || { [ "$STAGE" = dry ] && [ "${#S
   PER_SCENE_USD=1.0
   for i in "${!SCENE_LIST[@]}"; do
     h="${SCENE_LIST[$i]}"; short="${h:0:8}"
-    if [ "$STAGE" != dry ] && [ "$i" -gt 0 ] && over_budget_or_time "$PER_SCENE_USD"; then STOPPED="budget_or_deadline_before_${short}"; break; fi
+    # T-015: the cost cap is checked before EVERY scene, the first one too (SPENT_USD already near the cap = nothing starts); also in dry
+    if over_budget_or_time "$PER_SCENE_USD"; then
+      STOPPED="budget_or_deadline_before_${short}"; [ "$i" -eq 0 ] && STOPPED_FIRST=1; break
+    fi
     t_scene=$(date +%s)
     sessions=()
     for k in $(seq 0 $((NF - 1))); do sessions+=("$PW_SESSIONS/zz-misc/20240101_open_$(printf %03d $((SEQ + k)))"); done
@@ -305,3 +330,4 @@ if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || { [ "$STAGE" = dry ] && [ "${#S
   done
 fi
 finish
+exit $?
