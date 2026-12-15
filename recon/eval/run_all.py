@@ -99,12 +99,21 @@ def pose_reference(sess: Session, prefer: Optional[str] = None):
     return None, {}, None, False
 
 
-def run_worker(code: str, spec, inp: Path, out: Path, a, config: str, repeats: int, extra: list[str]) -> dict:
+def truth_for(a, session_id: str) -> Optional[Path]:
+    """--truth is one .npz (single synthetic session) or a folder of <session_id>.npz (T-011 C3: many sessions)."""
+    if not a.truth:
+        return None
+    p = Path(a.truth)
+    return p / f"{session_id}.npz" if p.is_dir() else p
+
+
+def run_worker(code: str, spec, inp: Path, out: Path, a, config: str, repeats: int, extra: list[str], truth: Optional[Path] = None) -> dict:
     py = python_for_env(spec.env)
     cmd = [py, "-m", "recon.eval.worker", "--method", code, "--input", str(inp), "--out", str(out),
            "--config", config, "--repeats", str(repeats), "--device", a.device] + extra
-    if a.truth:
-        cmd += ["--truth", str(a.truth)]
+    truth = truth if truth is not None else (Path(a.truth) if a.truth else None)
+    if truth:
+        cmd += ["--truth", str(truth)]
     w = a.weights.get(code)
     if w:
         cmd += ["--weights", w]
@@ -258,7 +267,9 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
 def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optional[dict], gt, flags: list) -> dict:
     if gt is None:
         return {"aligned": False, "reason": "NO_GT", "note": "no ground truth for this region"}
-    if align_info is None or not align_info.get("accepted"):
+    if align_info is None:  # T-011 C2: GT present but no GPS -> no session alignment (was AttributeError)
+        return {"aligned": False, "reason": "NO_GPS", "note": "no GPS in the session -> no session alignment -> GEO not judgeable (not D)"}
+    if not align_info.get("accepted"):
         if align_info.get("reason") == "NOT_IMPLEMENTED":
             return {"aligned": False, "reason": "NOT_IMPLEMENTED", "note": "neutral reference cloud not implemented -> GEO not judgeable (not D)"}
         return {"aligned": False, "reason": "ALIGN_FAILED", "note": "session alignment failed or missing -> GEO not judgeable (not D)"}
@@ -284,6 +295,10 @@ def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optio
            "n_ground": int(ground.sum()), "n_facade": int(facade.sum()), "rmse_cut_m": 2.0}
     # R2: with an unobservable scale the metre values rest on the camera-height prior (1.45 m): usable to compare
     # methods against each other (same alignment), not as absolute accuracy, and never highlighted as best.
+    # T-011 D12: a 6-DoF re-alignment with the scale fixed to the prior reports scale_observable=None (not False);
+    # that is the same "scale from the prior" case and must not be read as absolute accuracy.
+    if not bool(out["scale_observable"]) or align_info["icp"]["observability"].get("scale_fixed"):
+        out["scale_observable"] = False
     if out["scale_observable"] is False:
         out["judgeable"] = "relative_only"
         out["judgeable_note"] = "스케일=사전값(카메라 높이), 상대 비교만"
@@ -348,6 +363,19 @@ def session_alignment(sess: Session, ref_poses: dict, ref_points, gt, out_dir: P
     return info
 
 
+def session_gt(gt_root: Optional[Path], sess: Session):
+    """(ground truth or None, choice info). T-011: the preset <region>/ or the extra <region>-*/ area that holds the
+    start point (D3), and never for an indoor session (D11: airborne LiDAR is no truth indoors)."""
+    if not gt_root:
+        return None, None
+    if sess.meta.get("environment") == "indoor":
+        return None, {"chosen": None, "reason": "INDOOR"}
+    from contracts.validate import parse_utc
+
+    t0 = parse_utc(sess.meta["time"]["start_utc"]).timestamp()
+    return geo_align.load_gt_for_session(Path(gt_root), sess.region, sess.gps, t0)
+
+
 def run_session(path: Path, a) -> list[dict]:
     sess = load_session(path, validate=not a.no_validate)
     info = sess.info()
@@ -364,7 +392,7 @@ def run_session(path: Path, a) -> list[dict]:
         from recon.eval import sfm
 
         sigma_s = sfm.sigma_s(sess.sfm["glomap"], sess.sfm["colmap"])
-    gt = geo_align.load_gt(Path(a.gt_root) / sess.region) if a.gt_root else None
+    gt, gt_pick = session_gt(a.gt_root, sess)
     align_info = session_alignment(sess, ref_poses, ref_points, gt, out_dir) if gt is not None else None
     sfm_ref = None
     if ref_name and not metric_ref:
@@ -373,7 +401,7 @@ def run_session(path: Path, a) -> list[dict]:
                    "registered_pct": 100.0 * r0.meta.get("frames_registered", 0) / max(r0.meta.get("frames_input", 1), 1),
                    "sigma_s_pct": sigma_s}
     session_json = {"info": info, "validation": sess.validation, "reference": ref_name, "sfm_ref": sfm_ref,
-                    "alignment": align_info, "gt": None if gt is None else gt.source, "splits": {}, "env": env_info()}
+                    "alignment": align_info, "gt": None if gt is None else gt.source, "gt_area": gt_pick, "splits": {}, "env": env_info()}
     results = []
     for dur in a.durations:
         if info["actual_duration_s"] + 0.5 < dur and not sess.manual:
@@ -444,7 +472,7 @@ def run_session(path: Path, a) -> list[dict]:
                         results.append(r)
                         print(f"{sess.session_id} {code} {config} {dur}s -> REFUSED: {exc}", flush=True)
                         continue
-                st = run_worker(code, spec, inp, mout, a, config, repeats, extra)
+                st = run_worker(code, spec, inp, mout, a, config, repeats, extra, truth_for(a, sess.session_id))
                 r["status"] = st.get("status")
                 r["env"] = st.get("env") or env_info()
                 r["versions"] = st.get("versions")
@@ -491,7 +519,7 @@ def parse_args(argv=None):
     ap_.add_argument("--b2-all-durations", action="store_true")
     ap_.add_argument("--baseline-steps", type=int, help="override B1/B2 optimisation steps (self-test only)")
     ap_.add_argument("--weights", default="", help="CODE=hf_repo,... (e.g. FF-MA=facebook/map-anything-apache)")
-    ap_.add_argument("--truth", type=Path, help="synthetic truth .npz (SYN-* methods)")
+    ap_.add_argument("--truth", type=Path, help="synthetic truth .npz, or a folder of <session_id>.npz (SYN-* methods)")
     ap_.add_argument("--timeout", type=int, help="override the per-method timeout (s)")
     ap_.add_argument("--save-renders", type=int, default=99, help="held-out render/GT PNG pairs kept per run (default all: QA re-measures PSNR from them)")
     ap_.add_argument("--keep-stage", action="store_true")

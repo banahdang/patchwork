@@ -7,6 +7,7 @@ rule, JSON/CSV and report run end to end without a GPU.
 * SYN-GOOD  : poses 1 cm / 0.2 deg noise, 80 % of the Gaussians.
 * SYN-NOISY : poses 8 cm / 1.5 deg noise, 35 % of the Gaussians + 3 cm jitter + colour cast.
 * SYN-PTS   : per-view "depth" of visible scene points (1 % noise) -> point -> Gaussian rule.
+* SYN-MID / SYN-BAD : intermediate and poor levels (T-011 rehearsal spread).
 """
 
 from __future__ import annotations
@@ -26,6 +27,9 @@ LEVELS = {
     "SYN-GOOD": {"pos": 0.01, "rot": 0.2, "keep": 0.8, "jitter": 0.0, "cast": 0.0},
     "SYN-NOISY": {"pos": 0.08, "rot": 1.5, "keep": 0.35, "jitter": 0.03, "cast": 0.06},
     "SYN-PTS": {"pos": 0.02, "rot": 0.3, "keep": 1.0, "jitter": 0.0, "cast": 0.0},
+    # T-011 rehearsal: two more quality levels so the comparison page has a spread (still CPU stand-ins)
+    "SYN-MID": {"pos": 0.03, "rot": 0.6, "keep": 0.6, "jitter": 0.01, "cast": 0.02},
+    "SYN-BAD": {"pos": 0.25, "rot": 4.0, "keep": 0.15, "jitter": 0.10, "cast": 0.12},
 }
 
 

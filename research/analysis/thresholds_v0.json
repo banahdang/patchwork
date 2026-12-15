@@ -1,0 +1,42 @@
+{
+  "_comment": "p0_eval rc5. v0 thresholds (7.1) and analysis switches. After the pilot calibration (7.4) copy to thresholds_v1.json and freeze (9.7). Grades are ordered A > B > C > D.",
+  "version": "rc5-v0",
+  "lpips": {"A": 0.30, "B": 0.40, "C": 0.55},
+  "ground_med_m": {"A": 0.20, "B": 0.40, "C": 1.00},
+  "facade_med_m": {"A": 0.30, "B": 0.60, "C": 1.50},
+  "outdoor_scenes": ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"],
+  "indoor_scenes": ["S9", "S10", "S11", "S12"],
+  "core_scenes": ["S1", "S2", "S3", "S4"],
+  "hard_outdoor_scenes": ["S5", "S7", "S8"],
+  "feedforward_methods": ["FF-MA", "FF-DA3", "FF-VG", "FF-PI3"],
+  "exploratory_methods": ["FF-AS"],
+  "selection": {
+    "planned_sessions_full": 24,
+    "planned_sessions_m1m2": 16,
+    "tie_sessions_full": 3,
+    "tie_sessions_m1m2": 2,
+    "tie_rule": "within_top",
+    "undetermined_policy": "not_b",
+    "tiebreak_tol_mean_grade": 0.10,
+    "lottery_seed": 20261215,
+    "h8_lpips_gain_to_move": 0.03
+  },
+  "gate": {
+    "pass_g1": 7, "fail_g1": 4, "pass_g2_total": 12, "planned_g1": 8, "planned_g2": 8,
+    "speed_limit_s": 60.0,
+    "missing_policy": "not_b"
+  },
+  "geometry_policy": {
+    "relative_only_graded": false,
+    "method_specific_missing_is_d": true
+  },
+  "early_stop": {
+    "durations_s": [15, 30, 60],
+    "tolerance_s": 1.0,
+    "_comment": "condition T measured iff container duration >= T - tolerance_s. Independent of the extraction interval (2 fps today, HD-29). tolerance_s = 0 reproduces the rc4 literal rule."
+  },
+  "impute": {"mode": "trunc", "const_value": 1.0, "trunc_quantile": 0.90},
+  "alpha": {"reliable_point": 0.800, "reliable_ci_low": 0.667, "tentative_point": 0.667},
+  "h6": {"drop_if_rho_above": -0.2, "which": "q1"},
+  "time": {"minutes_per_item": 1.5, "calibration_min": 20, "budget_min": 240}
+}

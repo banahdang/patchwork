@@ -29,6 +29,32 @@ class ExportError(Exception):
     pass
 
 
+FRAME_HASH_KEY = "sha256"  # per_frame[i].sha256 = sha256 of rgb/<frame> as written after the blur (T-011)
+
+
+def stamp_frame_hashes(session: Path, report: dict) -> None:
+    """Add the sha256 of every written rgb/ file to the blur report's per-frame entries (converter side)."""
+    files = {int(p.stem): p for p in (session / "rgb").iterdir() if p.stem.isdigit()}
+    for r in report.get("per_frame", []):
+        f = files.get(int(r["frame_id"]))
+        if f is not None:
+            r[FRAME_HASH_KEY] = sha256_file(f)
+
+
+def frames_not_from_blur(session: Path, rep: dict) -> list[str]:
+    """rgb/ files whose bytes differ from the hash the converter recorded after blurring (or that have none).
+    A blur report without any frame hashes (made before T-011) counts as unverifiable: every frame is listed."""
+    want = {int(r["frame_id"]): r.get(FRAME_HASH_KEY) for r in rep.get("per_frame", [])}
+    bad = []
+    for p in sorted((session / "rgb").iterdir()):
+        if not p.stem.isdigit():
+            continue
+        h = want.get(int(p.stem))
+        if not h or sha256_file(p) != h:
+            bad.append(p.name)
+    return bad
+
+
 def check_blurred(session: Path) -> dict:
     meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
     pv = meta.get("privacy") or {}
@@ -43,6 +69,11 @@ def check_blurred(session: Path) -> dict:
     on_disk = {int(p.stem) for p in (session / "rgb").iterdir() if p.stem.isdigit()}
     if rep.get("frames_processed") != n or not on_disk <= ids:
         raise ExportError(f"{session.name}: blur report covers {len(ids)} frames but rgb/ has {len(on_disk)} (count {n})")
+    bad = frames_not_from_blur(session, rep)
+    if bad:
+        raise ExportError(f"{session.name}: {len(bad)} rgb/ file(s) are not the bytes the converter wrote after the blur "
+                          f"(e.g. {', '.join(bad[:3])}): frames were replaced or the session was not made by recon.io.ingest. "
+                          "Convert the original again; never copy frames into a session by hand (HD-12)")
     if rawman.read_manifest(session) is None:
         raise ExportError(f"{session.name}: raw/raw_manifest.json missing")
     return meta

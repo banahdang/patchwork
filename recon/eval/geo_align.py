@@ -50,6 +50,49 @@ def load_gt(gt_dir: Path) -> Optional[GroundTruth]:
     return GroundTruth(P, np.asarray(las.classification), meta["enu_frame"], files[0].name)
 
 
+def gt_areas(gt_root: Path, region: str) -> list[Path]:
+    """T-004 area folders of a region: the preset ``<region>/`` and the extra ``<region>-*/`` areas that
+    ``fetch.py check-coverage`` asks for (e.g. Lund inside se-malmo, HD-31)."""
+    gt_root = Path(gt_root)
+    out = [gt_root / region] if (gt_root / region).is_dir() else []
+    out += sorted(p for p in gt_root.glob(f"{region}-*") if p.is_dir())
+    return out
+
+
+def load_gt_for_session(gt_root: Path, region: str, gps_rows: list[dict], t0: Optional[float] = None) -> tuple[Optional[GroundTruth], dict]:
+    """Ground truth for one session: the area whose centre is nearest to the session's start GPS point and
+    whose circle holds it (T-011 C1: the harness used to read only ``<region>/`` and so compared a Lund
+    session with the Malmo clip). Without GPS only a single area can be used unambiguously."""
+    areas = [a for a in gt_areas(gt_root, region) if (a / "meta.json").is_file()]
+    info = {"candidates": [a.name for a in areas], "chosen": None}
+    if not areas:
+        info["reason"] = "NO_GT_AREA"
+        return None, info
+    if not gps_rows:
+        if len(areas) == 1:
+            info["chosen"] = areas[0].name
+            return load_gt(areas[0]), info
+        info["reason"] = "NO_GPS_MANY_AREAS"
+        return None, info
+    rows = gps_rows
+    if t0 is not None:
+        rows = [min(gps_rows, key=lambda r: abs(float(r["t_utc"]) - t0))]
+    best = None
+    for a in areas:
+        meta = json.loads((a / "meta.json").read_text())
+        _, xy = gps_enu(rows[:1], meta["enu_frame"])
+        d = float(np.hypot(*xy[0]))
+        radius = float((meta.get("aoi") or {}).get("radius_m") or 500.0)
+        info.setdefault("distances_m", {})[a.name] = round(d, 1)
+        if d <= radius and (best is None or d < best[0]):
+            best = (d, a)
+    if best is None:
+        info["reason"] = "OUTSIDE_GT"
+        return None, info
+    info["chosen"] = best[1].name
+    return load_gt(best[1]), info
+
+
 def gps_enu(gps_rows: list[dict], enu_frame: dict) -> tuple[np.ndarray, np.ndarray]:
     """gps.csv rows -> (t_utc, ENU xy at the ground-truth origin) using the T-004 ENU frame."""
     from recon.eval.synth_scene import gtlidar_crs

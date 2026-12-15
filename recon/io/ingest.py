@@ -136,6 +136,7 @@ def main(argv=None, *, backend=None) -> int:
         return 2
 
     done_sha = sha_index(out_root)
+    seen_sha: dict[str, str] = {}  # sha256 -> first line label in this run
     todo: list[SessionPlan] = []
     days = day_dirs(inbox)
     for day in days:
@@ -178,6 +179,11 @@ def main(argv=None, *, backend=None) -> int:
                     if sha in done_sha:
                         results.append({"line": label, "status": "already", "session": done_sha[sha], "note": "same sha256 already converted (converted.csv missing this line)"})
                         continue
+                    if sha in seen_sha:  # T-011 E13: the same recording under two names became two sessions
+                        results.append({"line": label, "status": "failed", "error": f"[E_DUPLICATE_SOURCE] {fields['file']} has the same content (sha256) as "
+                                        f"{seen_sha[sha]} in this run: one recording must give one session. Delete the copy and its memo line."})
+                        continue
+                    seen_sha[sha] = label
                 plan = plan_line(ctx, contributors, opts)
             except ConversionError as exc:
                 results.append({"line": label, "status": "failed", "error": str(exc)})
@@ -269,7 +275,7 @@ def _finish(results: list[dict], as_json: bool, dry: bool = False) -> int:
                 extra = r.get("error", "")
             print(f"{st:9s} {r['line']}  {extra}")
             for f in r.get("findings", []):
-                if f["level"] != "error" and (r["status"] != "converted" or f["level"] == "risk"):
+                if f["level"] != "error" and (r["status"] != "converted" or f["level"] == "risk" or f["code"].startswith("W_")):
                     print(f"          {f['level']:5s} [{f['code']}] {f['message']}")
         n_ok = sum(r["status"] in ("converted", "already", "planned") for r in results)
         print(f"\n{n_ok}/{len(results)} line(s) {'planned' if dry else 'converted or already converted'}")

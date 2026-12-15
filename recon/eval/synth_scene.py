@@ -170,6 +170,9 @@ def build(root: Path, duration_s: float = 30.0, fps: float = 4.0, seed: int = 7)
     rep = json.loads((sess / "privacy" / "blur_report.json").read_text())
     rep["frames_total"] = rep["frames_processed"] = n
     rep["per_frame"] = [{"frame_id": i, "face": 0, "license_plate": 0, "boxes": []} for i in range(n)]
+    from recon.io.export import stamp_frame_hashes
+
+    stamp_frame_hashes(sess, rep)  # same binding as the converter (T-011): export refuses frames it did not hash
     (sess / "privacy" / "blur_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     man = json.loads((sess / "raw" / "raw_manifest.json").read_text())
     for fe in man["files"]:

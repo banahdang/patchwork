@@ -271,6 +271,10 @@ def _plan_video(plan: SessionPlan, opts: Options) -> None:
         f.info("I_ROTATION_AMBIGUOUS", "WARNING: rotation check inconclusive (the first frame looks (nearly) the same turned any way, so a wrong rotation sign "
                f"could not be ruled out; display rotation {probe.rotation_deg} deg, diffs {plan.rotation_check['mean_abs_diff']}). Look at the preview: the scene must be upright.")
     plan.evidence.update({"creation_times": [{"source": c.source, "raw": c.raw} for c in probe.creation], "time_anchor": opts.video_time_anchor})
+    target = plan.ctx.fields.get("len")
+    if target and probe.duration_s + 1.0 < 0.9 * int(target):  # T-011 E12: a 41 s clip labelled len=60 used to pass silently
+        f.info("W_SHORT_CAPTURE", f"WARNING: memo len={target} but the video is {probe.duration_s:.1f} s (stopped early?): the evaluation "
+               f"skips the {target} s cut for this session. Fix len= in the memo only if it was a typo.")
     n_est = int(probe.duration_s * opts.extract_fps)
     if n_est < 10:
         f.risk("R_FRAMES_FEW", f"{probe.duration_s:.1f} s at {opts.extract_fps} fps gives about {n_est} frames")
@@ -635,6 +639,9 @@ def build_session(plan: SessionPlan, out_root: Path, staging_root: Path, backend
         report = blurrer.report(n)
         if report["frames_processed"] != n:
             raise ConversionError("E_BLUR_INCOMPLETE", f"blur processed {report['frames_processed']} of {n} frames")
+        from recon.io.export import stamp_frame_hashes
+
+        stamp_frame_hashes(stage, report)  # T-011 E16: bind the report to the exact bytes written after the blur
         write_json(stage / "privacy" / "blur_report.json", report)
         binfo = report["backend"]
         meta["privacy"] = {

@@ -129,6 +129,9 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 | `R_CLOCK_FIT`, `R_DROPPED_FRAMES`, `R_FRAMES_FEW` | NeRFCapture zip 시각 잔차 > 1.5 s / 이미지 없는 프레임 / 프레임 < 10 | zip을 다시 압축했는지, 촬영 중단 |
 | `R_VALIDATOR_WARNING` | validate.py 경고 (`W_APP_VERSION` 제외) | 경고 내용 |
 
+중단은 아니지만 알려 주는 것(T-011): `W_SHORT_CAPTURE` — 영상이 메모 `len=`보다 뚜렷이 짧음(조기 종료). 변환은 하고 meta에 남긴다. 그 길이의 분석만 빠진다.
+줄 오류(T-011): `E_DUPLICATE_SOURCE` — 같은 내용(sha256)의 촬영 파일이 이름만 바꿔 두 번 들어옴. 사본과 그 메모 줄을 지운다.
+
 시각 근거는 데이터 안의 시각과 GPX뿐이다(ADR 3.4). 메모 `start=`·폴더 날짜는 **교차 확인에만** 쓴다.
 영상 생성 시각이 녹화 "끝"으로 밝혀지면(첫날 점검) `--video-time-anchor end`.
 
@@ -162,7 +165,8 @@ python -m recon.io.ingest --inbox $D/sessions/_inbox --out $D/sessions          
 ### 블러 (HD-12)
 - 순서: 디코딩(메모리) → 검출기가 **똑바로 선** 이미지를 보게 회전(NeRFCapture 세로 촬영은 센서 방향이라 옆으로 누움: ARKit 자세의 중력 방향으로 k 계산) → 상자 1.2배 확대 → 픽셀화(1/16) + 가우시안 → 원래 방향으로 → 저장. 블러 전 프레임은 디스크에 쓰지 않는다.
 - 검출이 없는 NeRFCapture·스파이크 프레임은 zip 안 바이트 그대로, 블러한 프레임만 다시 인코딩(PNG 무손실 / JPEG 95).
-- 기록: `privacy/blur_report.json`(백엔드·모델 파일 sha256·임계값·프레임별 상자), `meta.privacy`.
+- 기록: `privacy/blur_report.json`(백엔드·모델 파일 sha256·임계값·프레임별 상자, **프레임별 저장 파일 sha256**), `meta.privacy`.
+- 블러 뒤 rgb/ 파일이 바뀌었거나(손으로 복사·덮어쓰기) 프레임 sha256이 없는 세션은 블러 확인(`--confirm-blur`)·export·push_guard가 모두 거부한다(T-011).
 - 실패 시 멈춤: 가중치·torch·onnxruntime이 없으면 아무 세션도 만들지 않는다(종료 코드 2). 블러 끄는 옵션은 없다.
 
 | 백엔드 | 모델 | 라이선스 | 속도 (1080×1920 1장) |
