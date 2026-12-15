@@ -120,7 +120,7 @@ def test_sfm_with_heldout_frame_is_refused(run):
 def _costlog(tmp_path, *args, **env):
     import os
 
-    e = dict(os.environ, PATH="/usr/bin:/bin", **env)  # no nvidia-smi: GPU unknown
+    e = dict(os.environ, PATH="/nonexistent", **env)  # no nvidia-smi on PATH: GPU unknown (also on a GPU host)
     e.pop("VERDA_PRICE_PER_H", None)
     e.update(env)
     return subprocess.run([sys.executable, str(REPO / "recon/eval/server/costlog.py"), *args, "--dir", str(tmp_path)],
