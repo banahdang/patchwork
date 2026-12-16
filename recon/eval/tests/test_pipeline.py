@@ -56,6 +56,12 @@ def test_end_to_end(synth):
     # point path went through the frozen point -> Gaussian rule
     rp = json.loads((sdir / "SYN-PTS_C-img_15s.json").read_text())
     assert rp["status"] == "OK"
+    # T-016 diagnostics: wrapper consistency, covered-pixel PSNR, diagnostic v2 rule rendered next to the scored v1
+    assert rp["diagnostics"]["wrapper"]["reproj_px_full_median"] < 0.5
+    assert rp["diagnostics"]["point_to_gaussian"]["rule"] == "v1" and rp["diagnostics"]["point_to_gaussian_alt"]["rule"] == "v2"
+    assert rp["sanity"]["input_view_psnr_alt_v2_db"] is not None and len(rp["sanity"]["per_frame"]) == 3
+    assert (sdir / "SYN-PTS_C-img_15s" / "method_out" / "gaussians_alt_v2.ply").is_file()
+    assert not [f for f in rp["flags"] if f.startswith("WRAPPER_INCONSISTENT")]
     rows = list(csv.DictReader(open(root / "results" / "results.csv")))
     assert {x["method"] for x in rows} == {"SYN-GOOD", "SYN-PTS"} and all(x["ttpo"] == "off" for x in rows)
 

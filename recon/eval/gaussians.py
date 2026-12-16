@@ -12,6 +12,15 @@ Point -> Gaussian rule (frozen here, T-003; p0_eval 4.4):
   opacity 0.9, colour = pixel colour (SH degree 0); then voxel merge with voxel size
   = 0.5 % of the median camera-to-point distance of that output; merged radius =
   max(mean footprint, 0.5 x voxel).
+
+T-016: in unbounded outdoor scenes (sky / far buildings predicted at large depth) the median
+camera-to-point distance is set by the far points, so the single voxel becomes many pixel
+footprints wide for the near field: near content is averaged into large blobs (blurred,
+swollen, "zoomed-in" looking renders; CPU reproduction in recon/eval/tests/test_t016_render_scale.py).
+The frozen rule stays the default ("v1"). ``P2G_RULE_V2`` ("v2-footprint") picks the voxel
+per depth band from the pixel footprint instead; it is built next to v1 as a diagnostic
+(``gaussians_alt_v2.ply``) so one GPU run shows whether the rule causes low input-view PSNR.
+Switching the scored rule needs a protocol change (p0_eval 4.4 says the rule is frozen).
 """
 
 from __future__ import annotations
@@ -37,7 +46,15 @@ POINTS_TO_GAUSSIANS_RULE = {
     "voxel_size": f"{VOXEL_FRACTION} x median camera-to-point distance of the output",
     "merged_radius": "max(mean footprint, 0.5 x voxel)",
     "confidence": "each model's default confidence threshold / mask",
+    "version": "v1 (T-003 frozen)",
 }
+VOXEL_FOOTPRINTS_V2 = 2.5  # v2 voxel side in pixel footprints (= v1 at the median depth for f ~ 500 px)
+POINTS_TO_GAUSSIANS_RULE_V2 = {
+    **{k: v for k, v in POINTS_TO_GAUSSIANS_RULE.items() if k not in ("voxel_size", "version")},
+    "voxel_size": f"per depth band (footprint octave): {VOXEL_FOOTPRINTS_V2} x the band's geometric-mean footprint",
+    "version": "v2-footprint (T-016 diagnostic, not scored)",
+}
+P2G_RULES = ("v1", "v2")
 
 
 def logit(p):
@@ -112,17 +129,58 @@ def voxel_merge(points, colors, radius, voxel: float):
     return avg(points), avg(colors), np.maximum(avg(radius), 0.5 * voxel)
 
 
+def voxel_merge_banded(points, colors, radius, voxel_footprints: Optional[float] = None):
+    """v2: points are grouped by footprint octave (band l: radius in [r0 2^l, r0 2^(l+1))), each band merged on its own
+    grid with voxel = voxel_footprints x r0 2^(l+0.5). Returns points, colours, radii (max(mean footprint, 0.5 voxel)), info."""
+    voxel_footprints = VOXEL_FOOTPRINTS_V2 if voxel_footprints is None else voxel_footprints
+    points = np.asarray(points, float)
+    radius = np.maximum(np.asarray(radius, float), 1e-12)
+    r0 = float(radius.min())
+    band = np.floor(np.log2(radius / r0)).astype(np.int64)
+    vox = voxel_footprints * r0 * 2.0 ** (band + 0.5)
+    key = np.c_[band, np.floor(points / vox[:, None]).astype(np.int64)]
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    inv = inv.reshape(-1)
+    m = len(cnt)
+
+    def avg(a):
+        a = np.asarray(a, float)
+        out = np.zeros((m,) + a.shape[1:])
+        np.add.at(out, inv, a)
+        return out / cnt.reshape((-1,) + (1,) * (a.ndim - 1))
+
+    vg = np.zeros(m)
+    vg[inv] = vox
+    info = {"voxel_footprints": float(voxel_footprints), "voxel_min": float(vox.min()), "voxel_max": float(vox.max()), "n_bands": int(band.max() - band.min() + 1)}
+    return avg(points), avg(colors), np.maximum(avg(radius), 0.5 * vg), info
+
+
+def footprint_inflation(radius: np.ndarray, voxel: float) -> dict:
+    """How many pixel footprints the v1 merged radius (0.5 x voxel) spans: >> 1 means blobs much larger than a pixel."""
+    ratio = 0.5 * voxel / np.maximum(np.asarray(radius, float), 1e-12)
+    q = np.percentile(ratio, [10, 50, 90])
+    return {"p10": float(q[0]), "p50": float(q[1]), "p90": float(q[2]), "frac_over_3": float(np.mean(ratio > 3.0)),
+            "note": "0.5 x voxel / pixel footprint per input point (v1 rule); 1 = one pixel"}
+
+
 def points_to_gaussians(points: np.ndarray, colors: np.ndarray, depth: np.ndarray, focal: np.ndarray,
-                        cam_dist: np.ndarray, voxel_fraction: float = VOXEL_FRACTION) -> tuple[Gaussians, dict]:
-    """Apply the frozen rule to already confidence-filtered points (N,3) with colours (N,3) in [0,1]."""
+                        cam_dist: np.ndarray, voxel_fraction: float = VOXEL_FRACTION, rule: str = "v1") -> tuple[Gaussians, dict]:
+    """Apply the frozen rule (``rule="v1"``) or the T-016 diagnostic rule (``"v2"``) to already confidence-filtered
+    points (N,3) with colours (N,3) in [0,1]."""
+    if rule not in P2G_RULES:
+        raise ValueError(f"unknown point -> Gaussian rule {rule!r} (one of {P2G_RULES})")
     points = np.asarray(points, float)
     if len(points) == 0:
-        return from_points(np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)), {"voxel": None, "n_points": 0}
+        return from_points(np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0)), {"voxel": None, "n_points": 0, "rule": rule}
     radius = np.asarray(depth, float) / np.asarray(focal, float)
     med = float(np.median(cam_dist))
+    if rule == "v2":
+        p, c, r, vinfo = voxel_merge_banded(points, colors, radius)
+        return from_points(p, c, r), {"rule": "v2", **vinfo, "median_cam_dist": med, "n_points": int(len(points)), "n_gaussians": int(len(p))}
     voxel = voxel_fraction * med
     p, c, r = voxel_merge(points, colors, radius, voxel)
-    return from_points(p, c, r), {"voxel": voxel, "median_cam_dist": med, "n_points": int(len(points)), "n_gaussians": int(len(p))}
+    return from_points(p, c, r), {"rule": "v1", "voxel": voxel, "median_cam_dist": med, "n_points": int(len(points)),
+                                  "n_gaussians": int(len(p)), "footprint_inflation": footprint_inflation(radius, voxel)}
 
 
 # --------------------------------------------------------------------------- camera helpers

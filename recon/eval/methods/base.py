@@ -60,21 +60,33 @@ class MethodOutput:
     intrinsics: list[dict]  # per frame, full-frame pixels (continuous coords)
     gaussians: Gaussians
     extra: dict = field(default_factory=dict)
+    # T-016: diagnostic Gaussians from another point -> Gaussian rule (never scored), e.g. {"v2": ...}
+    alt_gaussians: dict = field(default_factory=dict)
+    # work that must stay out of the timed stages (diagnostics, alt rule); run once by finalize()/save()
+    deferred: list = field(default_factory=list, repr=False)
+
+    def finalize(self) -> None:
+        while self.deferred:
+            self.deferred.pop(0)(self)
 
     def save(self, out: Path) -> dict:
+        self.finalize()
         out.mkdir(parents=True, exist_ok=True)
         np.savez(out / "cameras.npz", frame_ids=np.asarray(self.frame_ids), c2w=self.c2w,
                  K=np.array([[k["fx"], k["fy"], k["cx"], k["cy"]] for k in self.intrinsics]))
         write_ply(out / "gaussians.ply", self.gaussians)
+        for name, g in self.alt_gaussians.items():
+            write_ply(out / f"gaussians_alt_{name}.ply", g)
         (out / "extra.json").write_text(json.dumps(self.extra, indent=1, default=str), encoding="utf-8")
-        return {"n_gaussians": len(self.gaussians)}
+        return {"n_gaussians": len(self.gaussians), **{f"n_gaussians_alt_{k}": len(g) for k, g in self.alt_gaussians.items()}}
 
     @staticmethod
     def load(out: Path) -> "MethodOutput":
         z = np.load(out / "cameras.npz")
         ks = [dict(zip(("fx", "fy", "cx", "cy"), map(float, r))) for r in z["K"]]
         extra = json.loads((out / "extra.json").read_text()) if (out / "extra.json").is_file() else {}
-        return MethodOutput([int(i) for i in z["frame_ids"]], z["c2w"], ks, read_ply(out / "gaussians.ply"), extra)
+        alt = {p.stem[len("gaussians_alt_"):]: read_ply(p) for p in sorted(Path(out).glob("gaussians_alt_*.ply"))}
+        return MethodOutput([int(i) for i in z["frame_ids"]], z["c2w"], ks, read_ply(out / "gaussians.ply"), extra, alt)
 
 
 @dataclass

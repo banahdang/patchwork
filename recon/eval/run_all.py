@@ -251,17 +251,67 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
         r["status"] = "EMPTY"
         flags.append("EMPTY: every held-out render is >= 95 % blank")
     # ------------------------------------------------------------ sanity: input views must re-render well
-    chk = [ids[0], ids[len(ids) // 2], ids[-1]]
-    vals = []
-    for f in chk:
-        gt_img, _, (sx, sy) = heldout.load_eval_image(sess.rgb[f])
-        img, _ = render(pos[f], scale_intrinsics(kk[f], sx, sy), gt_img.shape[1], gt_img.shape[0])
-        vals.append(ap.psnr(img, gt_img))
-    r["sanity"] = {"input_view_psnr_db": float(np.mean(vals)), "frames": chk, "threshold_db": INPUT_VIEW_SANITY_DB}
-    if np.mean(vals) < INPUT_VIEW_SANITY_DB:
-        flags.append(f"SANITY_INPUT_VIEW_PSNR_LOW ({np.mean(vals):.1f} dB): check pose/intrinsics conversion of this wrapper")
+    sanity_and_diagnostics(sess, mo, ids, pos, kk, render, rname, r, flags, a)
     # ------------------------------------------------------------ geometry
     r["geometry"] = geometry_for(mo, pose_align, align_info, gt, flags)
+
+
+WRAPPER_REPROJ_PX = 2.0  # T-016: median reprojection of the wrapper's own points above this = conversion suspect
+FOCAL_RATIO_TOL = 0.05
+P2G_ALT_GAIN_DB = 3.0
+
+
+def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render, rname, r: dict, flags: list, a) -> None:
+    """Input-view re-render check + T-016 diagnostics (resolutions, intrinsics used, covered-pixel PSNR, holes,
+    the diagnostic v2 point -> Gaussian rule, the wrapper's own reprojection error)."""
+    from recon.eval.render import make_renderer
+
+    chk = [ids[0], ids[len(ids) // 2], ids[-1]]
+    alt_render = {name: make_renderer(g, a.renderer if a.renderer != "auto" else None)[0] for name, g in mo.alt_gaussians.items()}
+    per = []
+    for f in chk:
+        gt_img, (W, H), (sx, sy) = heldout.load_eval_image(sess.rgb[f])
+        ke = scale_intrinsics(kk[f], sx, sy)
+        img, alpha = render(pos[f], ke, gt_img.shape[1], gt_img.shape[0])
+        cov = alpha >= 0.5
+        row = {"frame_id": int(f), "psnr_db": ap.psnr(img, gt_img), "psnr_covered_db": ap.psnr(img, gt_img, mask=cov) if cov.any() else None,
+               "hole_pct": float(100.0 * np.mean(~cov)), "full_wh": [int(W), int(H)], "eval_wh": [int(gt_img.shape[1]), int(gt_img.shape[0])],
+               "k_full": {k: float(v) for k, v in kk[f].items()}, "k_eval": {k: float(v) for k, v in ke.items()}}
+        for name, rf in alt_render.items():
+            img2, _ = rf(pos[f], ke, gt_img.shape[1], gt_img.shape[0])
+            row[f"psnr_alt_{name}_db"] = ap.psnr(img2, gt_img)
+        per.append(row)
+
+    def mean(key):
+        v = [x[key] for x in per if x.get(key) is not None]
+        return float(np.mean(v)) if v else None
+
+    psnr_in = mean("psnr_db")
+    san = {"input_view_psnr_db": psnr_in, "frames": chk, "threshold_db": INPUT_VIEW_SANITY_DB,
+           "input_view_psnr_covered_db": mean("psnr_covered_db"), "input_view_hole_pct": mean("hole_pct"), "per_frame": per}
+    for name in alt_render:
+        san[f"input_view_psnr_alt_{name}_db"] = mean(f"psnr_alt_{name}_db")
+    r["sanity"] = san
+    if psnr_in < INPUT_VIEW_SANITY_DB:
+        cov_db = san["input_view_psnr_covered_db"]
+        why = (f"; covered pixels {cov_db:.1f} dB, holes {san['input_view_hole_pct']:.0f} %: mostly holes" if cov_db is not None and cov_db >= INPUT_VIEW_SANITY_DB
+               else "")
+        flags.append(f"SANITY_INPUT_VIEW_PSNR_LOW ({psnr_in:.1f} dB): check pose/intrinsics conversion of this wrapper{why}")
+    for name in alt_render:
+        gain = san[f"input_view_psnr_alt_{name}_db"] - psnr_in
+        san[f"alt_{name}_gain_db"] = float(gain)
+        if gain >= P2G_ALT_GAIN_DB:
+            flags.append(f"P2G_RULE_SUSPECT: point -> Gaussian rule {name} re-renders the input views {gain:.1f} dB better "
+                         f"than the scored rule (T-016; scores still use the frozen rule)")
+    dg = mo.extra.get("diagnostics") or {}
+    wr = dg.get("wrapper")
+    r["diagnostics"] = {"renderer": rname, "wrapper": wr, "point_to_gaussian": mo.extra.get("point_to_gaussian"),
+                        "point_to_gaussian_alt": dg.get("point_to_gaussian_alt"), "model_hw": mo.extra.get("model_hw")}
+    if wr and wr.get("reproj_px_full_median") is not None:
+        ratios = [wr.get("fx_implied_ratio_median"), wr.get("fy_implied_ratio_median")]
+        if wr["reproj_px_full_median"] > WRAPPER_REPROJ_PX or any(x is not None and abs(x - 1.0) > FOCAL_RATIO_TOL for x in ratios):
+            flags.append(f"WRAPPER_INCONSISTENT: own points reproject {wr['reproj_px_full_median']:.1f} px (median, full frame), "
+                         f"implied/reported focal {ratios[0]:.3f}/{ratios[1]:.3f} (T-016)")
 
 
 def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optional[dict], gt, flags: list) -> dict:

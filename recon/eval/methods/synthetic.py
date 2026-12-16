@@ -82,10 +82,12 @@ class SyntheticMethod(Method):
                     g.sh0 = g.sh0 + lv["cast"] / 0.2820947917738781 * np.array([1.0, 0.3, -0.5])
                 out = MethodOutput(ids, T, [k] * len(ids), g, {"synthetic": self.code})
         with st("postprocess"):
+            out.finalize()  # diagnostics / alt rule in the truth world, then moved with everything else
             out.c2w = out.c2w.copy()
             out.c2w[:, :3, :3] = np.einsum("ij,njk->nik", S, out.c2w[:, :3, :3])
             out.c2w[:, :3, 3] = s * (S @ out.c2w[:, :3, 3].T).T + t
             out.gaussians = out.gaussians.transformed(s, S, t)
+            out.alt_gaussians = {k: g.transformed(s, S, t) for k, g in out.alt_gaussians.items()}
             out.extra["world_sim3"] = {"s": s}
         return out
 

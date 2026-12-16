@@ -33,7 +33,15 @@ CSV_COLUMNS = [
     ("completeness_pct", "geometry.completeness_pct"), ("scale_observable", "geometry.scale_observable"), ("geo_judgeable", "geometry.judgeable"), ("geo_reason", "geometry.reason"),
     ("align_status", "geometry.align_status"), ("align_reason", "geometry.align_reason"),
     ("horizontal_observable", "geometry.horizontal_observable"),
-    ("input_view_psnr_db", "sanity.input_view_psnr_db"), ("flags", "flags"),
+    ("input_view_psnr_db", "sanity.input_view_psnr_db"),
+    # T-016 diagnostics
+    ("input_view_psnr_covered_db", "sanity.input_view_psnr_covered_db"), ("input_view_hole_pct", "sanity.input_view_hole_pct"),
+    ("input_view_psnr_alt_v2_db", "sanity.input_view_psnr_alt_v2_db"),
+    ("p2g_voxel", "diagnostics.point_to_gaussian.voxel"), ("p2g_median_cam_dist", "diagnostics.point_to_gaussian.median_cam_dist"),
+    ("p2g_inflation_p50", "diagnostics.point_to_gaussian.footprint_inflation.p50"),
+    ("wrapper_model_wh", "diagnostics.wrapper.model_wh"), ("wrapper_reproj_px", "diagnostics.wrapper.reproj_px_full_median"),
+    ("wrapper_fx_ratio", "diagnostics.wrapper.fx_implied_ratio_median"), ("wrapper_fy_ratio", "diagnostics.wrapper.fy_implied_ratio_median"),
+    ("flags", "flags"),
 ]
 
 

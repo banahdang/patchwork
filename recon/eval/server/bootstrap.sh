@@ -130,10 +130,15 @@ if [ ! -x "$PW_VENVS/da3/bin/python" ]; then
   uv venv --python 3.12 "$PW_VENVS/da3"
 fi
 DAPIP=(uv pip install --python "$PW_VENVS/da3/bin/python")
-if ! "$PW_VENVS/da3/bin/python" -c "import torch, depth_anything_3, scipy, pynvml" 2>/dev/null; then
+# T-016: depth_anything_3.api imports addict (model/da3.py, utils/io/output_processor.py), matplotlib (utils/visualize.py)
+# and tqdm at module level, but none of them is in the upstream pyproject/requirements (checked at 3d835ec, 2026-07-27).
+# The check imports depth_anything_3.api itself, so a missing undeclared module reinstalls instead of crashing in the run.
+DA3_UNDECLARED=(addict matplotlib tqdm)
+if ! "$PW_VENVS/da3/bin/python" -c "import torch, depth_anything_3.api, addict, matplotlib, tqdm, scipy, pynvml" 2>/dev/null; then
   "${DAPIP[@]}" torch==2.5.1 torchvision==0.20.1 xformers==0.0.28.post3 --index-url "$TORCH_IDX"
   "${DAPIP[@]}" -e "$PW_EXT/Depth-Anything-3"
-  "${DAPIP[@]}" scipy pillow "laspy[lazrs]" pyproj nvidia-ml-py jsonschema
+  "${DAPIP[@]}" "${DA3_UNDECLARED[@]}" scipy pillow "laspy[lazrs]" pyproj nvidia-ml-py jsonschema
+  "$PW_VENVS/da3/bin/python" -c "import depth_anything_3.api" || { log "da3: depth_anything_3.api still does not import"; exit 1; }
 fi
 uv pip freeze --python "$PW_VENVS/da3/bin/python" > "$PW_REPORTS/_env/freeze_da3.txt"
 

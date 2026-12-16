@@ -51,6 +51,7 @@
 - **라이선스 주의(HUB 결정 필요)**: 성능이 좋은 기본 가중치 다수가 **비상업(CC-BY-NC)**이다. P0는 독립 연구라 사용할 수 있지만, 제품(P3)에 쓸 모델을 고를 때는 상업 가능한 변형(MapAnything-apache, DA3-BASE/METRIC, VGGT-1B-Commercial, π3, AnySplat)으로 다시 재야 한다. `--weights FF-MA=facebook/map-anything-apache`로 바꿔 돌릴 수 있다.
 - 래퍼는 이미지 축소를 직접 한다(긴 변 518/504, 14의 배수, 자르지 않음). 그래서 모델 내부 크기 → 원본 프레임 내부 파라미터 변환이 정확하다. AnySplat만 상류 방식대로 448 정사각 중앙 자르기를 쓴다(보류 렌더에서 잘린 부분은 구멍으로 남음).
 - 점·깊이만 내는 모델(MA, DA3, VGGT, π3)은 `gaussians.py`의 동결 규칙으로 가우시안을 만든다: 픽셀마다 등방 가우시안, 반경 = 깊이/초점거리, 불투명도 0.9, 색 = 픽셀 색, 복셀 = 카메라–점 거리 중앙값의 0.5 %, 병합 반경 = max(평균 반경, 0.5 × 복셀). 신뢰도 거름은 각 모델 기본값(MA: 출력 마스크, DA3: conf 40 백분위, VGGT: depth_conf 50 백분위, π3: sigmoid(conf) > 0.1).
+  - T-016: 하늘·먼 건물이 중앙값을 지배하면 이 복셀이 가까운 영역에서 수십 픽셀이 되어 입력 뷰도 흐리고 부풀어 보인다. 진단용 v2 규칙(깊이 대역별 복셀 = 2.5 × 픽셀 발자국)을 `gaussians_alt_v2.ply`로 함께 만들고 입력 뷰 PSNR만 따로 잰다(`sanity.input_view_psnr_alt_v2_db`, 점수는 계속 v1). `PW_P2G_ALT=none`으로 끈다. 래퍼 진단(`diagnostics.wrapper`: 입력·모델 해상도, K, 자기 점 재투영 오차, 암시 초점 비)도 결과 JSON에 남는다.
 
 ## 3. 지표 (p0_eval ID ↔ 결과 JSON)
 

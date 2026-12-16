@@ -103,6 +103,8 @@ def main(argv=None) -> int:
             "gpu_mem_peak_gib": {k: max((x["gpu_mem_peak_gib"][k] or 0) for x in reps) or None for k in ("nvml", "torch")},
             "spz": spz_info,
             **info,
+            # T-016: resolutions / intrinsics / point-map consistency / point -> Gaussian rule numbers of this wrapper
+            "diagnostics": {**(out.extra.get("diagnostics") or {}), "point_to_gaussian": out.extra.get("point_to_gaussian")},
         })
     except BaseException as exc:  # noqa: BLE001 - every failure must be recorded
         status["status"] = classify(exc)
