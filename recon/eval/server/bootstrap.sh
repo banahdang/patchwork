@@ -153,12 +153,25 @@ if [ "$PHASE2" -eq 1 ]; then
     uv venv --python 3.10 "$PW_VENVS/anysplat"
   fi
   ASPIP=(uv pip install --python "$PW_VENVS/anysplat/bin/python")
-  if ! "$PW_VENVS/anysplat/bin/python" -c "import torch, pytorch3d, gsplat" 2>/dev/null; then
+  ASPY="$PW_VENVS/anysplat/bin/python"
+  # T-017: the check imports the model class the wrapper loads (src.model.model.anysplat pulls torch_scatter, xformers,
+  # e3nn, omegaconf, jaxtyping, gsplat, ...), so a missing or undeclared module reinstalls here instead of crashing in the run
+  AS_CHECK="import sys; sys.path.insert(0, '$PW_EXT/AnySplat'); import torch, pytorch3d, gsplat, torch_scatter, scipy, pynvml; from src.model.model.anysplat import AnySplat"
+  if ! "$ASPY" -c "$AS_CHECK" 2>/dev/null; then
     "${ASPIP[@]}" torch==2.2.0 torchvision==0.17.0 --index-url https://download.pytorch.org/whl/cu121
-    "${ASPIP[@]}" --no-build-isolation -r "$PW_EXT/AnySplat/requirements.txt"
+    # T-017: --no-build-isolation builds pytorch3d (git) and torch_scatter 2.1.2 (PyPI has only the sdist, checked
+    # 2026-12-17) inside this venv, and `uv venv` has no setuptools: install the build tools first.
+    "${ASPIP[@]}" setuptools wheel ninja
+    # build only for the GPU in this machine (L40S = 8.9): much shorter than the default all-arch build
+    if [ -z "${TORCH_CUDA_ARCH_LIST:-}" ]; then
+      TORCH_CUDA_ARCH_LIST="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')"
+      [ -n "$TORCH_CUDA_ARCH_LIST" ] && export TORCH_CUDA_ARCH_LIST && log "anysplat: TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
+    fi
+    FORCE_CUDA=1 MAX_JOBS="${MAX_JOBS:-$(nproc)}" "${ASPIP[@]}" --no-build-isolation -r "$PW_EXT/AnySplat/requirements.txt"
     "${ASPIP[@]}" scipy pillow nvidia-ml-py
+    "$ASPY" -c "$AS_CHECK" || { log "anysplat: src.model.model.anysplat still does not import"; exit 1; }
   fi
-  uv pip freeze --python "$PW_VENVS/anysplat/bin/python" > "$PW_REPORTS/_env/freeze_anysplat.txt"
+  uv pip freeze --python "$ASPY" > "$PW_REPORTS/_env/freeze_anysplat.txt"
 fi
 
 # ---------------------------------------------------------------- 8. weights (Hugging Face, into $HF_HOME)

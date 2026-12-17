@@ -48,6 +48,11 @@ CSV_COLUMNS = [
     ("k_ref_fy_ratio", "sanity.k_ref_fy_ratio"), ("iv_scale_half_db", "sanity.psnr_scale_half_covered_db"),
     ("mv_raw_all_db", "sanity.multiview_all_psnr_db"), ("mv_raw_own_db", "sanity.multiview_own_psnr_db"), ("gauss_own_nn_rel", "sanity.gauss_own_nn_rel"),
     ("iv_cpu_splat_db", "sanity.cpu_splat_covered_db"), ("render_vs_cpu_db", "sanity.render_vs_cpu_splat_db"), ("diag_verdict", "sanity.diag_verdict"),
+    # T-017: X-REF exploratory sweep (FF + short gsplat); empty for every other method
+    ("refine_from", "refine.from"), ("refine_steps", "refine.steps"), ("refine_init", "refine.init"),
+    ("refine_loop_s", "refine.loop_s"), ("refine_ms_per_step", "refine.ms_per_step"),
+    ("refine_n_gaussians_init", "refine.n_gaussians_init"), ("refine_pose_rot_rms_deg", "refine.pose_delta_rot_rms_deg"),
+    ("refine_pose_trans_rms_rel", "refine.pose_delta_trans_rms_rel"), ("refine_exploratory", "refine.exploratory"),
     ("flags", "flags"),
 ]
 

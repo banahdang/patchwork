@@ -29,7 +29,8 @@ from PIL import Image
 from contracts import conventions as cv
 from recon.eval import geo_align, heldout, splits
 from recon.eval.gaussians import POINTS_TO_GAUSSIANS_RULE, Gaussians, scale_intrinsics
-from recon.eval.methods import BASELINES, PHASE1, all_specs
+from recon.eval.methods import BASELINES, EXPLORE, PHASE1, all_specs
+from recon.eval.methods.gsplat_train import REFINE_INITS, expand_refine_configs, parse_refine_config
 from recon.eval.methods.base import MethodOutput
 from recon.eval.metrics import appearance as ap
 from recon.eval.metrics import geometry as gm
@@ -38,7 +39,7 @@ from recon.eval.metrics.resources import env_info, file_mib
 from recon.eval.results import get, new_result, write_csv, write_result
 from recon.eval.session import Session, find_sessions, load_session
 
-TIMEOUTS_S = {"feedforward": 600, "baseline_B1": 1800, "baseline_B2": 14400, "synthetic": 600}
+TIMEOUTS_S = {"feedforward": 600, "baseline_B1": 1800, "baseline_B2": 14400, "synthetic": 600, "explore": 1800}
 EMPTY_MIN_GAUSSIANS = 1000
 EMPTY_BLANK_FRACTION = 0.95
 REPEAT_SCENES = {"S1", "S2", "S3", "S4"}
@@ -553,6 +554,35 @@ def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optio
     return out
 
 
+def refine_source_problem(out_dir: Path, config: str, dur: int) -> Optional[str]:
+    """T-017: why an X-REF run cannot start (source run missing / not OK / no per-frame points for lowop), else None."""
+    source, _, init = parse_refine_config(config)
+    rj = out_dir / f"{source}_C-img_{dur}s.json"
+    if not rj.is_file():
+        return f"source run {rj.name} not found (list {source} before X-REF in --methods)"
+    st = json.loads(rj.read_text()).get("status")
+    if st != "OK":
+        return f"source run {rj.name} has status {st}"
+    mout = out_dir / f"{source}_C-img_{dur}s" / "method_out"
+    if init == "lowop" and not (mout / "frame_points.npz").is_file():
+        return f"init lowop needs {source} per-frame points (frame_points.npz; run {source} with PW_FRAME_POINTS_MAX > 0)"
+    return None
+
+
+def refine_summary(ref: Optional[dict], config: str) -> dict:
+    """Flat X-REF record for the result JSON / results.csv (``refine.*``); config fields even when the run failed."""
+    source, steps, init = parse_refine_config(config)
+    out = {"exploratory": True, "from": source, "steps": steps, "init": init,
+           "note": "T-017 exploratory sweep; p0_eval B1 (3,000 steps) is unchanged"}
+    if ref:
+        pd = ref.get("pose_delta") or {}
+        out.update({"loop_s": ref.get("loop_s"), "ms_per_step": ref.get("ms_per_step"), "loop_s_at_step": ref.get("loop_s_at_step"),
+                    "n_gaussians_init": ref.get("n_gaussians_init"), "n_gaussians_final": ref.get("n_gaussians_final"),
+                    "pose_delta_rot_rms_deg": pd.get("rot_rms_deg"), "pose_delta_trans_rms_rel": pd.get("trans_rms_rel_scene"),
+                    "pose_delta": pd, "schedule": ref.get("schedule"), "init_info": ref.get("init_info"), "train_hw": ref.get("train_hw")})
+    return out
+
+
 def synthetic_oracle(results: list[dict]) -> Optional[dict]:
     """T-014a / QA D14 (4): rehearsal-only check of an *accepted* session alignment with the synthetic oracle method.
 
@@ -666,6 +696,8 @@ def run_session(path: Path, a) -> list[dict]:
             configs = [c for c in a.configs if c in spec.configs] or ["C-img"]
             if sess.path_kind == "S":
                 configs = [c for c in configs if c != "C-pose"] or ["C-img"]
+            if code == "X-REF":
+                configs = list(a.refine_configs)  # T-017: one run per source x steps x init (exploratory)
             for config in configs:
                 if code == "B2" and dur != 60 and not a.b2_all_durations:
                     continue
@@ -700,6 +732,18 @@ def run_session(path: Path, a) -> list[dict]:
                         if sfm_in is not None:
                             extra += ["--sfm-dir", str(sfm_in.folder)]
                     extra += ["--init-dir", str(init)]
+                if code == "X-REF":
+                    why = refine_source_problem(out_dir, config, dur)
+                    if why:
+                        r["status"] = "CRASH"
+                        r["error"] = why
+                        r["flags"].append("XREF_SOURCE_MISSING: " + why)
+                        r["refine"] = refine_summary(None, config)
+                        write_result(out_dir, r)
+                        results.append(r)
+                        print(f"{sess.session_id} {code} {config} {dur}s -> SKIPPED: {why}", flush=True)
+                        continue
+                    extra += ["--init-dir", str(out_dir / f"{parse_refine_config(config)[0]}_C-img_{dur}s" / "method_out")]
                 if code == "B2":
                     sfm_in = sess.sfm.get("glomap") or next(iter(sess.sfm.values()), None)
                     if sfm_in is None:
@@ -728,8 +772,12 @@ def run_session(path: Path, a) -> list[dict]:
                 r["gpu_mem_peak_gib"] = st.get("gpu_mem_peak_gib")
                 if st.get("error"):
                     r["error"] = st["error"]
+                if code == "X-REF":
+                    r["flags"].append("EXPLORATORY: T-017 'FF + short optimisation' sweep, not a p0_eval configuration (B1 unchanged)")
                 if r["status"] == "OK":
                     mo = MethodOutput.load(mout)
+                    if code == "X-REF":
+                        r["refine"] = refine_summary(mo.extra.get("refine"), config)
                     r["size"] = {"n_gaussians": len(mo.gaussians), "ply_mib": file_mib(mout / "gaussians.ply"),
                                  "spz_mib": file_mib(mout / "splat.spz"), "spz_writer": (st.get("spz") or {}).get("writer")}
                     if len(mo.gaussians) < EMPTY_MIN_GAUSSIANS:
@@ -737,6 +785,8 @@ def run_session(path: Path, a) -> list[dict]:
                         r["flags"].append(f"EMPTY: {len(mo.gaussians)} Gaussians < {EMPTY_MIN_GAUSSIANS}")
                     else:
                         evaluate(sess, sp, mo, ref_name, ref_poses, ref_points, metric_ref, r, run_dir, a, align_info, gt)
+                elif code == "X-REF":
+                    r["refine"] = refine_summary(None, config)
                 write_result(out_dir, r)
                 results.append(r)
                 print(f"{sess.session_id} {code} {config} {dur}s -> {r['status']}"
@@ -758,7 +808,8 @@ def parse_args(argv=None):
     ap_ = argparse.ArgumentParser(prog="python -m recon.eval run", description=__doc__.split("\n\n")[0])
     ap_.add_argument("--sessions", required=True, type=Path, help="export root (<region>/<session>/) or one session folder")
     ap_.add_argument("--out", required=True, type=Path)
-    ap_.add_argument("--methods", default=",".join(PHASE1), help=f"comma list; phase 1 = {PHASE1}, baselines = {BASELINES}, synthetic: SYN-GOOD,SYN-NOISY,SYN-PTS")
+    ap_.add_argument("--methods", default=",".join(PHASE1), help=f"comma list; phase 1 = {PHASE1}, baselines = {BASELINES}, exploratory = {EXPLORE} (after its sources), "
+                     "synthetic: SYN-GOOD,SYN-NOISY,SYN-PTS")
     ap_.add_argument("--configs", default="C-img,C-pose")
     ap_.add_argument("--durations", default="15,30,60")
     ap_.add_argument("--gt-root", type=Path, help="gt_lidar root holding <region>/clip/*_enu.laz (T-004)")
@@ -773,6 +824,9 @@ def parse_args(argv=None):
     ap_.add_argument("--b1-fixed-sfm", action="store_true", help="SA10 sensitivity")
     ap_.add_argument("--b2-all-durations", action="store_true")
     ap_.add_argument("--baseline-steps", type=int, help="override B1/B2 optimisation steps (self-test only)")
+    ap_.add_argument("--refine-from", default="FF-MA", help="T-017 X-REF (exploratory): source feed-forward codes, comma list")
+    ap_.add_argument("--refine-steps", default="300,1000,3000", help="T-017 X-REF: optimisation steps, comma list")
+    ap_.add_argument("--refine-init", default="fused", help=f"T-017 X-REF: initialisations, comma list of {REFINE_INITS}")
     ap_.add_argument("--weights", default="", help="CODE=hf_repo,... (e.g. FF-MA=facebook/map-anything-apache)")
     ap_.add_argument("--truth", type=Path, help="synthetic truth .npz, or a folder of <session_id>.npz (SYN-* methods)")
     ap_.add_argument("--timeout", type=int, help="override the per-method timeout (s)")
@@ -788,6 +842,19 @@ def parse_args(argv=None):
     unknown = [m for m in a.methods if m not in all_specs()]
     if unknown:
         ap_.error(f"unknown methods {unknown}")
+    try:
+        src = [x.strip() for x in a.refine_from.split(",") if x.strip()]
+        a.refine_configs = expand_refine_configs(src, [int(x) for x in a.refine_steps.split(",") if x.strip()],
+                                                 [x.strip() for x in a.refine_init.split(",") if x.strip()])
+    except ValueError as exc:
+        ap_.error(f"--refine-*: {exc}")
+    if "X-REF" in a.methods:
+        bad = [x for x in src if x not in all_specs() or all_specs()[x].kind != "feedforward"]
+        if bad or not a.refine_configs:
+            ap_.error(f"--refine-from: {bad or 'empty'} (feed-forward codes only)")
+        late = [x for x in src if x in a.methods and a.methods.index(x) > a.methods.index("X-REF")]
+        if late:
+            ap_.error(f"--methods: X-REF must come after its sources {late}")
     return a
 
 

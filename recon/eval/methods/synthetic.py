@@ -89,6 +89,11 @@ class SyntheticMethod(Method):
             out.gaussians = out.gaussians.transformed(s, S, t)
             out.alt_gaussians = {k: g.transformed(s, S, t) for k, g in out.alt_gaussians.items()}
             out.diag_points = {f: ((s * (S @ np.asarray(P, float).T).T + t).astype(np.float32), c) for f, (P, c) in out.diag_points.items()}
+            if out.frame_points:  # T-017: X-REF lowop init source, same world as the Gaussians
+                fp = dict(out.frame_points)
+                fp["points"] = (s * (S @ np.asarray(fp["points"], float).T).T + t).astype(np.float32)
+                fp["radius"] = (s * np.asarray(fp["radius"], float)).astype(np.float32)
+                out.frame_points = fp
             out.extra["world_sim3"] = {"s": s}
         return out
 

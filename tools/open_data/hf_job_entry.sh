@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # T-013: entry point INSIDE a Hugging Face Job (public DL3DV data only). HUB submits the job; nothing here submits jobs.
 #
-#   STAGE=dry|smoke|install|one|batch  bash hf_job_entry.sh
+#   STAGE=dry|smoke|install|one|batch|compare  bash hf_job_entry.sh
 #
 #   dry      no GPU, no network: parse the settings, print the step plan (tests run this)
 #   smoke    nvidia-smi + uv + torch 2.5.1/cu124 in a scratch venv + CUDA matmul        (target < 5 min)
 #   install  bootstrap.sh (envs ff + da3, 4 phase-1 models, weights) + GPU self test (SELFTEST=full|quick|none)
 #   one      first scene of SCENES: fetch -> convert -> guard, THEN install, then harness -> report -> upload
 #   batch    as one for the first scene, then every further scene (upload after each; stops at DEADLINE_MIN / BUDGET_CAP_USD)
+#   compare  T-017: ONE scene, ONE session (first FRAMES value, 30 s): [FF-MA direct fusion] + A [X-REF sweep
+#            REFINE_FROM x REFINE_STEPS x REFINE_INIT, exploratory] + B [FF-AS AnySplat, PHASE2 env]. A and B are
+#            independent: A is reported and uploaded before the AnySplat install starts; a failed B leaves A in place
+#            (state partial:<steps>, exit 4). Pages: report.html (no viewer), compare.html, report_3d.html (few splats).
+#            With DRY_COMPARE=1 and STAGE=dry the compare step plan is printed instead of the one/batch plan.
 #
 # T-016b: the first scene is fetched and converted BEFORE bootstrap (CPU only, hub venv), so a failed download stops the job
 # before the ~15-25 min GPU install is paid for.
@@ -15,6 +20,15 @@
 #                default FF-MA), first scene only, first FRAMES value, DURATIONS=30, SELFTEST=none, bootstrap without
 #                weight prefetch and without the da3 env unless DIAG_METHOD=FF-DA3. Results carry the T-016b probes
 #                (sanity.diag_verdict, diag_*.jpg <= 2 MB per run).
+#
+# T-017 settings:
+#   REFINE_FROM=FF-MA     X-REF source feed-forward codes (comma list, e.g. FF-MA,FF-PI3,FF-DA3); FF-AS not allowed
+#   REFINE_STEPS=300,1000,3000   REFINE_INIT=fused (fused | lowop | fused,lowop)   FRAME_POINTS_MAX=3000000 (lowop only)
+#   X-REF is an exploratory configuration (p0_eval B1 = 3,000 steps is unchanged); it runs when METHODS lists X-REF
+#   after its sources (one/batch) or always (compare).
+#   PHASE2=0|1   1 = also build the AnySplat env (bootstrap.sh --phase2, pytorch3d + torch_scatter source builds); needed
+#                for FF-AS in METHODS. In one/batch the AnySplat install is a separate step: if it fails, FF-AS is dropped
+#                and the other methods still run. compare: default 1.
 #
 # Settings (environment):
 #   OUT_REPO      private HF dataset repo for results (required unless dry / NO_UPLOAD=1); HF_TOKEN as a job secret
@@ -60,6 +74,12 @@ NO_UPLOAD="${NO_UPLOAD:-0}"
 case "$STAGE" in install) SELFTEST="${SELFTEST:-full}" ;; *) SELFTEST="${SELFTEST:-quick}" ;; esac
 DIAG_ONLY="${DIAG_ONLY:-0}"
 DIAG_METHOD="${DIAG_METHOD:-FF-MA}"
+REFINE_FROM="${REFINE_FROM:-FF-MA}"
+REFINE_STEPS="${REFINE_STEPS:-300,1000,3000}"
+REFINE_INIT="${REFINE_INIT:-fused}"
+FRAME_POINTS_MAX="${FRAME_POINTS_MAX:-3000000}"
+if [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ]; }; then PHASE2="${PHASE2:-1}"; else PHASE2="${PHASE2:-0}"; fi
+SOFT_FAILED=""
 BOOT_ARGS=(--no-selftest)
 export PW_BOOT_ENVS="${PW_BOOT_ENVS:-ff da3}"
 case "$DIAG_ONLY" in 0|1) ;; *) echo "ERROR: DIAG_ONLY must be 0 or 1 (got '$DIAG_ONLY')" >&2; exit 2 ;; esac
@@ -72,6 +92,32 @@ if [ "$DIAG_ONLY" = 1 ]; then
   BOOT_ARGS+=(--no-weights)   # the model downloads its own weights on first load; no prefetch of the other models
   if [ "$DIAG_METHOD" = FF-DA3 ]; then PW_BOOT_ENVS="ff da3"; else PW_BOOT_ENVS="ff"; fi
   [ "$STAGE" = batch ] && STAGE=one
+fi
+case "$PHASE2" in 0|1) ;; *) echo "ERROR: PHASE2 must be 0 or 1 (got '$PHASE2')" >&2; exit 2 ;; esac
+[[ "$REFINE_FROM" =~ ^FF-[A-Z0-9]+(,FF-[A-Z0-9]+)*$ ]] || { echo "ERROR: REFINE_FROM must be a comma list of FF-* codes (got '$REFINE_FROM')" >&2; exit 2; }
+[[ ",$REFINE_FROM," == *",FF-AS,"* ]] && { echo "ERROR: REFINE_FROM: FF-AS is not supported (its env is installed after the A path)" >&2; exit 2; }
+[[ "$REFINE_STEPS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "ERROR: REFINE_STEPS must look like 300,1000,3000 (got '$REFINE_STEPS')" >&2; exit 2; }
+IFS=',' read -r -a _steps <<< "$REFINE_STEPS"
+for _n in "${_steps[@]}"; do
+  [ "$_n" -ge 1 ] && [ "$_n" -le 30000 ] || { echo "ERROR: REFINE_STEPS values must be 1..30000 (got '$_n')" >&2; exit 2; }
+done
+[[ "$REFINE_INIT" =~ ^(fused|lowop)(,(fused|lowop))*$ ]] || { echo "ERROR: REFINE_INIT must be fused, lowop or fused,lowop (got '$REFINE_INIT')" >&2; exit 2; }
+[[ "$FRAME_POINTS_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: FRAME_POINTS_MAX must be a whole number (got '$FRAME_POINTS_MAX')" >&2; exit 2; }
+dedup_csv() { awk -v RS=',' 'NF && !seen[$1]++ {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$1" | tr -d '\n'; }
+has_code() { [[ ",$1," == *",$2,"* ]]; }
+COMPARE_PLAN=0
+[ "$STAGE" = compare ] && COMPARE_PLAN=1
+[ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ] && COMPARE_PLAN=1
+if [ "$COMPARE_PLAN" = 1 ]; then
+  # one scene, one session, 30 s; A = FF-MA + REFINE_FROM sources, then X-REF; B = FF-AS
+  METHODS_A_FF="$(dedup_csv "FF-MA,$REFINE_FROM")"
+  METHODS="$METHODS_A_FF,X-REF"
+  [ "$PHASE2" = 1 ] && METHODS="$METHODS,FF-AS"
+  FRAMES="${FRAMES%%,*}"
+  DURATIONS=30
+  SELFTEST="${SELFTEST_COMPARE:-none}"
+  BOOT_ARGS+=(--no-weights)   # each model downloads its own weights on first load
+  if has_code "$METHODS_A_FF" FF-DA3; then PW_BOOT_ENVS="ff da3"; else PW_BOOT_ENVS="ff"; fi
 fi
 
 RUN="${RUN_DIR:-$PW_HOME/run}"
@@ -99,7 +145,7 @@ say() { printf '[%s +%dm] %s\n' "$(date -u +%H:%M:%S)" "$(( ($(date +%s) - T_STA
 usage_error() { echo "ERROR: $*" >&2; exit 2; }
 
 # ------------------------------------------------------------------ settings check (also in dry)
-case "$STAGE" in dry|smoke|install|one|batch) ;; *) usage_error "STAGE must be dry|smoke|install|one|batch (got '${STAGE}')" ;; esac
+case "$STAGE" in dry|smoke|install|one|batch|compare) ;; *) usage_error "STAGE must be dry|smoke|install|one|batch|compare (got '${STAGE}')" ;; esac
 case "$DATASET" in DL3DV/DL3DV-Benchmark|DL3DV/DL3DV-10K-Sample) ;; *) usage_error "DATASET '$DATASET' is not an allowed public dataset" ;; esac
 case "$SELFTEST" in full|quick|none) ;; *) usage_error "SELFTEST must be full|quick|none" ;; esac
 IFS=',' read -r -a SCENE_LIST <<< "$SCENES"
@@ -107,7 +153,8 @@ for h in "${SCENE_LIST[@]}"; do
   [[ "$h" =~ ^[0-9a-f]{64}$ ]] || usage_error "SCENES: '$h' is not a 64-hex DL3DV scene hash"
 done
 [ "$DIAG_ONLY" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # DIAG_ONLY: one scene
-if [ "$STAGE" = one ] || [ "$STAGE" = batch ]; then
+[ "$COMPARE_PLAN" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # compare: one scene
+if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = compare ]; then
   [ "${#SCENE_LIST[@]}" -ge 1 ] || usage_error "STAGE=$STAGE needs SCENES"
   [ "$STAGE" = one ] && SCENE_LIST=("${SCENE_LIST[0]}")
 fi
@@ -120,6 +167,16 @@ awk -v a="$SPENT_USD" -v c="$BUDGET_CAP_USD" 'BEGIN{exit !(a>=c)}' && usage_erro
 [[ "$FRAMES" =~ ^[0-9]+(,[0-9]+)*$ ]] || usage_error "FRAMES must look like 60,120"
 [[ "$DURATIONS" =~ ^(15|30|60)(,(15|30|60))*$ ]] || usage_error "DURATIONS must use 15, 30, 60"
 [[ "$METHODS" =~ ^[A-Z0-9-]+(,[A-Z0-9-]+)*$ ]] || usage_error "METHODS must be a comma list of codes"
+has_code "$METHODS" FF-AS && [ "$PHASE2" != 1 ] && usage_error "METHODS has FF-AS: set PHASE2=1 (AnySplat env)"
+if has_code "$METHODS" X-REF; then
+  IFS=',' read -r -a _ml <<< "$METHODS"; _xi=-1
+  for _i in "${!_ml[@]}"; do [ "${_ml[$_i]}" = X-REF ] && _xi=$_i; done
+  IFS=',' read -r -a _src <<< "$REFINE_FROM"
+  for _s in "${_src[@]}"; do
+    _si=-1; for _i in "${!_ml[@]}"; do [ "${_ml[$_i]}" = "$_s" ] && _si=$_i; done
+    [ "$_si" -ge 0 ] && [ "$_si" -lt "$_xi" ] || usage_error "METHODS: X-REF needs its source $_s listed before it"
+  done
+fi
 if [ "$STAGE" != dry ] && [ "$NO_UPLOAD" != 1 ]; then
   [[ "$OUT_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage_error "OUT_REPO (private dataset repo OWNER/NAME) is required"
   [ -n "${HF_TOKEN:-}" ] || usage_error "HF_TOKEN is not set (pass it as a job secret)"
@@ -134,6 +191,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "price=$PRICE_PER_H USD/h spent_before=$SPENT_USD alert=$BUDGET_ALERT_USD cap=$BUDGET_CAP_USD deadline_min=$DEADLINE_MIN"
   echo "out_repo=${OUT_REPO:-none} pw_home=$PW_HOME bundle=$BUNDLE data_mount=${DATA_MOUNT:-none}"
   echo "diag_only=$DIAG_ONLY boot_envs=$PW_BOOT_ENVS boot_args=${BOOT_ARGS[*]}"
+  echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -153,7 +211,7 @@ write_status() {  # $1 = state
  "billing": "Hugging Face Jobs: per minute while the job runs (estimate from wall time inside the container; image pull and queue not counted)"}
 EOF
   cat > "$RUN/status.json" <<EOF
-{"stage": "$STAGE", "tag": "$RUN_TAG", "state": "$1", "failed_step": "${FAILED}", "steps": $STEP_N, "elapsed_s": $(elapsed_s),
+{"stage": "$STAGE", "tag": "$RUN_TAG", "state": "$1", "failed_step": "${FAILED}", "soft_failed": "${SOFT_FAILED}", "steps": $STEP_N, "elapsed_s": $(elapsed_s),
  "job_usd_est": $cost, "total_usd_est": $total, "budget_alert": $alert}
 EOF
   [ "$alert" = true ] && say "BUDGET ALERT: estimated total ${total} USD >= ${BUDGET_ALERT_USD} USD (tell the user)"
@@ -185,6 +243,20 @@ run_step() {
   echo "$name,$st,$(( $(date +%s) - t0 )),ok" >> "$RUN/timings.csv"
   say "ok    $name ($(( $(date +%s) - t0 )) s)"
   return 0
+}
+
+# soft_step NAME CMD... : like run_step, but a failure is recorded in SOFT_FAILED and does NOT stop later steps
+# (T-017: the A and B paths of STAGE=compare, the AnySplat install of one/batch). Still skipped after a hard failure.
+soft_step() {
+  local before="$FAILED" rc
+  run_step "$@"; rc=$?
+  if [ -z "$before" ] && [ -n "$FAILED" ]; then
+    SOFT_FAILED="${SOFT_FAILED:+$SOFT_FAILED,}$FAILED"; FAILED=""
+  fi
+  return $rc
+}
+skip_step() {  # NAME WHY : record a step that is not run (its prerequisite failed)
+  STEP_N=$((STEP_N + 1)); echo "$1,,0,skipped" >> "$RUN/timings.csv"; say "skip  $1 ($2)"
 }
 
 HUBPY="$PW_HOME/venvs/hub/bin/python"
@@ -242,6 +314,12 @@ s_bootstrap() {
   bash "$PW_REPO/recon/eval/server/bootstrap.sh" "${BOOT_ARGS[@]}"
   cp "$PW_DATA/bootstrap.log" "$LOGS/" 2>/dev/null || true   # _env/ goes straight to $PW_REPORTS/_env (exported above)
 }
+s_bootstrap_as() {  # T-017: AnySplat env (python 3.10, torch 2.2 cu121, pytorch3d + torch_scatter source builds) + its weights
+  export PW_VENVS="$PW_HOME/venvs" PW_EXT="$PW_HOME/ext"
+  bash "$PW_REPO/recon/eval/server/bootstrap.sh" "${BOOT_ARGS[@]}" --phase2
+  cp "$PW_DATA/bootstrap.log" "$LOGS/bootstrap_as_full.log" 2>/dev/null || true
+  HF_HOME="$PW_HOME/hf" "$HUBPY" -c "from huggingface_hub import snapshot_download as s; print(s('lhjiang/anysplat'))"
+}
 s_selftest() {
   export PW_VENVS="$PW_HOME/venvs" PW_EXT="$PW_HOME/ext"
   if [ "$SELFTEST" = quick ]; then bash "$PW_REPO/recon/eval/server/selftest_gpu.sh" --quick
@@ -277,19 +355,30 @@ print("\n".join(bad) or "guard ok: only zz-misc open-data sessions")
 sys.exit(3 if bad else 0)
 PY
 }
-s_eval() {  # $@ = session folders
+s_eval() {  # $1 = methods (comma list), $2.. = session folders
+  local methods="$1"; shift
   local extra=(--ref "$REF" --skip-existing)
   [ "$RUN_SFM" = 1 ] && extra+=(--run-sfm)
+  has_code "$methods" X-REF && extra+=(--refine-from "$REFINE_FROM" --refine-steps "$REFINE_STEPS" --refine-init "$REFINE_INIT")
   cd "$PW_REPO" && export PYTHONPATH="$PW_REPO" PW_VENVS="$PW_HOME/venvs" PATCHWORK_VENVS="$PW_HOME/venvs" \
-    PATCHWORK_PY_FF="$PW_HOME/venvs/ff/bin/python" PATCHWORK_PY_DA3="$PW_HOME/venvs/da3/bin/python" HF_HOME="$PW_HOME/hf"
+    PATCHWORK_PY_FF="$PW_HOME/venvs/ff/bin/python" PATCHWORK_PY_DA3="$PW_HOME/venvs/da3/bin/python" HF_HOME="$PW_HOME/hf" \
+    PATCHWORK_PY_ANYSPLAT="$PW_HOME/venvs/anysplat/bin/python" ANYSPLAT_ROOT="$PW_HOME/ext/AnySplat"
+  # T-017: per-frame points for the X-REF lowop init (written by the point-map wrappers outside the timed stages)
+  if [[ "$REFINE_INIT" == *lowop* ]]; then export PW_FRAME_POINTS_MAX="$FRAME_POINTS_MAX"; fi
   local rc=0 s
   for s in "$@"; do
-    "$FFPY" -m recon.eval run --sessions "$s" --out "$PW_REPORTS" --methods "$METHODS" --durations "$DURATIONS" "${extra[@]}" || rc=1
+    "$FFPY" -m recon.eval run --sessions "$s" --out "$PW_REPORTS" --methods "$methods" --durations "$DURATIONS" "${extra[@]}" || rc=1
   done
   return $rc
 }
 s_report() {
   cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$FFPY" -m recon.eval report --results "$PW_REPORTS" --out "$PW_REPORTS/report.html" --duration 30
+}
+s_compare_report() {  # T-017: tables without the heavy viewer + the compare page + a 3D page with a few chosen splats
+  cd "$PW_REPO" && export PYTHONPATH="$PW_REPO"
+  "$FFPY" -m recon.eval report --results "$PW_REPORTS" --out "$PW_REPORTS/report.html" --duration 30 --no-viewer
+  "$FFPY" -m tools.open_data.compare_page --results "$PW_REPORTS" --out "$PW_REPORTS/compare.html" --duration 30 \
+    --report3d "$PW_REPORTS/report_3d.html"
 }
 
 over_budget_or_time() {  # 0 = stop before the next scene
@@ -306,14 +395,25 @@ over_budget_or_time() {  # 0 = stop before the next scene
 
 finish() {
   local state="ok"
+  [ -n "$SOFT_FAILED" ] && state="partial:$SOFT_FAILED"
   [ -n "$FAILED" ] && state="failed:$FAILED"
   [ -n "${STOPPED:-}" ] && [ -z "$FAILED" ] && state="stopped:$STOPPED"
   do_upload "$state"
   say "done: $state, ~$(job_cost) USD this job (estimate)"
   [ -n "${STOPPED_FIRST:-}" ] && return 3   # nothing was run: not a success
-  [ -z "$FAILED" ]
+  [ -n "$FAILED" ] && return 1
+  [ -n "$SOFT_FAILED" ] && return 4          # T-017: some independent part failed, the rest is uploaded
+  return 0
 }
 trap 'FAILED="${FAILED:-signal}"; finish; exit 1' INT TERM
+finish_exit() { finish; exit $?; }
+
+# T-017 test seam: tests replace step functions (s_bootstrap, s_eval, ...) with stubs to check the step order and the
+# independence of the A / B paths without a GPU. Only honoured with NO_UPLOAD=1 (never in a real job that uploads).
+if [ -n "${PW_TEST_STUBS:-}" ] && [ "$NO_UPLOAD" = 1 ]; then
+  # shellcheck source=/dev/null
+  source "$PW_TEST_STUBS"
+fi
 
 # ------------------------------------------------------------------ plan
 # T-016b order: env, unpack, base, [torch_smoke], first scene fetch/convert/guard (CPU), bootstrap, selftest,
@@ -329,10 +429,11 @@ case "$STAGE" in
     fi ;;
 esac
 SCENE_RUN=0
-if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || { [ "$STAGE" = dry ] && [ "${#SCENE_LIST[@]}" -ge 1 ]; }; then SCENE_RUN=1; fi
+if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${#SCENE_LIST[@]}" -ge 1 ]; }; then SCENE_RUN=1; fi
 SEQ=1
 NF=$(awk -F, '{print NF}' <<< "$FRAMES")
 PER_SCENE_USD=1.0
+[ "$COMPARE_PLAN" = 1 ] && PER_SCENE_USD="${COMPARE_EST_USD:-3.0}"   # T-017: A + B on one scene (see 실행안내 T-017)
 scene_sessions() {  # $1 = first seq -> session folders in SESSIONS[]
   SESSIONS=()
   local k
@@ -352,9 +453,44 @@ if [ "$SCENE_RUN" = 1 ]; then
     PREP0_S=$(( $(date +%s) - T_SCENE0 ))   # the first scene's cost estimate leaves the install out
   fi
 fi
-if [ -z "${STOPPED_FIRST:-}" ] && { [ "$STAGE" = install ] || [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = dry ]; }; then
+if [ -z "${STOPPED_FIRST:-}" ] && { [ "$STAGE" = install ] || [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = dry ] || [ "$STAGE" = compare ]; }; then
   run_step bootstrap s_bootstrap
   [ "$SELFTEST" != none ] && run_step selftest s_selftest
+  # T-017: AnySplat env as its own (soft) step in one/batch/install; compare installs it later, after A is uploaded
+  if [ "$PHASE2" = 1 ] && [ "$COMPARE_PLAN" != 1 ]; then
+    if ! soft_step bootstrap_as s_bootstrap_as && [ -z "$FAILED" ] && [ "$STAGE" != dry ]; then
+      METHODS="$(awk -v RS=',' 'NF && $1 != "FF-AS" {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$METHODS" | tr -d '\n')"
+      say "AnySplat env failed: FF-AS dropped, methods now $METHODS"
+    fi
+  fi
+fi
+# ------------------------------------------------------------------ T-017 compare: one scene, A then B, independent
+if [ "$COMPARE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
+  h="${SCENE_LIST[0]}"; short="${h:0:8}"
+  scene_sessions "$SEQ"
+  SESSIONS=("${SESSIONS[0]}")   # one session (first FRAMES value)
+  if soft_step "eval_ff_$short" s_eval "$METHODS_A_FF" "${SESSIONS[@]}"; then
+    soft_step "eval_refine_$short" s_eval X-REF "${SESSIONS[@]}"
+  else
+    [ -z "$FAILED" ] && skip_step "eval_refine_$short" "eval_ff_$short failed"
+  fi
+  soft_step "report_a_$short" s_compare_report
+  [ "$STAGE" != dry ] && do_upload "running:after_A"
+  if [ "$PHASE2" = 1 ]; then
+    if [ "$STAGE" != dry ] && [ "$DEADLINE_MIN" -gt 0 ] && [ $(( $(elapsed_s) / 60 )) -ge "$DEADLINE_MIN" ]; then
+      STOPPED="deadline_before_B"; say "STOP: DEADLINE_MIN=$DEADLINE_MIN reached before the AnySplat install (A is uploaded)"
+    elif over_budget_or_time "${B_EST_USD:-1.2}"; then
+      STOPPED="budget_before_B"
+    else
+      if soft_step bootstrap_as s_bootstrap_as; then
+        soft_step "eval_as_$short" s_eval FF-AS "${SESSIONS[@]}"
+      else
+        [ -z "$FAILED" ] && skip_step "eval_as_$short" "bootstrap_as failed"
+      fi
+      soft_step "report_$short" s_compare_report
+    fi
+  fi
+  finish_exit
 fi
 if [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
   for i in "${!SCENE_LIST[@]}"; do
@@ -367,7 +503,7 @@ if [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
       t_scene=$(( $(date +%s) - ${PREP0_S:-0} ))
     fi
     scene_sessions "$SEQ"
-    run_step "eval_$short" s_eval "${SESSIONS[@]}" && run_step "report_$short" s_report
+    run_step "eval_$short" s_eval "$METHODS" "${SESSIONS[@]}" && run_step "report_$short" s_report
     SEQ=$((SEQ + NF))
     [ -n "$FAILED" ] && break
     [ "$STAGE" != dry ] && PER_SCENE_USD=$(awk -v s="$(( $(date +%s) - t_scene ))" -v p="$PRICE_PER_H" 'BEGIN{printf "%.2f", s*p/3600}')

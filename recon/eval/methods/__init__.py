@@ -14,6 +14,7 @@ SPECS: dict[str, MethodSpec] = {
     anysplat.SPEC.code: anysplat.SPEC,
     gsplat_train.SPEC_B1.code: gsplat_train.SPEC_B1,
     gsplat_train.SPEC_B2.code: gsplat_train.SPEC_B2,
+    gsplat_train.SPEC_XREF.code: gsplat_train.SPEC_XREF,  # T-017 exploratory (FF + short gsplat), not a p0_eval method
 }
 SYNTHETIC = {code: spec_for(code) for code in LEVELS}
 
@@ -21,6 +22,7 @@ SYNTHETIC = {code: spec_for(code) for code in LEVELS}
 PHASE1 = ["FF-MA", "FF-DA3", "FF-VG", "FF-PI3"]
 PHASE2 = ["FF-AS"]
 BASELINES = ["B2", "B1"]
+EXPLORE = ["X-REF"]
 
 
 def all_specs() -> dict[str, MethodSpec]:
@@ -43,6 +45,6 @@ def make(code: str, **kw):
         return pi3.Pi3Method(kw.get("weights"))
     if code == "FF-AS":
         return anysplat.AnySplatMethod(kw.get("weights"))
-    if code in ("B1", "B2"):
+    if code in ("B1", "B2", "X-REF"):
         return gsplat_train.GsplatTrainer(code, kw.get("init_dir"), kw.get("sfm_dir"), kw.get("steps"))
     raise KeyError(f"unknown method {code}; known: {sorted(all_specs())}")

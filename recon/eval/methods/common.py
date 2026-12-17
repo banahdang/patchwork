@@ -255,7 +255,7 @@ def output_from_pointmaps(
     extra: Optional[dict] = None,
     model_input=None,  # T-016b: the tensor/array that actually went into the model for the FIRST frame (preview only)
 ) -> MethodOutput:
-    pts, cols, depth, focal, dist = [], [], [], [], []
+    pts, cols, depth, focal, dist, fidx = [], [], [], [], [], []
     for i, p in enumerate(prepped):
         m = mask[i]
         P = world_pts[i][m]
@@ -267,6 +267,7 @@ def output_from_pointmaps(
         depth.append(pc[:, 2])
         focal.append(np.full(len(P), 0.5 * (k_model[i]["fx"] + k_model[i]["fy"])))
         dist.append(np.linalg.norm(P - c2w_gl[i][:3, 3], axis=1))
+        fidx.append(np.full(len(P), i, np.int32))
     P = np.concatenate(pts)
     keep = np.concatenate(depth) > 0
     args = (P[keep], np.concatenate(cols)[keep], np.concatenate(depth)[keep], np.concatenate(focal)[keep], np.concatenate(dist)[keep])
@@ -299,6 +300,11 @@ def output_from_pointmaps(
             C = prepped[f].array[m] if prepped[f].array.shape[:2] == m.shape else np.zeros((len(P), 3))
             step = max(1, len(P) // DIAG_OWN_POINTS_MAX)
             o.diag_points[int(prepped[f].frame_id)] = (P[::step].astype(np.float32), (np.clip(C[::step], 0, 1) * 255).round().astype(np.uint8))
+        fp_max = frame_points_max()
+        if fp_max > 0:
+            o.frame_points = frame_points(args, np.concatenate(fidx)[keep], [int(q.frame_id) for q in prepped], fp_max)
+            diag["frame_points"] = {"n": int(len(o.frame_points["points"])), "max": fp_max,
+                                    "note": "T-017: per-frame points before the voxel merge (X-REF lowop init), not scored"}
         if alt:
             ga, ainfo = points_to_gaussians(*args, rule=alt)
             o.alt_gaussians[alt] = ga
@@ -306,6 +312,30 @@ def output_from_pointmaps(
 
     out.deferred.append(later)
     return out
+
+
+def frame_points_max() -> int:
+    """T-017: PW_FRAME_POINTS_MAX (default 0 = off) = most per-frame points kept in frame_points.npz over all frames."""
+    v = os.environ.get("PW_FRAME_POINTS_MAX", "0").strip() or "0"
+    if not v.isdigit():
+        raise ValueError(f"PW_FRAME_POINTS_MAX must be a whole number, got {v!r}")
+    return int(v)
+
+
+def frame_points(args, frame_index: np.ndarray, frame_ids: Sequence[int], max_total: int) -> dict:
+    """Per-frame points (confidence-filtered, in front of the camera) with their pixel footprint radius depth/focal,
+    no voxel merge. Each frame keeps every k-th point with one k for all frames (deterministic) so the total stays
+    <= max_total. ``args`` = (points, colours [0,1], depth, focal, cam_dist) as handed to points_to_gaussians."""
+    P, C, D, Fo, _ = args
+    n = len(P)
+    k = max(1, int(np.ceil(n / max(int(max_total), 1))))
+    sel = np.zeros(n, bool)
+    for f in np.unique(frame_index):
+        idx = np.flatnonzero(frame_index == f)
+        sel[idx[::k]] = True
+    return {"points": P[sel].astype(np.float32), "colors": (np.clip(C[sel], 0, 1) * 255).round().astype(np.uint8),
+            "radius": (D[sel] / Fo[sel]).astype(np.float32), "frame": np.asarray(frame_ids, np.int64)[frame_index[sel]],
+            "stride": np.array([k])}
 
 
 def confidence_mask(conf: np.ndarray, percentile: Optional[float] = None, threshold: Optional[float] = None) -> np.ndarray:

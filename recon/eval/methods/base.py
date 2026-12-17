@@ -68,6 +68,9 @@ class MethodOutput:
     # {frame_id: (points float32 (n,3), colours uint8 (n,3))} (saved as diag_points.npz, never uploaded)
     diag_images: dict = field(default_factory=dict, repr=False)
     diag_points: dict = field(default_factory=dict, repr=False)
+    # T-017: per-frame points before the voxel merge (X-REF init "lowop"), {"points","colors","radius","frame","stride"};
+    # saved as frame_points.npz (never uploaded: hf_upload drops *.npz except cameras.npz), only when PW_FRAME_POINTS_MAX > 0
+    frame_points: dict = field(default_factory=dict, repr=False)
 
     def finalize(self) -> None:
         while self.deferred:
@@ -86,6 +89,8 @@ class MethodOutput:
         if self.diag_points:
             np.savez_compressed(out / "diag_points.npz", **{f"p_{f}": p for f, (p, _) in self.diag_points.items()},
                                 **{f"c_{f}": c for f, (_, c) in self.diag_points.items()})
+        if self.frame_points:
+            np.savez(out / "frame_points.npz", **self.frame_points)
         (out / "extra.json").write_text(json.dumps(self.extra, indent=1, default=str), encoding="utf-8")
         return {"n_gaussians": len(self.gaussians), **{f"n_gaussians_alt_{k}": len(g) for k, g in self.alt_gaussians.items()}}
 
