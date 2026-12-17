@@ -33,14 +33,34 @@ def model_patterns(h: str) -> list[str]:
     return [f"{h}/{sp}/{f}" for _, sp, _, _ in dc.LAYOUTS for f in dc.MODEL_FILES]
 
 
+def _get(dl, repo: str, path: str, dest: Path, token, tries: int = 2):
+    """One named file, with retries on transient errors (404 = not there: raise at once)."""
+    last = None
+    for k in range(tries):
+        try:
+            return dl(repo, path, repo_type="dataset", local_dir=dest, token=token)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if "404" in str(exc) or type(exc).__name__ in ("EntryNotFoundError", "GatedRepoError", "RepositoryNotFoundError"):
+                raise
+            time.sleep(2 * (k + 1))
+    raise last
+
+
 def fetch(repo: str, h: str, dest: Path, counts: list[int], image_dirs: list[str], token=None) -> dict:
-    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub import hf_hub_download
 
     if repo not in ALLOWED_REPOS:
         raise SystemExit(f"refused: {repo} is not an allowed public dataset {ALLOWED_REPOS}")
     t0 = time.time()
     dest = Path(dest)
-    snapshot_download(repo, repo_type="dataset", allow_patterns=model_patterns(h), local_dir=dest, token=token)
+    # Never list the repo: DL3DV-Benchmark is >1 TB and the recursive tree API stalls / returns HTTP 500
+    # (job of 2026-12-17). Ask for each known file by name; a layout that is absent just 404s.
+    for pat in model_patterns(h):
+        try:
+            _get(hf_hub_download, repo, pat, dest, token)
+        except Exception:  # noqa: BLE001 - this layout is not in the scene
+            pass
     scene = dest / h
     m = dc.load_model(scene)
     idx = dc.selection_union(len(m.names), counts)
@@ -56,7 +76,9 @@ def fetch(repo: str, h: str, dest: Path, counts: list[int], image_dirs: list[str
         if not dc.size_matches(wh, m.camera, dc.dir_factor(rel)):
             tried.append(f"{rel}: {wh[0]}x{wh[1]} != camera {m.camera.width}x{m.camera.height}/{dc.dir_factor(rel)}")
             continue
-        snapshot_download(repo, repo_type="dataset", allow_patterns=[f"{h}/{rel}/{n}" for n in names], local_dir=dest, token=token)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(lambda n: _get(hf_hub_download, repo, f"{h}/{rel}/{n}", dest, token, tries=4), names))
         nbytes = sum((scene / rel / n).stat().st_size for n in names)
         info = {"repo": repo, "scene": h, "layout": m.layout, "camera": [m.camera.model, m.camera.width, m.camera.height],
                 "image_dir": rel, "n_registered": len(m.names), "n_frames": len(names), "bytes": nbytes, "tried": tried,
