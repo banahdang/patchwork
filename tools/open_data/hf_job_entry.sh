@@ -229,7 +229,7 @@ s_fetch() {  # $1 = hash
   fi
   local extra=()
   [ -n "$IMAGE_DIRS" ] && extra=(--image-dirs "$IMAGE_DIRS")
-  cd "$PW_REPO" && "$HUBPY" -m tools.open_data.fetch_dl3dv --repo "$DATASET" --scene "$1" --dest "$RUN/data" --frames "$FRAMES" "${extra[@]}" \
+  cd "$PW_REPO" && timeout "${FETCH_TIMEOUT_S:-900}" "$HUBPY" -m tools.open_data.fetch_dl3dv --repo "$DATASET" --scene "$1" --dest "$RUN/data" --frames "$FRAMES" "${extra[@]}" \
     || { echo "HINT: GatedRepoError / 403 = the HF account behind HF_TOKEN has not accepted the DL3DV terms (https://huggingface.co/datasets/$DATASET)"; return 1; }
 }
 s_convert() {  # $1 = hash, $2 = first seq
