@@ -29,7 +29,8 @@ def test_default_passes_no_heldout_pose(tmp_path):
     p = _entry({"STAGE": "compare", "SCENES": H1, "PHASE2": "0", "REFINE_STEPS": "1000", "REFINE_INIT": "lowop"}, tmp_path, STUBS_REAL_EVAL)
     assert p.returncode == 0, (p.stdout, p.stderr)
     runs = _args(tmp_path)
-    assert len(runs) == 2 and all("--heldout-pose" not in r for r in runs)
+    # T-019: "--heldout-pose-primary ref_sim3" is always passed now; the T-018 diagnostics option itself stays off
+    assert len(runs) == 2 and all("--heldout-pose " not in r and "--heldout-pose-primary ref_sim3" in r for r in runs)
     assert "heldout_pose=interp" in (tmp_path / "home" / "run" / "plan.txt").read_text()
 
 

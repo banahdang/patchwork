@@ -6,7 +6,8 @@ measurement: frames are rendered with the CPU splatter from a known Gaussian sce
 Layout written under ``root``::
 
     export/zz-misc/<session_id>/          contract 1.2.x session (blurred-export shape, raw/ = manifest only)
-        derived/sfm_synthetic_1.0.0/      "reference SfM": true poses in an arbitrary Sim3 world (+ sparse points)
+        derived/sfm_synthetic_1.0.0/      "reference SfM": true poses in an arbitrary Sim3 world (+ sparse points), held-out left out
+        derived/sfm_eval_synthetic-1.0.0/ T-019 evaluation-only reference with the held-out frames (same world; eval_reference=True)
     gt_lidar/zz-misc/clip/synthetic_r500_enu.las + meta.json   (T-004 layout, ENU z-up)
     truth/<session_id>.npz                scene Gaussians (ENU), true poses (session y-up world), intrinsics
 """
@@ -139,7 +140,7 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def build(root: Path, duration_s: float = 30.0, fps: float = 4.0, seed: int = 7) -> dict:
+def build(root: Path, duration_s: float = 30.0, fps: float = 4.0, seed: int = 7, eval_reference: bool = True) -> dict:
     root = Path(root)
     sess = root / "export" / "zz-misc" / SESSION_ID
     if sess.exists():
@@ -216,6 +217,18 @@ def build(root: Path, duration_s: float = 30.0, fps: float = 4.0, seed: int = 7)
         "world_frame": {"gravity_aligned": False, "scale": "arbitrary"}, "pose_convention_id": cv.CONVENTION_ID,
         "notes": "Synthetic reference: true poses under a known Sim3 (scale 0.4). Not an SfM run."}, indent=2))
     (d / "intrinsics.json").write_text(json.dumps({"model": "pinhole", "width": W, "height": H, **K, "source": {"type": "calibration"}}))
+    if eval_reference:
+        # T-019: stand-in for the evaluation-only held-out registration (recon.eval.sfm.register_heldout_for_eval): the same
+        # reference world, input poses unchanged, held-out frames added. Loaded as sess.sfm_eval, never as a method input.
+        from recon.eval.session import EVAL_SFM_PURPOSE
+
+        de = sess / "derived" / "sfm_eval_synthetic-1.0.0"
+        write_poses_csv(de / "poses.csv", list(range(n)), t, Tsfm)
+        (de / "sfm_meta.json").write_text(json.dumps({
+            "tool": "eval", "tool_version": "synthetic-1.0.0", "purpose": EVAL_SFM_PURPOSE, "created_utc": "2026-12-08T09:00:00Z",
+            "frames_input": n, "frames_registered": n, "world_frame": {"gravity_aligned": False, "scale": "arbitrary"},
+            "pose_convention_id": cv.CONVENTION_ID, "base_ref": d.name, "fixed_input_model": True,
+            "notes": "Synthetic evaluation-only reference: true poses of every frame under the reference Sim3 (held-out included)."}, indent=2))
     # GT LiDAR (ENU, T-004 layout)
     gtd = root / "gt_lidar" / "zz-misc"
     (gtd / "clip").mkdir(parents=True, exist_ok=True)

@@ -52,7 +52,9 @@ SHIFT_SAMPLE = 20000
 FIG_FRAMES = 3
 FIG_PANEL_W = 320
 HELDOUT_POSE_PARAMS = {
-    "modes": HELDOUT_POSE_MODES, "primary": "interp (p0_eval 5.4-1, unchanged)",
+    "modes": HELDOUT_POSE_MODES,
+    "primary": "not set here: the scored placement is appearance.heldout_pose_primary (T-019 default ref_sim3); this block "
+               "re-renders every variant for comparison and never changes the scored values",
     "ref_sim3": "reference pose of k through the inverse of the pose-metric Sim3 (estimate -> reference, Umeyama on INPUT "
                 "camera centres only); intrinsics as interp; = p0_eval 5.4-4(c) SA8",
     "ttpo": "heldout.ttpo from the interp pose on the full frame (SA1a, leaky)", "reg2d": REG2D,

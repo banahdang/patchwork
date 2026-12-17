@@ -8,7 +8,7 @@
 #   install  bootstrap.sh (envs ff + da3, 4 phase-1 models, weights) + GPU self test (SELFTEST=full|quick|none)
 #   one      first scene of SCENES: fetch -> convert -> guard, THEN install, then harness -> report -> upload
 #   batch    as one for the first scene, then every further scene (upload after each; stops at DEADLINE_MIN / BUDGET_CAP_USD)
-#   compare  T-017: ONE scene, ONE session (first FRAMES value, 30 s): [FF-MA direct fusion] + A [X-REF sweep
+#   compare  T-017: ONE scene, ONE session (first FRAMES value, 30 s): [COMPARE_FF direct fusion] + A [X-REF sweep
 #            REFINE_FROM x REFINE_STEPS x REFINE_INIT, exploratory] + B [FF-AS AnySplat, PHASE2 env]. A and B are
 #            independent: A is reported and uploaded before the AnySplat install starts; a failed B leaves A in place
 #            (state partial:<steps>, exit 4). Pages: report.html (no viewer), compare.html, report_3d.html (few splats).
@@ -34,6 +34,18 @@
 #   HELDOUT_POSE=interp   held-out pose DIAGNOSTICS (comma list of interp|ref_sim3|ttpo, or all). The scored held-out pose
 #                         stays interp (p0_eval 5.4-1); ref_sim3 / ttpo only add appearance.heldout_pose_diag columns,
 #                         heldout_pose_diag.csv and diag/heldout_pose_<id>.jpg per run.
+#
+# T-019 settings:
+#   SAMPLING=uniform      uniform = frames spread over the whole video (T-013) | contig = CONSECUTIVE frames at the P0 capture
+#                         rate (2 fps; step = nearest integer to the DL3DV frame rate / 2, actual rate recorded in
+#                         capture.video.extraction.fps and fetch.json). contig sessions are 20240102_open_<seq> (uniform:
+#                         20240101_open_<seq>), so the two never collide.
+#   SEGMENT_START=0.25    contig: start of the segment as a fraction 0..1 of the video (moved earlier if it would run past the end)
+#   HELDOUT_PRIMARY=ref_sim3   placement of the held-out camera for the PRIMARY appearance values: ref_sim3 (default, user
+#                         decision 2026-12-17: reference pose through the input-frame Sim3) | interp (old primary). The other
+#                         placement is always reported beside it (appearance.interp_* / ref_sim3_*).
+#   COMPARE_FF=FF-MA      compare: direct-fusion runs of the A path (comma list of FF-* codes, no FF-AS); the REFINE_FROM
+#                         sources are always added. T-019 comparison: COMPARE_FF=FF-MA,FF-PI3,FF-DA3,FF-VG.
 #
 # Settings (environment):
 #   OUT_REPO      private HF dataset repo for results (required unless dry / NO_UPLOAD=1); HF_TOKEN as a job secret
@@ -84,6 +96,10 @@ REFINE_STEPS="${REFINE_STEPS:-300,1000,3000}"
 REFINE_INIT="${REFINE_INIT:-fused}"
 HELDOUT_POSE="${HELDOUT_POSE:-interp}"
 FRAME_POINTS_MAX="${FRAME_POINTS_MAX:-3000000}"
+SAMPLING="${SAMPLING:-uniform}"
+SEGMENT_START="${SEGMENT_START:-0.25}"
+HELDOUT_PRIMARY="${HELDOUT_PRIMARY:-ref_sim3}"
+COMPARE_FF="${COMPARE_FF:-FF-MA}"
 if [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ]; }; then PHASE2="${PHASE2:-1}"; else PHASE2="${PHASE2:-0}"; fi
 SOFT_FAILED=""
 BOOT_ARGS=(--no-selftest)
@@ -110,6 +126,12 @@ done
 [[ "$HELDOUT_POSE" =~ ^(all|(interp|ref_sim3|ttpo)(,(interp|ref_sim3|ttpo))*)$ ]] || { echo "ERROR: HELDOUT_POSE must be a comma list of interp|ref_sim3|ttpo or all (got '$HELDOUT_POSE')" >&2; exit 2; }
 [[ "$REFINE_INIT" =~ ^(fused|lowop)(,(fused|lowop))*$ ]] || { echo "ERROR: REFINE_INIT must be fused, lowop or fused,lowop (got '$REFINE_INIT')" >&2; exit 2; }
 [[ "$FRAME_POINTS_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: FRAME_POINTS_MAX must be a whole number (got '$FRAME_POINTS_MAX')" >&2; exit 2; }
+case "$SAMPLING" in uniform|contig) ;; *) echo "ERROR: SAMPLING must be uniform or contig (got '$SAMPLING')" >&2; exit 2 ;; esac
+[[ "$SEGMENT_START" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]] || { echo "ERROR: SEGMENT_START must be a number in 0..1 (got '$SEGMENT_START')" >&2; exit 2; }
+case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY must be ref_sim3 or interp (got '$HELDOUT_PRIMARY')" >&2; exit 2 ;; esac
+[[ "$COMPARE_FF" =~ ^FF-[A-Z0-9]+(,FF-[A-Z0-9]+)*$ ]] || { echo "ERROR: COMPARE_FF must be a comma list of FF-* codes (got '$COMPARE_FF')" >&2; exit 2; }
+[[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
+if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
 dedup_csv() { awk -v RS=',' 'NF && !seen[$1]++ {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$1" | tr -d '\n'; }
 has_code() { [[ ",$1," == *",$2,"* ]]; }
 COMPARE_PLAN=0
@@ -117,7 +139,7 @@ COMPARE_PLAN=0
 [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ] && COMPARE_PLAN=1
 if [ "$COMPARE_PLAN" = 1 ]; then
   # one scene, one session, 30 s; A = FF-MA + REFINE_FROM sources, then X-REF; B = FF-AS
-  METHODS_A_FF="$(dedup_csv "FF-MA,$REFINE_FROM")"
+  METHODS_A_FF="$(dedup_csv "$COMPARE_FF,$REFINE_FROM")"
   METHODS="$METHODS_A_FF,X-REF"
   [ "$PHASE2" = 1 ] && METHODS="$METHODS,FF-AS"
   FRAMES="${FRAMES%%,*}"
@@ -199,7 +221,8 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "out_repo=${OUT_REPO:-none} pw_home=$PW_HOME bundle=$BUNDLE data_mount=${DATA_MOUNT:-none}"
   echo "diag_only=$DIAG_ONLY boot_envs=$PW_BOOT_ENVS boot_args=${BOOT_ARGS[*]}"
   echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
-  echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only; the scored held-out pose is interp, p0_eval 5.4-1)"
+  echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
+  echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -340,7 +363,8 @@ s_fetch() {  # $1 = hash
   fi
   local extra=()
   [ -n "$IMAGE_DIRS" ] && extra=(--image-dirs "$IMAGE_DIRS")
-  cd "$PW_REPO" && timeout "${FETCH_TIMEOUT_S:-900}" "$HUBPY" -m tools.open_data.fetch_dl3dv --repo "$DATASET" --scene "$1" --dest "$RUN/data" --frames "$FRAMES" "${extra[@]}" \
+  cd "$PW_REPO" && timeout "${FETCH_TIMEOUT_S:-900}" "$HUBPY" -m tools.open_data.fetch_dl3dv --repo "$DATASET" --scene "$1" --dest "$RUN/data" --frames "$FRAMES" \
+    --sampling "$SAMPLING" --segment-start "$SEGMENT_START" "${extra[@]}" \
     || { echo "HINT: GatedRepoError / 403 = the HF account behind HF_TOKEN has not accepted the DL3DV terms (https://huggingface.co/datasets/$DATASET)"; return 1; }
 }
 s_convert() {  # $1 = hash, $2 = first seq
@@ -351,7 +375,7 @@ s_convert() {  # $1 = hash, $2 = first seq
     args+=(--image-dir "$("$HUBPY" -c "import json,sys;print(json.load(open(sys.argv[1]))['image_dir'])" "$root/$1/fetch.json")")
   fi
   cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$HUBPY" -m tools.open_data.dl3dv_to_session --scene "$root/$1" --out "$PW_SESSIONS" --frames "$FRAMES" \
-    --long-side "$LONG_SIDE" --seq-start "$2" --dataset "$DATASET" "${args[@]}"
+    --long-side "$LONG_SIDE" --seq-start "$2" --dataset "$DATASET" --sampling "$SAMPLING" --segment-start "$SEGMENT_START" --date "$SESSION_DATE" "${args[@]}"
 }
 s_guard() {
   cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$HUBPY" - "$PW_SESSIONS" <<'PY'
@@ -368,6 +392,7 @@ s_eval() {  # $1 = methods (comma list), $2.. = session folders
   local extra=(--ref "$REF" --skip-existing)
   [ "$RUN_SFM" = 1 ] && extra+=(--run-sfm)
   [ "$HELDOUT_POSE" != interp ] && extra+=(--heldout-pose "$HELDOUT_POSE")
+  extra+=(--heldout-pose-primary "$HELDOUT_PRIMARY")
   has_code "$methods" X-REF && extra+=(--refine-from "$REFINE_FROM" --refine-steps "$REFINE_STEPS" --refine-init "$REFINE_INIT")
   cd "$PW_REPO" && export PYTHONPATH="$PW_REPO" PW_VENVS="$PW_HOME/venvs" PATCHWORK_VENVS="$PW_HOME/venvs" \
     PATCHWORK_PY_FF="$PW_HOME/venvs/ff/bin/python" PATCHWORK_PY_DA3="$PW_HOME/venvs/da3/bin/python" HF_HOME="$PW_HOME/hf" \
@@ -446,7 +471,7 @@ PER_SCENE_USD=1.0
 scene_sessions() {  # $1 = first seq -> session folders in SESSIONS[]
   SESSIONS=()
   local k
-  for k in $(seq 0 $((NF - 1))); do SESSIONS+=("$PW_SESSIONS/zz-misc/20240101_open_$(printf %03d $(($1 + k)))"); done
+  for k in $(seq 0 $((NF - 1))); do SESSIONS+=("$PW_SESSIONS/zz-misc/${SESSION_DATE}_open_$(printf %03d $(($1 + k)))"); done
 }
 prepare_scene() {  # $1 = hash, $2 = seq
   local short="${1:0:8}"

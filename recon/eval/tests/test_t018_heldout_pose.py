@@ -177,7 +177,9 @@ def test_diagnostics_leave_the_primary_score_alone(run):
         assert diag["appearance"][key] == base["appearance"][key]
     assert "heldout_pose_diag" not in base["appearance"]
     d = diag["appearance"]["heldout_pose_diag"]
-    assert d["interp"]["psnr_db"] == pytest.approx(base["appearance"]["psnr_db"])
+    # T-019: the primary score is now the ref_sim3 placement; the diagnostic interp value equals the secondary interp_psnr_db
+    assert d["interp"]["psnr_db"] == pytest.approx(base["appearance"]["interp_psnr_db"])
+    assert d["ref_sim3"]["psnr_db"] == pytest.approx(base["appearance"]["psnr_db"], abs=1e-6)
     assert d["ref_sim3"]["n"] == d["interp"]["n"] >= 1
     assert d["primary_unchanged"] is True and "ttpo" in " ".join(d["notes"])
     assert any(f.startswith("HELDOUT_POSE_DIAG ") for f in diag["flags"])

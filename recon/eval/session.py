@@ -18,6 +18,10 @@ import numpy as np
 from contracts import conventions as cv
 
 
+EVAL_SFM_PREFIX = "sfm_eval_"  # = recon.eval.sfm.EVAL_PREFIX (T-019)
+EVAL_SFM_PURPOSE = "evaluation_only_heldout_registration"
+
+
 class SessionError(ValueError):
     pass
 
@@ -74,6 +78,9 @@ class Session:
     gps: list[dict] = field(default_factory=list)
     sfm: dict[str, SfmRef] = field(default_factory=dict)
     validation: Optional[dict] = None
+    # T-019: evaluation-only registrations (derived/sfm_eval_*): held-out reference poses for the appearance placement.
+    # Kept apart from ``sfm`` so nothing that hands an SfM folder to a method (B1, B2, pose reference) can pick one up.
+    sfm_eval: dict[str, SfmRef] = field(default_factory=dict)
 
     @property
     def session_id(self) -> str:
@@ -185,6 +192,9 @@ def load_session(path: Path, validate: bool = True, check_raw_hash: bool = False
         for d in sorted(derived.iterdir()):
             if d.is_dir() and d.name.startswith("sfm_") and (d / "sfm_meta.json").is_file():
                 ref = load_sfm(d)
+                if d.name.startswith(EVAL_SFM_PREFIX) or ref.meta.get("purpose") == EVAL_SFM_PURPOSE:
+                    s.sfm_eval[d.name] = ref
+                    continue
                 s.sfm.setdefault(ref.tool, ref)
                 s.sfm[d.name] = ref
     return s

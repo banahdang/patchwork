@@ -41,8 +41,11 @@ def test_end_to_end(synth):
     assert r["schema"].startswith("p0-eval-result/") and r["status"] == "OK"
     assert (r["n_input"], r["n_heldout"]) == (26, 4)
     app = r["appearance"]
-    assert app["ttpo"] == "off" and app["heldout_leak"] is False and app["heldout_init"] == "neighbor_interp_mid"
+    # T-019: primary = ref_sim3 placement (synthetic evaluation-only reference holds the held-out poses), interp_* beside it
+    assert app["ttpo"] == "off" and app["heldout_leak"] is False and app["heldout_init"] == "ref_sim3_input_sim3"
+    assert app["heldout_pose_primary"] == "ref_sim3" and app["heldout_pose_status"] == "OK"
     assert app["psnr_db"] > 15 and 0 < app["ssim"] <= 1
+    assert app["interp_psnr_db"] is not None and app["psnr_db"] >= app["interp_psnr_db"] - 0.5
     assert r["pose"]["are_deg"] < 1.0 and r["pose"]["ate_pct"] < 1.0
     assert r["geometry"]["aligned"] and r["geometry"]["ground_med_m"] < 0.05
     assert r["sanity"]["input_view_psnr_db"] > run_all.INPUT_VIEW_SANITY_DB

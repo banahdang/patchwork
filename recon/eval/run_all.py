@@ -2,7 +2,8 @@
 
     python -m recon.eval run --sessions <export root or one session> --out <results root> \
         [--methods FF-MA,FF-DA3,FF-VG,FF-PI3] [--durations 15,30,60] [--gt-root <gt_lidar root>] \
-        [--ttpo off|full|split] [--heldout-pose interp|ref_sim3,ttpo] [--run-sfm] [--b1-init FF-VG]
+        [--ttpo off|full|split] [--heldout-pose interp|ref_sim3,ttpo] [--heldout-pose-primary ref_sim3|interp]
+        [--eval-register auto|off] [--run-sfm] [--b1-init FF-VG]
 
 Per session: validate (contracts) -> choose the pose reference (S: derived/sfm_*, A: device
 poses) -> optional reference SfM -> session alignment to ground-truth ENU (once) -> for each
@@ -88,6 +89,153 @@ def assert_sfm_clean(ref, split: splits.Split) -> None:
                                "rebuild it with --run-sfm in a new session copy or remove the folder")
 
 
+def assert_not_eval_sfm(ref) -> None:
+    """T-019: an evaluation-only registration (derived/sfm_eval_*, held-out frames registered) must never be a method,
+    B1 or B2 input. session.py keeps such folders out of ``sess.sfm``; this is the second lock at the hand-over point."""
+    from recon.eval.session import EVAL_SFM_PREFIX, EVAL_SFM_PURPOSE
+
+    if ref is not None and (Path(ref.folder).name.startswith(EVAL_SFM_PREFIX) or (ref.meta or {}).get("purpose") == EVAL_SFM_PURPOSE):
+        raise splits.LeakError(f"LEAK_EVAL_SFM_AS_INPUT: {Path(ref.folder).name} is an evaluation-only registration "
+                               "(held-out frames inside); it is never handed to a method")
+
+
+# ------------------------------------------------------------------ T-019: held-out placement (primary = ref_sim3)
+HELDOUT_PRIMARY_DEFAULT = "ref_sim3"
+HELDOUT_PRIMARY_CHOICES = ("ref_sim3", "interp")
+APPEARANCE_KEYS = ("psnr_db", "ssim", "lpips_alex", "hole_pct", "psnr_cc_db")
+HELDOUT_STATUS_NOTES = {
+    "OK": "every held-out frame placed at its reference pose through the input-frame Sim3",
+    "NO_REFERENCE": "no pose reference for this session: no Sim3, no reference placement",
+    "SIM3_DEGENERATE": "input-frame camera centres spread below the pose-metric minimum: the Sim3 is not determined",
+    "SIM3_FAILED": "Sim3 could not be fitted (fewer than 3 input frames with a reference pose, or a non-finite result)",
+    "HELDOUT_REF_MISSING": "some held-out frames have no reference pose (S path: the reference SfM leaves them out and the "
+                           "evaluation-only registration is missing or failed)",
+}
+HELDOUT_PLACEMENT_PARAMS = {
+    "primary_default": HELDOUT_PRIMARY_DEFAULT,
+    "ref_sim3": "reference c2w of held-out frame k through the inverse of a Sim3 (method -> reference, Umeyama on camera centres, "
+                "pose-metric min_spread) fitted on INPUT frames only; held-out frames never enter the fit (T-019 = p0_eval 5.4-4(c) SA8 promoted)",
+    "interp": "SLERP / linear midpoint of the method poses of k-1, k+1 (p0_eval 5.4-1), reported as interp_* (secondary)",
+    "intrinsics": "mean of the neighbours' method intrinsics, both placements",
+    "failure": "Sim3 degenerate / failed / no reference / held-out reference missing -> primary values empty + heldout_pose_status; "
+               "the protocol's failure handling (truncation imputation) decides the value used",
+}
+
+
+def placement_min_spread(ref_poses: Optional[dict], ref_points, metric_ref: bool, ids) -> float:
+    """Same min_spread rule as the pose metrics (degenerate baseline)."""
+    if metric_ref:
+        return 0.5
+    if ref_points is not None and len(ref_points) and ref_poses:
+        c = np.stack([ref_poses[f][:3, 3] for f in ids if f in ref_poses]) if any(f in ref_poses for f in ids) else None
+        if c is not None:
+            return 0.1 * float(np.median(np.linalg.norm(ref_points - c.mean(0), axis=1)))
+    return 0.0
+
+
+def placement_sim3(ids, T_est, ref_poses: Optional[dict], split: splits.Split, min_spread: float = 0.0):
+    """(alignment dict or None, status, info): Sim3 method -> reference fitted on INPUT frames only (T-019).
+    Held-out frames are removed explicitly, even when a method returns poses for them."""
+    held = set(int(h) for h in split.heldout_ids)
+    if not ref_poses:
+        return None, "NO_REFERENCE", {"n_frames": 0}
+    inputs = set(int(i) for i in split.input_ids)
+    use = [f for f in ids if int(f) in inputs and int(f) not in held and f in ref_poses]
+    info = {"frames": "input frames only (held-out excluded)", "n_frames": len(use), "frame_ids": [int(f) for f in use],
+            "min_spread": float(min_spread)}
+    if len(use) < 3:
+        return None, "SIM3_FAILED", info
+    Te = np.stack([T_est[list(ids).index(f)] for f in use])
+    Tr = np.stack([ref_poses[f] for f in use])
+    try:
+        al = pm.align(Te, Tr, "sim3", min_spread)
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return None, "SIM3_FAILED", info
+    d = al.as_dict()
+    res = np.linalg.norm(al.apply_points(Te[:, :3, 3]) - Tr[:, :3, 3], axis=1)
+    info.update({"scale": float(al.s), "degenerate": bool(al.degenerate), "centre_rmse": float(np.sqrt(np.mean(res ** 2)))})
+    if al.degenerate:
+        return None, "SIM3_DEGENERATE", info
+    if not (np.isfinite(al.s) and al.s > 0 and np.all(np.isfinite(al.R)) and np.all(np.isfinite(al.t))):
+        return None, "SIM3_FAILED", info
+    return d, "OK", info
+
+
+def appearance_record(primary: str, place_status: str, summ_i: dict, summ_r: Optional[dict], ref_source: Optional[str],
+                      sim3_info: dict, missing_ref: list, renderer: str) -> dict:
+    """appearance.* of one run: primary values (psnr_db ... psnr_cc_db) from the chosen placement, interp_* and ref_sim3_*
+    always beside them (T-019)."""
+    ok_r = place_status == "OK" and summ_r is not None
+    prim = (summ_r if ok_r else None) if primary == "ref_sim3" else summ_i
+    status = (place_status if not ok_r else "OK") if primary == "ref_sim3" else "OK"
+    app = {"heldout_pose_primary": primary, "heldout_pose_status": status, "heldout_pose_status_note": HELDOUT_STATUS_NOTES.get(status, status),
+           "ref_sim3_status": place_status if (place_status != "OK" or ok_r) else "SIM3_FAILED",
+           "heldout_init": "ref_sim3_input_sim3" if primary == "ref_sim3" else "neighbor_interp_mid",
+           "heldout_ref_source": ref_source, "heldout_ref_missing": [int(h) for h in missing_ref], "heldout_sim3": sim3_info,
+           "heldout_placement_params": HELDOUT_PLACEMENT_PARAMS,
+           "ttpo": "off", "heldout_leak": False, "renderer": renderer, "eval_long_side_px": heldout.EVAL_LONG_SIDE}
+    for k in APPEARANCE_KEYS:
+        app[k] = (prim or {}).get(k)
+        app["interp_" + k] = summ_i.get(k)
+        app["ref_sim3_" + k] = (summ_r or {}).get(k) if ok_r else None
+    app["n_frames"] = (prim or {}).get("n_frames", 0)
+    app["interp_n_frames"] = summ_i.get("n_frames")
+    app["ref_sim3_n_frames"] = (summ_r or {}).get("n_frames") if ok_r else 0
+    app["lpips_status"] = summ_i.get("lpips_status")
+    return app
+
+
+def heldout_reference(sess: Session, ref_name: Optional[str], ref_poses: dict, metric_ref: bool, split: splits.Split, a) -> dict:
+    """{"poses": {held-out id: reference c2w}, "source", "info"} for the ref_sim3 placement (T-019).
+
+    1. the pose reference itself (A path device poses; DL3DV's own model covers every frame);
+    2. an evaluation-only registration ``derived/sfm_eval_*`` made on this reference (S path: the reference SfM leaves the
+       held-out frames out, p0_eval 4.2-5);
+    3. with --eval-register auto: make that registration now (pycolmap, the reference model fixed).
+    Whatever is still missing is reported; evaluate() then leaves the primary value empty (HELDOUT_REF_MISSING)."""
+    held = [int(h) for h in split.heldout_ids]
+    if not ref_poses:
+        return {"poses": {}, "source": None, "info": {"status": "NO_REFERENCE"}}
+    poses = {h: ref_poses[h] for h in held if h in ref_poses}
+    missing = [h for h in held if h not in poses]
+    info: dict = {"from_reference": sorted(poses)}
+    source = f"reference:{ref_name}"
+    if not missing or metric_ref:
+        info["missing"] = missing
+        return {"poses": poses, "source": source, "info": info}
+    base = next((v for v in sess.sfm.values() if f"sfm_{v.tool}_{v.tool_version}" == ref_name), None)
+    if base is None:
+        info["missing"] = missing
+        return {"poses": poses, "source": source, "info": info}
+    ev = next((v for v in sess.sfm_eval.values() if (v.meta or {}).get("base_ref") == base.folder.name), None)
+    if ev is None and getattr(a, "eval_register", "auto") == "auto":
+        try:
+            from recon.eval import sfm
+
+            reg = sfm.register_heldout_for_eval(sess, base, split)
+            info["eval_register"] = {"per_frame": reg["per_frame"], "failed": reg["failed"], "folder": reg["folder"]}
+            if reg["poses"]:
+                from recon.eval.session import load_sfm
+
+                ev = load_sfm(Path(reg["folder"]))
+        except Exception as exc:  # noqa: BLE001 - the secondary interp value still stands
+            info["eval_register_error"] = f"{type(exc).__name__}: {exc}"
+    if ev is not None:
+        ep = ev.pose_of()
+        common = [i for i in base.ids if i in ep]
+        dev = max((float(np.abs(ep[i] - ref_poses[i]).max()) for i in common), default=np.inf)
+        if dev > 1e-5 * max(1.0, float(np.abs(base.T[:, :3, 3]).max())):
+            info["eval_ref_mismatch"] = f"{ev.folder.name}: input poses differ from {base.folder.name} by {dev:.3g}: not used"
+        else:
+            got = [h for h in missing if h in ep]
+            poses.update({h: ep[h] for h in got})
+            info["from_eval_register"] = got
+            source = f"reference:{ref_name}+{ev.folder.name}"
+    info["missing"] = [h for h in held if h not in poses]
+    return {"poses": poses, "source": source, "info": info}
+
+
 def pose_reference(sess: Session, prefer: Optional[str] = None):
     """(name, {frame_id: T}, sparse points or None, metric?)"""
     if sess.path_kind == "A":
@@ -156,7 +304,9 @@ def mark_pose_given(pmx: dict, flags: list) -> dict:
 
 
 def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref_poses, ref_points, metric_ref: bool,
-             r: dict, run_dir: Path, a, align_info: Optional[dict], gt) -> None:
+             r: dict, run_dir: Path, a, align_info: Optional[dict], gt, heldout_ref: Optional[dict] = None) -> None:
+    """``heldout_ref`` = {"poses": {held-out id: reference c2w}, "source": str} (T-019; default: the held-out frames found
+    in ``ref_poses``). Only the held-out reference poses come from it; the placement Sim3 uses ``ref_poses`` of INPUT frames."""
     flags = r["flags"]
     # ------------------------------------------------------------ pose
     T_est = mo.c2w
@@ -193,15 +343,27 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
     if r.get("config") == "C-pose" and not r["pose"].get("pose_given_as_input"):
         r["pose"].update({"pose_given_as_input": True, "comparable": False, "display": POSE_GIVEN_TEXT})
     # ------------------------------------------------------------ appearance (held-out)
+    # T-019 (user decision 2026-12-17): the PRIMARY held-out placement is ref_sim3 = the reference pose of frame k moved into
+    # the method world by the inverse of a Sim3 fitted on INPUT frames only (p0_eval 5.4-4(c) SA8 promoted); the
+    # neighbour-midpoint placement (5.4-1) stays as the secondary ``interp_*`` values. --heldout-pose-primary interp
+    # restores the old primary. A run whose Sim3 cannot be fitted (degenerate / failed / no reference) or whose held-out
+    # frames have no reference pose gets EMPTY primary values and a status flag; the protocol's failure rule decides.
     from recon.eval.render import make_renderer
 
+    primary = getattr(a, "heldout_pose_primary", HELDOUT_PRIMARY_DEFAULT)
     render, rname = make_renderer(mo.gaussians, a.renderer if a.renderer != "auto" else None)
     pos = {f: T for f, T in zip(ids, T_est)}
     kk = {f: k for f, k in zip(ids, mo.intrinsics)}
-    pairs = []
+    href = heldout_ref if heldout_ref is not None else {"poses": {h: ref_poses[h] for h in split.heldout_ids if h in (ref_poses or {})},
+                                                        "source": f"reference:{ref_name}" if ref_name else None}
+    sim3, place_status, sim3_info = placement_sim3(ids, T_est, ref_poses, split, placement_min_spread(ref_poses, ref_points, metric_ref, ids))
+    missing_ref = [h for h in split.heldout_ids if h not in (href.get("poses") or {})]
+    if place_status == "OK" and missing_ref:
+        place_status = "HELDOUT_REF_MISSING"
+    pairs, pairs_ref = [], []
     rdir = run_dir / "renders"
     rdir.mkdir(parents=True, exist_ok=True)
-    blank = []
+    blank, blank_ref = [], []
     split_scores = []
     hp_frames = []  # T-018: held-out pose diagnostics (only with --heldout-pose beyond interp)
     hp_modes = getattr(a, "heldout_pose_modes", ["interp"])
@@ -219,6 +381,14 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
         ke = scale_intrinsics(k, sx, sy)
         img, alpha = render(Th, ke, gt_img.shape[1], gt_img.shape[0])
         blank.append(float(np.mean(alpha < 0.5)))
+        img_r = None
+        if place_status == "OK":
+            from recon.eval.heldout_diag import ref_pose_in_model
+
+            Tr = ref_pose_in_model(href["poses"][h], sim3)
+            img_r, alpha_r = render(Tr, ke, gt_img.shape[1], gt_img.shape[0])
+            blank_ref.append(float(np.mean(alpha_r < 0.5)))
+            pairs_ref.append((h, img_r, gt_img, alpha_r))
         if a.ttpo != "off":
             scene = float(np.median(np.linalg.norm(mo.gaussians.means - Th[:3, 3], axis=1)))
             if a.ttpo == "full":
@@ -238,16 +408,35 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
         if len(hp_modes) > 1:
             hp_frames.append({"h": h, "fa": fa, "fb": fb, "T_interp": Th, "k_eval": ke, "gt": gt_img, "img": img})
         if n_h < a.save_renders:
-            Image.fromarray((np.clip(img, 0, 1) * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_render.png")
+            # <id>_render.png = the PRIMARY render (QA re-measures the scored PSNR from it); the other placement beside it
+            first, second = (img_r, img) if primary == "ref_sim3" else (img, img_r)
+            if first is not None:
+                Image.fromarray((np.clip(first, 0, 1) * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_render.png")
+            other = "interp" if primary == "ref_sim3" else "ref_sim3"
+            if second is not None:
+                Image.fromarray((np.clip(second, 0, 1) * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_render_{other}.png")
             Image.fromarray((gt_img * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_gt.png")
-    rows, summ = ap.score_frames(pairs, use_lpips=a.lpips, lpips_device=a.device if a.device != "cpu" else "cpu")
+    lp_dev = a.device if a.device != "cpu" else "cpu"
+    rows, summ = ap.score_frames(pairs, use_lpips=a.lpips, lpips_device=lp_dev)
+    rows_r, summ_r = ap.score_frames(pairs_ref, use_lpips=a.lpips, lpips_device=lp_dev) if pairs_ref else ([], None)
+    by_id_r = {x.frame_id: x for x in rows_r}
+    prim_rows = rows_r if primary == "ref_sim3" else rows
     with open(run_dir / "per_frame.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["frame_id", "psnr_db", "ssim", "lpips_alex", "hole_pct", "psnr_cc_db"])
+        w.writerow(["frame_id", "psnr_db", "ssim", "lpips_alex", "hole_pct", "psnr_cc_db", "heldout_pose",
+                    "interp_psnr_db", "interp_ssim", "interp_lpips_alex", "interp_hole_pct", "interp_psnr_cc_db",
+                    "ref_sim3_psnr_db", "ref_sim3_ssim", "ref_sim3_lpips_alex", "ref_sim3_hole_pct", "ref_sim3_psnr_cc_db"])
+        prim_by_id = {x.frame_id: x for x in prim_rows}
         for x in rows:
-            w.writerow([x.frame_id, x.psnr_db, x.ssim, x.lpips_alex, x.hole_pct, x.psnr_cc_db])
-    app = {"ttpo": "off", "heldout_init": "neighbor_interp_mid", "heldout_leak": False, "renderer": rname,
-           "eval_long_side_px": heldout.EVAL_LONG_SIDE, **summ}
+            p_ = prim_by_id.get(x.frame_id)
+            y = by_id_r.get(x.frame_id)
+            w.writerow([x.frame_id] + ([p_.psnr_db, p_.ssim, p_.lpips_alex, p_.hole_pct, p_.psnr_cc_db] if p_ else [None] * 5) + [primary]
+                       + [x.psnr_db, x.ssim, x.lpips_alex, x.hole_pct, x.psnr_cc_db]
+                       + ([y.psnr_db, y.ssim, y.lpips_alex, y.hole_pct, y.psnr_cc_db] if y else [None] * 5))
+    app = appearance_record(primary, place_status, summ, summ_r, href.get("source"), sim3_info, missing_ref, rname)
+    if app["heldout_pose_status"] != "OK" and primary == "ref_sim3":
+        flags.append(f"{app['heldout_pose_status']}: primary held-out appearance (ref_sim3) left empty, interp_* reported "
+                     f"({app['heldout_pose_status_note']}); p0_eval failure handling decides the value used")
     if a.ttpo != "off":
         app["ttpo_" + a.ttpo] = {"psnr_db": float(np.mean([s["psnr_db"] for s in split_scores])) if split_scores else None,
                                  "ssim": float(np.mean([s["ssim"] for s in split_scores])) if split_scores else None,
@@ -255,7 +444,8 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
     if len(hp_modes) > 1:
         app["heldout_pose_diag"] = heldout_pose_diagnostics(mo, render, hp_frames, pose_align, ref_poses, hp_modes, run_dir, a, flags)
     r["appearance"] = app
-    if blank and np.mean([b >= EMPTY_BLANK_FRACTION for b in blank]) == 1.0:
+    blank_p = blank_ref if (primary == "ref_sim3" and blank_ref) else blank
+    if blank_p and np.mean([b >= EMPTY_BLANK_FRACTION for b in blank_p]) == 1.0:
         r["status"] = "EMPTY"
         flags.append("EMPTY: every held-out render is >= 95 % blank")
     # ------------------------------------------------------------ sanity: input views must re-render well
@@ -718,6 +908,8 @@ def run_session(path: Path, a) -> list[dict]:
             session_json["splits"][str(dur)] = {"skipped": "not enough frames", **sp.as_dict()}
             continue
         session_json["splits"][str(dur)] = sp.as_dict()
+        href = heldout_reference(sess, ref_name, ref_poses, metric_ref, sp, a)  # T-019: held-out reference poses (evaluation only)
+        session_json["splits"][str(dur)]["heldout_reference"] = {"source": href["source"], **href["info"]}
         inp = stage_inputs(sess, sp, out_dir / f"_stage_{dur}s")
         for code in a.methods:
             spec = all_specs()[code]
@@ -783,11 +975,12 @@ def run_session(path: Path, a) -> list[dict]:
                     extra += ["--sfm-dir", str(sfm_in.folder)]
                 if sfm_in is not None:
                     try:
+                        assert_not_eval_sfm(sfm_in)
                         assert_sfm_clean(sfm_in, sp)
                     except splits.LeakError as exc:
                         r["status"] = "CRASH"
                         r["error"] = str(exc)
-                        r["flags"].append("LEAK_SFM_INCLUDES_HELDOUT")
+                        r["flags"].append("LEAK_EVAL_SFM_AS_INPUT" if "LEAK_EVAL_SFM_AS_INPUT" in str(exc) else "LEAK_SFM_INCLUDES_HELDOUT")
                         write_result(out_dir, r)
                         results.append(r)
                         print(f"{sess.session_id} {code} {config} {dur}s -> REFUSED: {exc}", flush=True)
@@ -812,13 +1005,16 @@ def run_session(path: Path, a) -> list[dict]:
                         r["status"] = "EMPTY"
                         r["flags"].append(f"EMPTY: {len(mo.gaussians)} Gaussians < {EMPTY_MIN_GAUSSIANS}")
                     else:
-                        evaluate(sess, sp, mo, ref_name, ref_poses, ref_points, metric_ref, r, run_dir, a, align_info, gt)
+                        evaluate(sess, sp, mo, ref_name, ref_poses, ref_points, metric_ref, r, run_dir, a, align_info, gt, heldout_ref=href)
                 elif code == "X-REF":
                     r["refine"] = refine_summary(None, config)
                 write_result(out_dir, r)
                 results.append(r)
+                app_ = r.get("appearance") or {}
+                fmt = lambda v: "n/a" if v is None else f"{v:.2f}"  # noqa: E731
                 print(f"{sess.session_id} {code} {config} {dur}s -> {r['status']}"
-                      + (f"  PSNR {r.get('appearance', {}).get('psnr_db', float('nan')):.2f} dB" if r.get("appearance") else ""), flush=True)
+                      + (f"  PSNR {fmt(app_.get('psnr_db'))} dB ({app_.get('heldout_pose_primary')}, {app_.get('heldout_pose_status')}),"
+                         f" interp {fmt(app_.get('interp_psnr_db'))} dB" if app_ else ""), flush=True)
         if not a.keep_stage:
             shutil.rmtree(out_dir / f"_stage_{dur}s", ignore_errors=True)
     oracle = synthetic_oracle(results)
@@ -848,6 +1044,12 @@ def parse_args(argv=None):
     ap_.add_argument("--heldout-pose", default="interp",
                      help="T-018 diagnostics: comma list of interp|ref_sim3|ttpo (or all). The scored held-out pose is ALWAYS "
                           "interp (p0_eval 5.4-1); the others only add appearance.heldout_pose_diag columns")
+    ap_.add_argument("--heldout-pose-primary", default=HELDOUT_PRIMARY_DEFAULT, choices=HELDOUT_PRIMARY_CHOICES,
+                     help="T-019: placement of the held-out camera for the PRIMARY appearance values (default ref_sim3 = reference "
+                          "pose through the input-frame Sim3); the other one is always reported beside it (interp_* / ref_sim3_*)")
+    ap_.add_argument("--eval-register", default="auto", choices=["auto", "off"],
+                     help="T-019 S path: register the held-out frames into the FIXED reference model (derived/sfm_eval_*, "
+                          "evaluation only) when the reference leaves them out")
     ap_.add_argument("--renderer", default="auto", choices=["auto", "gsplat", "cpu"])
     ap_.add_argument("--device", default="cuda")
     ap_.add_argument("--no-lpips", dest="lpips", action="store_false")

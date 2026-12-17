@@ -26,21 +26,27 @@ TARGET_LOOP_S = 60.0  # "tens of seconds" budget for the optimisation loop (T-01
 
 COLS = [  # (label, key, format)
     ("상태", "status", "s"),
+    # T-019: 1차 = ref_sim3 배치(기준 자세를 입력 프레임 Sim3로 옮김), 보조 = interp(이웃 중간값). 옛 결과(스키마 1.0)는 1차가 interp
+    ("보류 배치(1차)", "appearance.heldout_pose_primary", "s"),
+    ("1차 PSNR dB", "appearance.psnr_db", ".2f"),
+    ("1차 SSIM", "appearance.ssim", ".3f"),
+    ("1차 LPIPS", "appearance.lpips_alex", ".3f"),
+    ("1차 구멍 %", "appearance.hole_pct", ".1f"),
+    ("보조 interp PSNR dB", "appearance.interp_psnr_db", ".2f"),
+    ("보조 interp LPIPS", "appearance.interp_lpips_alex", ".3f"),
+    ("ΔPSNR 1차 (원천 대비)", "_dpsnr", "+.2f"),
+    ("입력뷰 PSNR dB", "sanity.input_view_psnr_db", ".2f"),
+    ("시간 합 s (추론+최적화)", "_time_total", ".1f"),
+    ("이 실행 처리 s", "timing_s.total_warm", ".1f"),
     ("루프 s", "refine.loop_s", ".1f"),
     ("ms/스텝", "refine.ms_per_step", ".1f"),
-    ("총 처리 s", "timing_s.total_warm", ".1f"),
-    ("보류 PSNR dB", "appearance.psnr_db", ".2f"),
-    ("ΔPSNR (원천 대비)", "_dpsnr", "+.2f"),
-    ("SSIM", "appearance.ssim", ".3f"),
-    ("LPIPS", "appearance.lpips_alex", ".3f"),
-    ("구멍 %", "appearance.hole_pct", ".1f"),
-    ("입력뷰 PSNR dB", "sanity.input_view_psnr_db", ".2f"),
     ("가우시안 (시작)", "refine.n_gaussians_init", ",d"),
     ("가우시안 (끝)", "size.n_gaussians", ",d"),
     ("자세 변화 회전 RMS °", "refine.pose_delta_rot_rms_deg", ".3f"),
     ("자세 변화 이동 RMS %", "_dtrans_pct", ".3f"),
     ("ATE %", "pose.ate_pct", ".3f"),
-    # T-018 (diagnostic, only with HELDOUT_POSE): same Gaussians from other held-out poses; the scored value stays 보류 PSNR
+    ("1차 상태", "appearance.heldout_pose_status", "s"),
+    # T-018 (diagnostic, only with HELDOUT_POSE): same Gaussians from other held-out poses
     ("진단: 기준자세 PSNR", "appearance.heldout_pose_diag.ref_sim3.psnr_db", ".2f"),
     ("진단: 기준자세 LPIPS", "appearance.heldout_pose_diag.ref_sim3.lpips_alex", ".3f"),
     ("진단: TTPO PSNR", "appearance.heldout_pose_diag.ttpo.psnr_db", ".2f"),
@@ -86,15 +92,23 @@ def label(r: dict) -> str:
 
 
 def derived(rows: list[dict]) -> None:
-    """_dpsnr = X-REF held-out PSNR minus its source's direct-fusion PSNR (same session, duration); _dtrans_pct."""
+    """_dpsnr = X-REF primary held-out PSNR minus its source's direct-fusion PSNR (same session, duration); _dtrans_pct;
+    _time_total = inference + optimisation: an X-REF run adds its source's processing time (T-019), other runs = their own."""
     src = {(r["session_id"], r["duration_s"], r["method"]): get(r, "appearance.psnr_db") for r in rows
            if r.get("method", "").startswith("FF-") and r.get("config") == "C-img"}
+    src_t = {(r["session_id"], r["duration_s"], r["method"]): get(r, "timing_s.total_warm") for r in rows
+             if r.get("method", "").startswith("FF-") and r.get("config") == "C-img"}
     for r in rows:
         r["_dpsnr"] = None
         r["_dtrans_pct"] = None
+        own = get(r, "timing_s.total_warm")
+        r["_time_total"] = own if isinstance(own, (int, float)) else None
         if r.get("method") != "X-REF":
             continue
-        base = src.get((r["session_id"], r["duration_s"], (r.get("refine") or {}).get("from")))
+        key = (r["session_id"], r["duration_s"], (r.get("refine") or {}).get("from"))
+        st = src_t.get(key)
+        r["_time_total"] = (own + st) if isinstance(own, (int, float)) and isinstance(st, (int, float)) else None
+        base = src.get(key)
         mine = get(r, "appearance.psnr_db")
         if isinstance(base, (int, float)) and isinstance(mine, (int, float)):
             r["_dpsnr"] = mine - base
@@ -158,9 +172,11 @@ def build(results: Path, out: Path, duration: int = 30) -> Path:
             if cells:
                 hp += f"<div class='strip'>{''.join(cells)}</div>"
         if hp:
-            gal += ("<h3>T-018 보류 자세 진단: 실제 | 보간(채점) | 기준자세 Sim3 | TTPO</h3>"
-                    "<p class='note'>진단용. 채점 값(보류 PSNR)은 보간 자세 그대로다(p0_eval 5.4-1).</p>" + hp)
-        parts.append(f"<section><h2>{html.escape(key)} · {dsel}초</h2><div class='wrap'><table><thead><tr><th>실행</th>{th}</tr></thead>"
+            gal += ("<h3>T-018 보류 자세 진단: 실제 | 보간 | 기준자세 Sim3 | TTPO</h3>"
+                    "<p class='note'>진단용. 채점 값은 표의 '보류 배치(1차)' 열의 배치로 계산한다(T-019 기본 ref_sim3).</p>" + hp)
+        fps = next((r.get("extraction_fps") for r in sel if r.get("extraction_fps")), None)
+        fps_txt = f" · 추출 {float(fps):.2f} fps" if isinstance(fps, (int, float)) else ""
+        parts.append(f"<section><h2>{html.escape(key)} · {dsel}초{fps_txt}</h2><div class='wrap'><table><thead><tr><th>실행</th>{th}</tr></thead>"
                      f"<tbody>{''.join(trs)}</tbody></table></div><h3>보류 프레임 하나: 실제 대 렌더</h3>{gal or '<p>렌더 없음</p>'}</section>")
     page = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>T-017 비교: 직접 융합 · A(짧은 최적화) · B(AnySplat)</title>
 <style>
@@ -170,7 +186,10 @@ th, td {{ border: 1px solid #ccc; padding: 3px 6px; text-align: right; white-spa
 .strip {{ display:flex; flex-wrap:wrap; gap:6px; }} figure {{ margin:0; }} figcaption {{ font-size:11px; color:#555; max-width:300px; }}
 .note {{ background:#fff8e1; padding:8px 12px; border-left:4px solid #f0b400; font-size:13px; }}
 </style></head><body>
-<h1>T-017 비교: 직접 융합 · A(피드포워드 + 짧은 gsplat 최적화) · B(AnySplat)</h1>
+<h1>T-017/T-019 비교: 직접 융합 · A(피드포워드 + 짧은 gsplat 최적화) · B(AnySplat)</h1>
+<p class="note"><b>보류 프레임 지표(T-019)</b>: 1차 = <b>ref_sim3</b> 배치(기준 자세를 입력 프레임만으로 맞춘 Sim3로 각 모델 좌표계에 옮겨 보류 카메라를 놓음). 보조 = interp(이웃 입력 프레임 자세의 중간값, 옛 1차).
+1차 값이 비어 있으면 '1차 상태' 열의 이유(SIM3_DEGENERATE, HELDOUT_REF_MISSING 등)를 보라; 그 실행의 값은 프로토콜의 실패 처리로 정한다.
+시간 합 = 추론 + 최적화: X-REF는 원천 모델의 처리 시간과 자기 처리 시간의 합, 나머지는 자기 처리 시간.</p>
 <p class="note">A(X-REF)는 <b>탐색용 구성</b>이다. 프로토콜 p0_eval의 B1(3,000스텝) 정의는 바뀌지 않았고, X-REF 결과는 방법 코드가 달라 분석(research/analysis)에 섞이지 않는다.
 구성 이름 = 원천-R스텝-초기화. fused = 원천의 직접 융합 v1 가우시안, lowop = 프레임별 점(병합 없음, 불투명도 0.3, 가지치기 강화).
 루프 s = 최적화 루프만의 벽시계(CUDA 동기화 포함, 평가·저장 없음); 초록 = 목표 {TARGET_LOOP_S:.0f} 초 이하. 총 처리 s = 이미지 읽기·초기화·루프·내보내기 합.
@@ -184,7 +203,7 @@ th, td {{ border: 1px solid #ccc; padding: 3px 6px; text-align: right; white-spa
 
 
 def pick_3d(rows: list[dict], duration: int) -> list[dict]:
-    """Runs whose splats go into report_3d.html: direct fusion, FF-AS, and the best X-REF (held-out PSNR) per source."""
+    """Runs whose splats go into report_3d.html: direct fusion, FF-AS, and the best X-REF (primary held-out PSNR) per source."""
     ok = [r for r in rows if r.get("status") == "OK" and r["duration_s"] == duration]
     keep = [r for r in ok if r["method"].startswith("FF-")]
     best: dict = {}

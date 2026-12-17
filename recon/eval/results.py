@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from recon.eval import HARNESS_VERSION, RESULT_SCHEMA
+from recon.eval import HARNESS_VERSION, RESULT_SCHEMA, RESULT_SCHEMAS_READ
 
 CSV_COLUMNS = [
     ("session_id", "session_id"), ("region", "region"), ("scene", "scene"), ("mode", "mode"), ("capture_path", "capture_path"),
@@ -26,7 +26,13 @@ CSV_COLUMNS = [
     ("rpe1s_trans_pct", "pose.rpe_1s.trans_pct"), ("rpe1s_rot_deg", "pose.rpe_1s.rot_rmse_deg"),
     ("rpe1f_rot_deg", "pose.rpe_1f.rot_rmse_deg"), ("pose_degenerate", "pose.degenerate"), ("pose_reference", "pose.reference"),
     ("psnr_db", "appearance.psnr_db"), ("ssim", "appearance.ssim"), ("lpips_alex", "appearance.lpips_alex"),
-    ("hole_pct", "appearance.hole_pct"), ("psnr_cc_db", "appearance.psnr_cc_db"), ("ttpo", "appearance.ttpo"),
+    ("hole_pct", "appearance.hole_pct"), ("psnr_cc_db", "appearance.psnr_cc_db"),
+    # T-019 (schema 1.1): the values above use appearance.heldout_pose_primary (default ref_sim3); interp_* = neighbour midpoint
+    ("heldout_pose_primary", "appearance.heldout_pose_primary"), ("heldout_pose_status", "appearance.heldout_pose_status"),
+    ("interp_psnr_db", "appearance.interp_psnr_db"), ("interp_ssim", "appearance.interp_ssim"),
+    ("interp_lpips_alex", "appearance.interp_lpips_alex"), ("interp_hole_pct", "appearance.interp_hole_pct"),
+    ("interp_psnr_cc_db", "appearance.interp_psnr_cc_db"), ("ref_sim3_status", "appearance.ref_sim3_status"),
+    ("heldout_ref_source", "appearance.heldout_ref_source"), ("ttpo", "appearance.ttpo"),
     ("renderer", "appearance.renderer"),
     ("geo_aligned", "geometry.aligned"), ("ground_med_m", "geometry.ground_med_m"), ("facade_med_m", "geometry.facade_med_m"),
     ("c2c_p2plane_med_m", "geometry.c2c_all.point_to_plane.median_m"), ("acc025_pct", "geometry.acc025_pct"),
@@ -117,6 +123,29 @@ def _default(o):
     return str(o)
 
 
+LEGACY_PRIMARY_NOTE = "schema 1.0-draft: primary held-out appearance was the interp placement (p0_eval 5.4-1); no ref_sim3 value"
+
+
+def upgrade_view(r: dict) -> dict:
+    """T-019: read a result of any accepted schema with the 1.1 appearance keys. A 1.0-draft result scored the held-out
+    frames with the interp placement: its values are copied to interp_* and it is marked heldout_pose_primary = interp
+    (the primary values stay what they were). Works in memory; files are never rewritten."""
+    a = r.get("appearance")
+    if not isinstance(a, dict) or "heldout_pose_primary" in a:
+        return r
+    a = dict(a)
+    a["heldout_pose_primary"] = "interp"
+    a["heldout_pose_status"] = "OK" if a.get("psnr_db") is not None else None
+    a["ref_sim3_status"] = "NOT_COMPUTED_LEGACY"
+    a["legacy_schema"] = r.get("schema")
+    a["legacy_note"] = LEGACY_PRIMARY_NOTE
+    for k in ("psnr_db", "ssim", "lpips_alex", "hole_pct", "psnr_cc_db"):
+        a.setdefault("interp_" + k, a.get(k))
+    r = dict(r)
+    r["appearance"] = a
+    return r
+
+
 def collect(results_root: Path) -> list[dict]:
     rows = []
     for p in sorted(Path(results_root).glob("*/*/*.json")):
@@ -124,7 +153,8 @@ def collect(results_root: Path) -> list[dict]:
             d = json.loads(p.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             continue
-        if d.get("schema") == RESULT_SCHEMA:
+        if d.get("schema") in RESULT_SCHEMAS_READ:
+            d = upgrade_view(d)
             d["_path"] = str(p.relative_to(results_root))
             rows.append(d)
     return rows

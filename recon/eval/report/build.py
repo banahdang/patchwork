@@ -47,6 +47,9 @@ COLUMNS = [
     ("SSIM", "appearance.ssim", ".3f", "high"),
     ("LPIPS", "appearance.lpips_alex", ".3f", "low"),
     ("구멍 %", "appearance.hole_pct", ".1f", "low"),
+    # T-019: the three values above use the ref_sim3 placement (schema 1.1 default); interp = the old midpoint placement
+    ("보조 interp PSNR", "appearance.interp_psnr_db", ".2f", "high"),
+    ("보조 interp LPIPS", "appearance.interp_lpips_alex", ".3f", "low"),
     ("지면 C2C m", "geometry.ground_med_m", ".3f", "low"),
     ("완전도 %", "geometry.completeness_pct", ".1f", "high"),
 ]

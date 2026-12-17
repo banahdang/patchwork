@@ -2,6 +2,12 @@
 
     python -m tools.open_data.dl3dv_to_session --scene <root>/<scene_hash> --out <export_root> \
         [--frames 60,120] [--long-side 960] [--labels tools/open_data/dl3dv_labels_public.csv] [--seq-start 1]
+        [--sampling uniform|contig] [--segment-start 0.25]
+
+T-019 --sampling contig: consecutive frames at the P0 capture rate (2 fps) instead of frames spread over the whole video.
+The DL3DV frame rate is estimated from the frame numbers and the video length of the label file (or an fps key in a
+downloaded transforms.json); step = nearest integer to rate / 2, and the actual rate goes to capture.video.extraction.fps.
+contig sessions get the date 20240102 (uniform: 20240101), so their ids never collide.
 
 Writes ``<export_root>/zz-misc/<YYYYMMDD>_open_<seq>/`` per frame count and validates it with
 ``contracts/validate.py``. Only public data comes through here: the region is fixed to zz-misc and
@@ -33,6 +39,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import shutil
 import sys
 import uuid
@@ -92,6 +99,148 @@ def selection_union(n_total: int, counts: list[int]) -> list[int]:
     for n in counts:
         s.update(select_uniform(n_total, n))
     return sorted(s)
+
+
+# ------------------------------------------------------------------ T-019: contiguous segment at the capture frame rate
+SAMPLINGS = ("uniform", "contig")
+TARGET_FPS = 2.0  # P0 capture: frames extracted at 2 fps (HD-29), 60 = 30 s, 120 = 60 s
+SEGMENT_START_DEFAULT = 0.25
+CONTIG_DATE = "20240102"  # synthetic session date of contig sessions: ids never collide with the uniform ones (20240101_open_*)
+FPS_TRANSFORMS_KEYS = ("fps", "frame_rate", "framerate", "video_fps")
+_NUM_RE = re.compile(r"(\d+)(?=\.[A-Za-z0-9]+$)")
+
+
+def frame_number(name: str) -> Optional[int]:
+    """Trailing number of a frame file name (DL3DV: frame_00001.png -> 1); None if there is none."""
+    m = _NUM_RE.search(Path(name).name)
+    return int(m.group(1)) if m else None
+
+
+def read_transforms(scene: Path) -> Optional[dict]:
+    """nerfstudio transforms.json next to the model, if it was downloaded (optional fps hint)."""
+    for rel in ("nerfstudio/transforms.json", "transforms.json", "gaussian_splat/transforms.json"):
+        p = Path(scene) / rel
+        if p.is_file():
+            try:
+                return {"path": rel, **json.loads(p.read_text(encoding="utf-8"))}
+            except (OSError, ValueError):
+                return {"path": rel, "unreadable": True}
+    return None
+
+
+def estimate_source_fps(names: list[str], duration_s: Optional[float], transforms: Optional[dict] = None) -> dict:
+    """Frame rate of the registered DL3DV frame stream (frames per second of video), with its basis and uncertainty.
+
+    Order: (1) an fps key in transforms.json (none known in DL3DV; checked anyway), (2) frame-number span / video length
+    (the label's duration_s) = rate at which DL3DV extracted frames, assuming they cover the whole video evenly,
+    (3) registered frames / video length. The DL3DV paper gives no extraction rate (benchmark scenes: 300-380 images)."""
+    nums = [frame_number(n) for n in names]
+    n = len(names)
+    info = {"n_registered": n, "duration_s": duration_s, "fps": None, "basis": None, "range": None, "notes": []}
+    if transforms and not transforms.get("unreadable"):
+        for k in FPS_TRANSFORMS_KEYS:
+            v = transforms.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                info.update({"fps": float(v), "basis": f"transforms.json:{k}", "range": [float(v), float(v)]})
+                info["notes"].append(f"{transforms.get('path')}: '{k}' = {v}")
+                return info
+        nf = len(transforms.get("frames") or [])
+        info["notes"].append(f"{transforms.get('path')}: no fps key ({nf} frames listed)")
+    if None not in nums and n >= 2 and duration_s and duration_s > 0:
+        span = max(nums) - min(nums) + 1
+        f_span, f_reg = span / float(duration_s), n / float(duration_s)
+        info.update({"fps": f_span, "basis": "frame_number_span/duration_s", "frame_number_min": min(nums), "frame_number_max": max(nums),
+                     "frame_number_gaps": span - len(set(nums)), "range": sorted([f_reg, f_span * (1.0 + 0.05)])})
+        info["notes"].append(f"{span} frame numbers ({min(nums)}..{max(nums)}, {span - len(set(nums))} not registered) over "
+                             f"{duration_s} s (DL3DV label) = {f_span:.3f} fps; assumes the extracted frames cover the whole video "
+                             f"evenly (start/end trimming would make the true rate up to ~5 % higher); registered/duration = {f_reg:.3f} fps")
+        return info
+    if duration_s and duration_s > 0 and n >= 2:
+        f_reg = n / float(duration_s)
+        info.update({"fps": f_reg, "basis": "registered_frames/duration_s", "range": [f_reg, f_reg * 1.25]})
+        info["notes"].append("frame names carry no number: registered frames / video length (unregistered frames would make "
+                             "the true rate higher)")
+        return info
+    info["notes"].append("no video length (label duration_s) and no fps key: rate unknown")
+    return info
+
+
+def select_contig(names: list[str], fps_src: Optional[float], n: int, segment_start: float = SEGMENT_START_DEFAULT,
+                  target_fps: float = TARGET_FPS) -> tuple[list[int], dict]:
+    """Indices (into ``names``, sorted) of a CONTIGUOUS segment sampled every ``step`` source frames, step = the integer
+    nearest to fps_src / target_fps (>= 1). Works in frame-number space, so unregistered frames are skipped over by
+    time, not by position; a missing frame is replaced by the nearest registered one within +-step/2 (recorded).
+    The segment starts at ``segment_start`` (0..1) of the frame-number range, moved earlier if it would run past the end.
+    Deterministic."""
+    if not 0.0 <= segment_start <= 1.0:
+        raise ConvertError(f"segment_start {segment_start} is not in 0..1")
+    if not fps_src or fps_src <= 0:
+        raise ConvertError("contig sampling needs the source frame rate (label duration_s or transforms.json fps)")
+    nums = [frame_number(x) for x in names]
+    if None in nums or len(set(nums)) != len(nums):
+        nums = list(range(len(names)))  # no usable numbering: positions stand in (recorded)
+        numbering = "position"
+    else:
+        numbering = "frame_number"
+    order = sorted(range(len(names)), key=lambda i: nums[i])
+    num_to_idx = {nums[i]: i for i in order}
+    lo, hi = nums[order[0]], nums[order[-1]]
+    step_exact = fps_src / float(target_fps)
+    step = max(1, int(round(step_exact)))
+    need = (n - 1) * step
+    start = lo + int(round(segment_start * (hi - lo)))
+    clamped = False
+    if start + need > hi:
+        start, clamped = max(lo, hi - need), True
+    sorted_nums = np.array(sorted(num_to_idx))
+    picked, subs, gaps = [], [], []
+    used: set = set()
+    for j in range(n):
+        tgt = start + j * step
+        if tgt > hi:
+            break
+        if tgt in num_to_idx and tgt not in used:
+            got = tgt
+        else:
+            k = np.argsort(np.abs(sorted_nums - tgt), kind="stable")
+            got = next((int(sorted_nums[q]) for q in k if abs(int(sorted_nums[q]) - tgt) <= step // 2 and int(sorted_nums[q]) not in used), None)
+            if got is None:
+                gaps.append(int(tgt))
+                continue
+            subs.append([int(tgt), got])
+        used.add(got)
+        picked.append(num_to_idx[got])
+    picked = sorted(picked, key=lambda i: nums[i])
+    fps_actual = fps_src / step
+    info = {"sampling": "contig", "target_fps": float(target_fps), "source_fps": float(fps_src), "step_exact": step_exact, "step": step,
+            "fps_actual": fps_actual, "spacing_s": step / fps_src, "numbering": numbering, "segment_start": float(segment_start),
+            "start_number": int(start), "end_number": int(nums[picked[-1]]) if picked else None, "clamped_to_end": clamped,
+            "n_requested": int(n), "n_selected": len(picked), "substituted": subs, "gaps": gaps,
+            "segment_s": (nums[picked[-1]] - nums[picked[0]]) / fps_src if len(picked) > 1 else 0.0}
+    return picked, info
+
+
+def selection_for(names: list[str], counts: list[int], sampling: str = "uniform", fps_src: Optional[float] = None,
+                  segment_start: float = SEGMENT_START_DEFAULT, target_fps: float = TARGET_FPS) -> list[int]:
+    """Union of the picks for every frame count (what fetch_dl3dv downloads); the converter makes the same picks."""
+    if sampling == "uniform":
+        return selection_union(len(names), counts)
+    if sampling != "contig":
+        raise ConvertError(f"sampling {sampling!r} not in {SAMPLINGS}")
+    s: set[int] = set()
+    for n in counts:
+        s.update(select_contig(names, fps_src, n, segment_start, target_fps)[0])
+    return sorted(s)
+
+
+def contig_fps(scene: Path, names: list[str], lab: dict) -> dict:
+    """Source-rate estimate used by both fetch_dl3dv and the converter (same inputs -> same picks)."""
+    dur = None
+    try:
+        dur = float(lab.get("duration_s")) if lab.get("duration_s") not in (None, "") else None
+    except (TypeError, ValueError):
+        dur = None
+    return estimate_source_fps(names, dur, read_transforms(scene))
 
 
 def image_size(path: Path) -> tuple[int, int]:
@@ -238,14 +387,26 @@ def undistort(img, k: dict, model: str):
 
 
 def convert(scene: Path, out_root: Path, n_frames: int, seq: int, *, long_side: int = 960, labels: Optional[dict] = None,
-            layout: Optional[str] = None, image_dir: Optional[str] = None, date: str = DEFAULT_DATE, scene_code: Optional[str] = None,
+            layout: Optional[str] = None, image_dir: Optional[str] = None, date: Optional[str] = None, scene_code: Optional[str] = None,
             environment: Optional[str] = None, dataset: str = "DL3DV/DL3DV-Benchmark", scene_hash: Optional[str] = None,
-            max_points: int = 200_000, overwrite: bool = True) -> Path:
+            max_points: int = 200_000, overwrite: bool = True, sampling: str = "uniform", segment_start: float = SEGMENT_START_DEFAULT,
+            target_fps: float = TARGET_FPS) -> Path:
+    """``sampling``: "uniform" = n frames spread over the whole video (T-013); "contig" = n consecutive frames at the
+    capture rate (T-019: every ``step`` registered source frames, step = round(source fps / 2), from ``segment_start``)."""
     scene = Path(scene)
     scene_hash = scene_hash or scene.name
     lab = (labels or {}).get(scene_hash, {})
     m = load_model(scene, layout)
-    idx = select_uniform(len(m.names), n_frames)
+    if sampling not in SAMPLINGS:
+        raise ConvertError(f"sampling {sampling!r} not in {SAMPLINGS}")
+    fps_est, contig = None, None
+    if sampling == "contig":
+        fps_est = contig_fps(scene, m.names, lab)
+        idx, contig = select_contig(m.names, fps_est["fps"], n_frames, segment_start, target_fps)
+        date = date or CONTIG_DATE
+    else:
+        idx = select_uniform(len(m.names), n_frames)
+        date = date or DEFAULT_DATE
     if len(idx) < 8:
         raise ConvertError(f"{scene}: only {len(idx)} registered frames")
     names = [m.names[i] for i in idx]
@@ -295,6 +456,9 @@ def convert(scene: Path, out_root: Path, n_frames: int, seq: int, *, long_side: 
         flags.append("UNDISTORTED_BY_CONVERTER" if undist_done else "DISTORTED_IMAGES_PINHOLE_APPROX")
     sx, sy = out_w / cam.width, out_h / cam.height
     K = {"fx": k_cam["fx"] * sx, "fy": k_cam["fy"] * sy, "cx": k_cam["cx"] * sx, "cy": k_cam["cy"] * sy}
+    # t_device stays on the nominal 2 fps grid for both samplings: the harness split (p0_eval 4.2, 0.5 s grid +-0.1 s) maps
+    # one frame to one candidate, as for a real 2 fps extraction. contig: the true spacing is step / source fps (e.g.
+    # 0.533 s at 1.876 fps); it is recorded in capture.video.extraction.fps, meta.notes and extensions.open_data.contig.
     t = [i / FPS_NOMINAL for i in range(n)]
     with open(sess / "frames.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -378,7 +542,8 @@ def convert(scene: Path, out_root: Path, n_frames: int, seq: int, *, long_side: 
     meta = {
         "schema_version": "1.2.1",
         "session_id": sid,
-        "session_uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"patchwork:open:{dataset}:{scene_hash}:{n}")),
+        "session_uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"patchwork:open:{dataset}:{scene_hash}:{n}"
+                                       + ("" if sampling == "uniform" else f":contig:{contig['start_number']}:{contig['step']}"))),
         "region_id": REGION,
         "area_id": AREA,
         "device": {"id": DEVICE_ID, "model": f"{dev_label} (DL3DV label)"[:80], "platform": platform},
@@ -400,16 +565,26 @@ def convert(scene: Path, out_root: Path, n_frames: int, seq: int, *, long_side: 
             "target_duration_s": 60 if dur >= 60 else 30 if dur >= 30 else 15,
             "rgb": {"format": "jpg", "count": n},
             "stabilization": "unknown",
-            "video": {"file": f"raw/{vname}", "container": "mp4", "width": cam.width, "height": cam.height, "fps": FPS_NOMINAL,
+            "video": {"file": f"raw/{vname}", "container": "mp4", "width": cam.width, "height": cam.height,
+                      "fps": FPS_NOMINAL if contig is None else round(float(fps_est["fps"]), 4),
                       "duration_s": dur, "rotation_deg": 0,
-                      "extraction": {"fps": FPS_NOMINAL, "rotation_applied": True, "scale": round(min(1.0, sx), 6),
-                                     "tool": f"{CONVERTER} {VERSION} (uniform pick)"}},
+                      "extraction": {"fps": FPS_NOMINAL if contig is None else round(float(contig["fps_actual"]), 4),
+                                     "rotation_applied": True, "scale": round(min(1.0, sx), 6),
+                                     "tool": (f"{CONVERTER} {VERSION} (uniform pick)" if contig is None else
+                                              f"{CONVERTER} {VERSION} (contig, every {contig['step']} DL3DV frames)")[:80]}},
         },
         "gps": {"source": "manual_start_point", "start_point": {"lat": 0.0, "lon": 0.0, "h_acc_m": WORLD_ANYWHERE_M}},
         "privacy": {"faces_blurred": True, "plates_blurred": True,
                     "method": "NOT BLURRED: public dataset (not_required). true only because contract 1.2 forces it; CR-T013-1"},
-        "notes": (f"PUBLIC DATASET {dataset} scene {scene_hash} (T-013 open-data rehearsal). {n} of {len(m.names)} registered frames, "
-                  f"picked uniformly over the whole video and renumbered; t_device = index / {FPS_NOMINAL:g} (nominal 2 fps, real spacing differs). "
+        "notes": ((f"PUBLIC DATASET {dataset} scene {scene_hash} (T-013 open-data rehearsal). {n} of {len(m.names)} registered frames, "
+                   f"picked uniformly over the whole video and renumbered; t_device = index / {FPS_NOMINAL:g} (nominal 2 fps, real spacing differs). ")
+                  if contig is None else
+                  (f"PUBLIC DATASET {dataset} scene {scene_hash} (T-019 contiguous segment). {n} CONSECUTIVE samples, every {contig['step']} "
+                   f"DL3DV frames from frame number {contig['start_number']} (segment_start {contig['segment_start']:g}), "
+                   f"{contig['segment_s']:.1f} s of video at {contig['fps_actual']:.3f} fps (target {target_fps:g}); DL3DV frame rate "
+                   f"{fps_est['fps']:.3f} fps estimated by {fps_est['basis']} (range {', '.join(f'{x:.2f}' for x in (fps_est['range'] or []))}); "
+                   f"t_device = index / {FPS_NOMINAL:g} (harness 0.5 s grid; true spacing {contig['spacing_s']:.3f} s). ")) +
+                 (
                   f"Stand-ins for contract fields public data cannot fill: device.platform/model from the DL3DV label "
                   f"(closest legal value), time/clock synthetic, gps start point (0,0) with h_acc {WORLD_ANYWHERE_M:.0f} m = location unknown, "
                   f"raw_manifest video entry, privacy flags (frames are NOT blurred). scene_code/environment are an approximate mapping "
@@ -417,7 +592,10 @@ def convert(scene: Path, out_root: Path, n_frames: int, seq: int, *, long_side: 
         "extensions": {"open_data": {
             "dataset": dataset, "scene_hash": scene_hash, "layout": m.layout, "image_dir": str(src_dir.relative_to(scene)),
             "camera_model": cam.model, "frames_selected": n, "frames_registered_source": len(m.names), "source_frames": names,
-            "labels": lab, "flags": flags,
+            "labels": lab, "flags": flags, "sampling": sampling,
+            **({} if contig is None else {"contig": contig, "source_fps_estimate": fps_est,
+                                          "source_frame_numbers": [frame_number(x) for x in names],
+                                          "t_device_rule": f"index / {FPS_NOMINAL:g} (nominal grid); true spacing {contig['spacing_s']:.4f} s"}),
             "contract_stand_ins": ["device.platform", "device.model", "time", "clock_sync", "gps.start_point",
                                    "raw/raw_manifest.json capture_video", "privacy.*_blurred", "privacy/blur_report.json"],
             "cr": "CR-T013-1",
@@ -465,7 +643,12 @@ def main(argv=None) -> int:
     ap.add_argument("--layout", choices=[x[0] for x in LAYOUTS])
     ap.add_argument("--image-dir", help="preferred image folder relative to the scene (size-checked)")
     ap.add_argument("--seq-start", type=int, default=1)
-    ap.add_argument("--date", default=DEFAULT_DATE, help="synthetic UTC date for the session id (capture date unknown)")
+    ap.add_argument("--date", default=None, help=f"synthetic UTC date for the session id (capture date unknown; default {DEFAULT_DATE} "
+                                                 f"for uniform, {CONTIG_DATE} for contig so the ids never collide)")
+    ap.add_argument("--sampling", choices=SAMPLINGS, default="uniform",
+                    help="uniform = spread over the whole video (T-013); contig = consecutive frames at ~2 fps (T-019)")
+    ap.add_argument("--segment-start", type=float, default=SEGMENT_START_DEFAULT, help="contig: segment start as a fraction 0..1 of the video")
+    ap.add_argument("--target-fps", type=float, default=TARGET_FPS, help="contig: target extraction rate (P0 capture: 2)")
     ap.add_argument("--scene-code")
     ap.add_argument("--environment", choices=["indoor", "outdoor"])
     ap.add_argument("--dataset", default="DL3DV/DL3DV-Benchmark")
@@ -474,7 +657,8 @@ def main(argv=None) -> int:
     seq = a.seq_start
     for n in [int(x) for x in a.frames.split(",") if x.strip()]:
         p = convert(a.scene, a.out, n, seq, long_side=a.long_side, labels=labels, layout=a.layout, image_dir=a.image_dir, date=a.date,
-                    scene_code=a.scene_code, environment=a.environment, dataset=a.dataset)
+                    scene_code=a.scene_code, environment=a.environment, dataset=a.dataset, sampling=a.sampling,
+                    segment_start=a.segment_start, target_fps=a.target_fps)
         print(p)
         seq += 1
     return 0

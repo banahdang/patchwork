@@ -274,7 +274,7 @@ F-01~F-10이 통과하고 첫 실행까지 끝나면 서버에서 `bash ~/pw/pat
 
 ## T-018: 보류 자세 진단 (`--heldout-pose`, HF 작업 `HELDOUT_POSE`)
 
-채점하는 보류 자세는 언제나 `interp`(방법 자세 k−1, k+1의 중간값, p0_eval 5.4-1)다. 기본값 `interp`이면 아무것도 더하지 않는다.
+(T-019 이후) 채점 배치는 아래 T-019 절의 `appearance.heldout_pose_primary`를 따른다. 이 진단은 채점 값을 바꾸지 않는다. 기본값 `interp`이면 아무것도 더하지 않는다.
 `--heldout-pose interp,ref_sim3,ttpo`(또는 `all`)이면 실행마다 `appearance.heldout_pose_diag`, `heldout_pose_diag.csv`,
 `diag/heldout_pose_<id>.jpg`가 생긴다(`recon/eval/heldout_diag.py`).
 
@@ -286,3 +286,32 @@ F-01~F-10이 통과하고 첫 실행까지 끝나면 서버에서 `bash ~/pw/pat
   `PLACEMENT_MINOR` / `QUALITY` / `UNDECIDED`.
 
 `python -m recon.eval.heldout_sim --out <dir>`: 걸으며 2 fps로 찍을 때 중간값 오차를 합성 궤적으로 추정한다.
+
+## T-019: 보류 프레임 외관의 1차 배치 = ref_sim3 (결과 스키마 `p0-eval-result/1.1-draft`)
+
+사용자 결정(2026-12-17). 1차 외관 값(`appearance.psnr_db`, `ssim`, `lpips_alex`, `hole_pct`, `psnr_cc_db`)은 **ref_sim3** 배치로 계산한다:
+보류 프레임 k의 기준 자세를 **입력 프레임 대응만으로** 맞춘 Sim3(방법 → 기준, 카메라 중심 Umeyama, 자세 지표와 같은 min_spread)의 역변환으로
+모델 좌표계에 옮겨 놓는다. 보류 프레임은 방법이 자세를 돌려줘도 변환 추정에서 뺀다(`run_all.placement_sim3`). 내부 파라미터는 이웃 평균(종전과 같음).
+옛 1차(이웃 중간값)는 `appearance.interp_*`로 항상 함께 낸다. `--heldout-pose-primary interp`(HF `HELDOUT_PRIMARY=interp`)로 되돌릴 수 있다.
+
+- 기록: `heldout_pose_primary`, `heldout_pose_status`(OK / NO_REFERENCE / SIM3_DEGENERATE / SIM3_FAILED / HELDOUT_REF_MISSING),
+  `ref_sim3_status`, `heldout_ref_source`, `heldout_sim3`(쓴 입력 프레임 id, 배율, 중심 RMSE), `ref_sim3_*`, `interp_*`.
+  1차 상태가 OK가 아니면 1차 값은 비우고(None) 플래그만 낸다. 실패 처리(절단 대입)는 프로토콜이 정한다.
+- `renders/<id>_render.png` = 1차 렌더(QA 재측정용), `<id>_render_interp.png`(또는 `_render_ref_sim3.png`) = 다른 배치. `per_frame.csv`에 두 배치의 값.
+- 보류 기준 자세의 출처: A 경로 기기 자세, DL3DV 자체 모델(모든 프레임). **S 경로 참조 SfM은 보류 프레임을 뺀다(4.2-5)** →
+  `sfm.register_heldout_for_eval`: 참조 모델(sparse/)을 **고정**하고 보류 프레임만 등록(pycolmap SIFT, 이웃 입력 프레임의 삼각측량 관측과
+  2D–3D 대응, `estimate_and_refine_absolute_pose`, 인라이어 ≥ 30·≥ 25 %). 결과는 `derived/sfm_eval_<tool>-<version>/`(입력 자세는 그대로 복사).
+  `--eval-register auto`(기본)면 필요할 때 하네스가 만든다.
+- 분리: `session.py`는 `sfm_eval_*`(또는 `purpose = evaluation_only_heldout_registration`)를 `sess.sfm`이 아니라 `sess.sfm_eval`에만 싣는다.
+  방법·B1·B2·자세 기준은 `sess.sfm`만 본다. 넘기는 곳에서 `assert_not_eval_sfm`이 한 번 더 막는다(`LEAK_EVAL_SFM_AS_INPUT`).
+  `LEAK_SFM_INCLUDES_HELDOUT`는 지금처럼 방법 입력 SfM에만 걸린다.
+- 옛 결과(1.0-draft)는 `results.upgrade_view`(하네스)와 `research/analysis/loader.py`가 "interp가 1차"로 표시해 읽는다(파일은 고치지 않음).
+  두 정의를 한 분석에 섞지 말 것(`loader.primary_mix`).
+- 합성 장면(`synth_scene.build`)은 `derived/sfm_eval_synthetic-1.0.0/`(보류 포함 참값 자세)를 함께 쓴다(`eval_reference=False`로 끔).
+
+## T-019: DL3DV 연속 구간 추출 (`--sampling contig`, HF `SAMPLING=contig`)
+
+`tools/open_data/dl3dv_to_session.py --sampling contig [--segment-start 0.25]`: 영상 전체에서 고르게(`uniform`) 대신 **연속 구간**을 실제 촬영 간격(2 fps)으로 뽑는다.
+DL3DV 등록 프레임의 원래 비율 = 프레임 번호 범위 / 라벨의 영상 길이(`duration_s`)(transforms.json에 fps 키가 있으면 그것). 간격 = round(비율 / 2),
+실제 비율은 `capture.video.extraction.fps`에 넣는다(예: 3.75 fps → 2장마다, 1.876 fps). 세션 날짜는 20240102(uniform 20240101)라 id가 겹치지 않는다.
+`frames.csv`의 t_device는 하네스 0.5 초 격자에 맞춰 index/2로 두고, 실제 간격은 meta notes·`extensions.open_data.contig`에 적는다.
