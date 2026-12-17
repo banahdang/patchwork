@@ -53,6 +53,17 @@ CSV_COLUMNS = [
     ("refine_loop_s", "refine.loop_s"), ("refine_ms_per_step", "refine.ms_per_step"),
     ("refine_n_gaussians_init", "refine.n_gaussians_init"), ("refine_pose_rot_rms_deg", "refine.pose_delta_rot_rms_deg"),
     ("refine_pose_trans_rms_rel", "refine.pose_delta_trans_rms_rel"), ("refine_exploratory", "refine.exploratory"),
+    # T-018: held-out pose diagnostics (--heldout-pose); empty unless enabled. The scored psnr_db above stays the interp pose
+    ("hp_interp_psnr_db", "appearance.heldout_pose_diag.interp.psnr_db"),
+    ("hp_ref_sim3_psnr_db", "appearance.heldout_pose_diag.ref_sim3.psnr_db"), ("hp_ref_sim3_ssim", "appearance.heldout_pose_diag.ref_sim3.ssim"),
+    ("hp_ref_sim3_lpips", "appearance.heldout_pose_diag.ref_sim3.lpips_alex"),
+    ("hp_ttpo_psnr_db", "appearance.heldout_pose_diag.ttpo.psnr_db"), ("hp_ttpo_lpips", "appearance.heldout_pose_diag.ttpo.lpips_alex"),
+    ("hp_reg2d_interp_db", "appearance.heldout_pose_diag.interp_reg2d_psnr_db"), ("hp_crop_interp_db", "appearance.heldout_pose_diag.interp_crop_psnr_db"),
+    ("hp_pose_rot_deg_med", "appearance.heldout_pose_diag.pose_rot_deg_median"),
+    ("hp_pose_trans_pct_med", "appearance.heldout_pose_diag.pose_trans_pct_scene_median"),
+    ("hp_pose_shift_px_med", "appearance.heldout_pose_diag.pose_shift_px_median"),
+    ("hp_ref_traj_rot_deg_med", "appearance.heldout_pose_diag.ref_traj_rot_deg_median"),
+    ("hp_verdict", "appearance.heldout_pose_diag.verdict"),
     ("flags", "flags"),
 ]
 

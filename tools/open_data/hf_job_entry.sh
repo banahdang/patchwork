@@ -30,6 +30,11 @@
 #                for FF-AS in METHODS. In one/batch the AnySplat install is a separate step: if it fails, FF-AS is dropped
 #                and the other methods still run. compare: default 1.
 #
+# T-018 setting:
+#   HELDOUT_POSE=interp   held-out pose DIAGNOSTICS (comma list of interp|ref_sim3|ttpo, or all). The scored held-out pose
+#                         stays interp (p0_eval 5.4-1); ref_sim3 / ttpo only add appearance.heldout_pose_diag columns,
+#                         heldout_pose_diag.csv and diag/heldout_pose_<id>.jpg per run.
+#
 # Settings (environment):
 #   OUT_REPO      private HF dataset repo for results (required unless dry / NO_UPLOAD=1); HF_TOKEN as a job secret
 #   DATASET       DL3DV/DL3DV-Benchmark (default) | DL3DV/DL3DV-10K-Sample; nothing else is accepted
@@ -77,6 +82,7 @@ DIAG_METHOD="${DIAG_METHOD:-FF-MA}"
 REFINE_FROM="${REFINE_FROM:-FF-MA}"
 REFINE_STEPS="${REFINE_STEPS:-300,1000,3000}"
 REFINE_INIT="${REFINE_INIT:-fused}"
+HELDOUT_POSE="${HELDOUT_POSE:-interp}"
 FRAME_POINTS_MAX="${FRAME_POINTS_MAX:-3000000}"
 if [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ]; }; then PHASE2="${PHASE2:-1}"; else PHASE2="${PHASE2:-0}"; fi
 SOFT_FAILED=""
@@ -101,6 +107,7 @@ IFS=',' read -r -a _steps <<< "$REFINE_STEPS"
 for _n in "${_steps[@]}"; do
   [ "$_n" -ge 1 ] && [ "$_n" -le 30000 ] || { echo "ERROR: REFINE_STEPS values must be 1..30000 (got '$_n')" >&2; exit 2; }
 done
+[[ "$HELDOUT_POSE" =~ ^(all|(interp|ref_sim3|ttpo)(,(interp|ref_sim3|ttpo))*)$ ]] || { echo "ERROR: HELDOUT_POSE must be a comma list of interp|ref_sim3|ttpo or all (got '$HELDOUT_POSE')" >&2; exit 2; }
 [[ "$REFINE_INIT" =~ ^(fused|lowop)(,(fused|lowop))*$ ]] || { echo "ERROR: REFINE_INIT must be fused, lowop or fused,lowop (got '$REFINE_INIT')" >&2; exit 2; }
 [[ "$FRAME_POINTS_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: FRAME_POINTS_MAX must be a whole number (got '$FRAME_POINTS_MAX')" >&2; exit 2; }
 dedup_csv() { awk -v RS=',' 'NF && !seen[$1]++ {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$1" | tr -d '\n'; }
@@ -192,6 +199,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "out_repo=${OUT_REPO:-none} pw_home=$PW_HOME bundle=$BUNDLE data_mount=${DATA_MOUNT:-none}"
   echo "diag_only=$DIAG_ONLY boot_envs=$PW_BOOT_ENVS boot_args=${BOOT_ARGS[*]}"
   echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
+  echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only; the scored held-out pose is interp, p0_eval 5.4-1)"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -359,6 +367,7 @@ s_eval() {  # $1 = methods (comma list), $2.. = session folders
   local methods="$1"; shift
   local extra=(--ref "$REF" --skip-existing)
   [ "$RUN_SFM" = 1 ] && extra+=(--run-sfm)
+  [ "$HELDOUT_POSE" != interp ] && extra+=(--heldout-pose "$HELDOUT_POSE")
   has_code "$methods" X-REF && extra+=(--refine-from "$REFINE_FROM" --refine-steps "$REFINE_STEPS" --refine-init "$REFINE_INIT")
   cd "$PW_REPO" && export PYTHONPATH="$PW_REPO" PW_VENVS="$PW_HOME/venvs" PATCHWORK_VENVS="$PW_HOME/venvs" \
     PATCHWORK_PY_FF="$PW_HOME/venvs/ff/bin/python" PATCHWORK_PY_DA3="$PW_HOME/venvs/da3/bin/python" HF_HOME="$PW_HOME/hf" \

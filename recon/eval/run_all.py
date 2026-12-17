@@ -2,7 +2,7 @@
 
     python -m recon.eval run --sessions <export root or one session> --out <results root> \
         [--methods FF-MA,FF-DA3,FF-VG,FF-PI3] [--durations 15,30,60] [--gt-root <gt_lidar root>] \
-        [--ttpo off|full|split] [--run-sfm] [--b1-init FF-VG]
+        [--ttpo off|full|split] [--heldout-pose interp|ref_sim3,ttpo] [--run-sfm] [--b1-init FF-VG]
 
 Per session: validate (contracts) -> choose the pose reference (S: derived/sfm_*, A: device
 poses) -> optional reference SfM -> session alignment to ground-truth ENU (once) -> for each
@@ -203,6 +203,8 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
     rdir.mkdir(parents=True, exist_ok=True)
     blank = []
     split_scores = []
+    hp_frames = []  # T-018: held-out pose diagnostics (only with --heldout-pose beyond interp)
+    hp_modes = getattr(a, "heldout_pose_modes", ["interp"])
     for n_h, h in enumerate(split.heldout_ids):
         if h not in split.neighbours:
             flags.append(f"HELDOUT_{h}_NO_NEIGHBOURS")
@@ -233,6 +235,8 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
                     vals.append((ap.psnr(img_t, gt_img, mask=score), ap.ssim(img_t, gt_img, mask=score)))
                 split_scores.append({"frame_id": h, "psnr_db": float(np.mean([v[0] for v in vals])), "ssim": float(np.mean([v[1] for v in vals]))})
         pairs.append((h, img, gt_img, alpha))
+        if len(hp_modes) > 1:
+            hp_frames.append({"h": h, "fa": fa, "fb": fb, "T_interp": Th, "k_eval": ke, "gt": gt_img, "img": img})
         if n_h < a.save_renders:
             Image.fromarray((np.clip(img, 0, 1) * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_render.png")
             Image.fromarray((gt_img * 255).round().astype(np.uint8)).save(rdir / f"{h:06d}_gt.png")
@@ -248,6 +252,8 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
         app["ttpo_" + a.ttpo] = {"psnr_db": float(np.mean([s["psnr_db"] for s in split_scores])) if split_scores else None,
                                  "ssim": float(np.mean([s["ssim"] for s in split_scores])) if split_scores else None,
                                  "heldout_leak": a.ttpo == "full", "params": heldout.TTPO_PARAMS}
+    if len(hp_modes) > 1:
+        app["heldout_pose_diag"] = heldout_pose_diagnostics(mo, render, hp_frames, pose_align, ref_poses, hp_modes, run_dir, a, flags)
     r["appearance"] = app
     if blank and np.mean([b >= EMPTY_BLANK_FRACTION for b in blank]) == 1.0:
         r["status"] = "EMPTY"
@@ -256,6 +262,28 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
     sanity_and_diagnostics(sess, mo, ids, pos, kk, render, rname, r, flags, a, run_dir)
     # ------------------------------------------------------------ geometry
     r["geometry"] = geometry_for(mo, pose_align, align_info, gt, flags)
+
+
+def heldout_pose_diagnostics(mo: MethodOutput, render, frames: list, pose_align: Optional[dict], ref_poses: dict, modes: list,
+                             run_dir: Path, a, flags: list) -> dict:
+    """T-018: the same Gaussians from the interp / ref_sim3 / ttpo held-out poses + 2D registration bound (diagnostic
+    columns only; appearance.psnr_db etc. stay the interp score of p0_eval 5.4-1)."""
+    from recon.eval import heldout_diag
+
+    ttpo_fn = None
+    if "ttpo" in modes:
+        from recon.eval.render import gsplat_available
+
+        if a.device != "cpu" and gsplat_available():
+            ttpo_fn = lambda T0, ke, gt, scene: heldout.ttpo(mo.gaussians, T0, ke, gt, None, scene, device=a.device)  # noqa: E731
+    try:
+        d = heldout_diag.run(frames, render, mo.gaussians, pose_align, ref_poses or {}, modes, run_dir, use_lpips=a.lpips,
+                             lpips_device=a.device if a.device != "cpu" else "cpu", ttpo_fn=ttpo_fn)
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never cost the primary score
+        flags.append(f"HELDOUT_POSE_DIAG_FAILED: {type(exc).__name__}: {exc}")
+        return {"modes": modes, "error": f"{type(exc).__name__}: {exc}"}
+    flags.append(f"HELDOUT_POSE_DIAG {d['verdict']}: {d['verdict_note']} (T-018, diagnostic; primary score unchanged)")
+    return d
 
 
 WRAPPER_REPROJ_PX = 2.0  # T-016: median reprojection of the wrapper's own points above this = conversion suspect
@@ -817,6 +845,9 @@ def parse_args(argv=None):
     ap_.add_argument("--run-sfm", action="store_true", help="run GLOMAP + COLMAP reference SfM if derived/sfm_glomap_* is missing")
     ap_.add_argument("--sfm-cross", default="incremental", choices=["incremental", "none"], help="cross tool for sigma_S")
     ap_.add_argument("--ttpo", default="off", choices=heldout.TTPO_MODES, help="off (default, HD-23) | full (leaky, sensitivity) | split")
+    ap_.add_argument("--heldout-pose", default="interp",
+                     help="T-018 diagnostics: comma list of interp|ref_sim3|ttpo (or all). The scored held-out pose is ALWAYS "
+                          "interp (p0_eval 5.4-1); the others only add appearance.heldout_pose_diag columns")
     ap_.add_argument("--renderer", default="auto", choices=["auto", "gsplat", "cpu"])
     ap_.add_argument("--device", default="cuda")
     ap_.add_argument("--no-lpips", dest="lpips", action="store_false")
@@ -839,6 +870,12 @@ def parse_args(argv=None):
     a.configs = [c.strip() for c in a.configs.split(",") if c.strip()]
     a.durations = [int(d) for d in a.durations.split(",") if d.strip()]
     a.weights = dict(kv.split("=", 1) for kv in a.weights.split(",") if "=" in kv)
+    try:
+        from recon.eval.heldout_diag import parse_modes
+
+        a.heldout_pose_modes = parse_modes(a.heldout_pose)
+    except ValueError as exc:
+        ap_.error(str(exc))
     unknown = [m for m in a.methods if m not in all_specs()]
     if unknown:
         ap_.error(f"unknown methods {unknown}")

@@ -40,6 +40,13 @@ COLS = [  # (label, key, format)
     ("자세 변화 회전 RMS °", "refine.pose_delta_rot_rms_deg", ".3f"),
     ("자세 변화 이동 RMS %", "_dtrans_pct", ".3f"),
     ("ATE %", "pose.ate_pct", ".3f"),
+    # T-018 (diagnostic, only with HELDOUT_POSE): same Gaussians from other held-out poses; the scored value stays 보류 PSNR
+    ("진단: 기준자세 PSNR", "appearance.heldout_pose_diag.ref_sim3.psnr_db", ".2f"),
+    ("진단: 기준자세 LPIPS", "appearance.heldout_pose_diag.ref_sim3.lpips_alex", ".3f"),
+    ("진단: TTPO PSNR", "appearance.heldout_pose_diag.ttpo.psnr_db", ".2f"),
+    ("진단: 2D정합 상한", "appearance.heldout_pose_diag.interp_reg2d_psnr_db", ".2f"),
+    ("진단: 보간 어긋남 px", "appearance.heldout_pose_diag.pose_shift_px_median", ".1f"),
+    ("진단: 판정", "appearance.heldout_pose_diag.verdict", "s"),
 ]
 
 
@@ -142,6 +149,17 @@ def build(results: Path, out: Path, duration: int = 30) -> Path:
                     if t:
                         cells.append(f"<figure><img src='{t}'><figcaption>{html.escape(label(r))}</figcaption></figure>")
                 gal = f"<div class='strip'>{''.join(cells)}</div>"
+        hp = ""
+        for r in ok:
+            pics = (get(r, "appearance.heldout_pose_diag.pictures") or [])
+            run = results / key / f"{r['method']}_{r['config']}_{dsel}s"
+            cells = [f"<figure><img src='{img_b64(run / pth, 1280, 80)}'><figcaption>{html.escape(label(r))} · {html.escape(pth)}</figcaption></figure>"
+                     for pth in pics if (run / pth).is_file()]
+            if cells:
+                hp += f"<div class='strip'>{''.join(cells)}</div>"
+        if hp:
+            gal += ("<h3>T-018 보류 자세 진단: 실제 | 보간(채점) | 기준자세 Sim3 | TTPO</h3>"
+                    "<p class='note'>진단용. 채점 값(보류 PSNR)은 보간 자세 그대로다(p0_eval 5.4-1).</p>" + hp)
         parts.append(f"<section><h2>{html.escape(key)} · {dsel}초</h2><div class='wrap'><table><thead><tr><th>실행</th>{th}</tr></thead>"
                      f"<tbody>{''.join(trs)}</tbody></table></div><h3>보류 프레임 하나: 실제 대 렌더</h3>{gal or '<p>렌더 없음</p>'}</section>")
     page = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>T-017 비교: 직접 융합 · A(짧은 최적화) · B(AnySplat)</title>

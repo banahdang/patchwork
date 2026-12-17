@@ -271,3 +271,18 @@ F-01~F-10이 통과하고 첫 실행까지 끝나면 서버에서 `bash ~/pw/pat
 - CPU 렌더러(`cpu-zbuffer`) 수치는 시험·예시용이다. 실제 결과는 gsplat 렌더러로만 낸다.
 - 보낼 수 없는 파일: export에는 jpg·png·csv·json·txt만 허용한다(`derived/` 아래 `.npy`만 예외). 참조 SfM의 COLMAP 이진 모델(`.bin`) 등은 맥에서 push하지 않는다(서버에서 만든다).
 - 맥 화면 스크린숏은 아직 없다(콘솔 화면 이름은 Verda가 바꿀 수 있음). 막히면 화면을 S2에 보낸다.
+
+## T-018: 보류 자세 진단 (`--heldout-pose`, HF 작업 `HELDOUT_POSE`)
+
+채점하는 보류 자세는 언제나 `interp`(방법 자세 k−1, k+1의 중간값, p0_eval 5.4-1)다. 기본값 `interp`이면 아무것도 더하지 않는다.
+`--heldout-pose interp,ref_sim3,ttpo`(또는 `all`)이면 실행마다 `appearance.heldout_pose_diag`, `heldout_pose_diag.csv`,
+`diag/heldout_pose_<id>.jpg`가 생긴다(`recon/eval/heldout_diag.py`).
+
+- `ref_sim3`: 기준 자세 k를 자세 지표의 Sim3 역변환으로 모델 좌표계에 옮긴 값. 공정성: 모든 방법에 같은 규칙, Sim3는 **입력 프레임만**으로
+  추정(ATE와 같은 정렬), 보류 프레임의 픽셀·자세는 변환 추정에 쓰지 않는다. 성질 차이: 방법의 k 자세 오차가 외관 값에서 빠진다(Sim3 잔차만 남음).
+  "카메라를 바로 줬을 때의 렌더 품질"로 읽고, 자세 품질은 POS 지표로만 본다. 보류 프레임의 기준 자세가 있어야 한다(DL3DV: 있음, S 경로 참조 SfM: 없음, 4.2-5).
+- `ttpo`: 현행 TTPO(SA1a, 프레임 전체, 누출 있음), gsplat + CUDA에서만.
+- 2D 정합 상한, interp 대 기준 자세 차(°, 장면 크기 대비 %, px), 기준 궤적 자체의 중간값 오차, 판정 `PLACEMENT`(ref_sim3가 3 dB 이상 높음) /
+  `PLACEMENT_MINOR` / `QUALITY` / `UNDECIDED`.
+
+`python -m recon.eval.heldout_sim --out <dir>`: 걸으며 2 fps로 찍을 때 중간값 오차를 합성 궤적으로 추정한다.
