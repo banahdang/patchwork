@@ -100,5 +100,6 @@ class DA3Method(Method):
                 valid &= confidence_mask(np.asarray(pred.conf), percentile=40.0)
             out = output_from_pointmaps(prepped, pts, c2w, ks, valid,
                                         {"is_metric": int(getattr(pred, "is_metric", 0)), "scale_factor": getattr(pred, "scale_factor", None),
-                                         "model_hw": [h, w], "config": config})
+                                         "model_hw": [h, w], "config": config},
+                                        model_input=(pred.processed_images[0] if getattr(pred, "processed_images", None) is not None else None))
         return out

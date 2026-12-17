@@ -86,6 +86,30 @@ def render_cpu(g: Gaussians, c2w_gl: np.ndarray, k: dict, width: int, height: in
     return rgb.reshape(height, width, 3), alpha.reshape(height, width)
 
 
+def render_points_cpu(points: np.ndarray, colors: np.ndarray, c2w_gl: np.ndarray, k: dict, width: int, height: int,
+                      near: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """T-016b: plain point projection (one pixel per point, nearest depth wins), no splat size, no opacity, no gsplat.
+    Same view matrix and K as the renderers above. Returns (rgb HxWx3 in [0,1], hit HxW bool)."""
+    V = viewmat_cv(c2w_gl)
+    pc = (V[:3, :3] @ np.asarray(points, float).T).T + V[:3, 3]
+    z = pc[:, 2]
+    ok = z > near
+    u = np.floor(k["fx"] * pc[ok, 0] / z[ok] + k["cx"]).astype(np.int64)
+    v = np.floor(k["fy"] * pc[ok, 1] / z[ok] + k["cy"]).astype(np.int64)
+    col = np.asarray(colors, float)[ok]
+    zz = z[ok]
+    ins = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    flat, zz, col = v[ins] * width + u[ins], zz[ins], col[ins]
+    order = np.lexsort((zz, flat))  # by pixel, then depth: the first of each pixel is the nearest
+    flat, col = flat[order], col[order]
+    first = np.r_[True, flat[1:] != flat[:-1]]
+    rgb = np.zeros((width * height, 3))
+    hit = np.zeros(width * height, bool)
+    rgb[flat[first]] = col[first]
+    hit[flat[first]] = True
+    return rgb.reshape(height, width, 3), hit.reshape(height, width)
+
+
 class GsplatRenderer:
     """Thin wrapper keeping the Gaussians on the GPU between views."""
 

@@ -75,5 +75,6 @@ class Pi3Method(Method):
             h, w = pts.shape[1:3]
             mask = conf > 0.1
             ks = [focal_from_local_points(local[i], w, h, mask[i]) for i in range(len(prepped))]
-            out = output_from_pointmaps(prepped, pts, c2w, ks, mask, {"model_hw": [h, w], "intrinsics": "fitted from local points", "config": config})
+            out = output_from_pointmaps(prepped, pts, c2w, ks, mask, {"model_hw": [h, w], "intrinsics": "fitted from local points", "config": config},
+                                        model_input=imgs[0])
         return out

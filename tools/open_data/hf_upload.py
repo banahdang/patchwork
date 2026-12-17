@@ -4,7 +4,7 @@
 
 Staged (under runs/<tag>/ in the repo):
   logs/, status.json, timings.csv, cost.json            from <run>/
-  reports/  results.csv, report.html, *.json, *.csv, *.png, *.txt, method_out/cameras.npz, status.json,
+  reports/  results.csv, report.html, *.json, *.csv, *.png, *.txt, diag_*.jpg, method_out/cameras.npz, status.json,
             splat.spz (<= --spz-max-mb each)              from <run>/reports (eval_reports)
   sessions/ meta.json, frames.csv, intrinsics.json, derived/*/{sfm_meta.json,poses.csv,intrinsics.json}
 Never staged: rgb/ frames, gaussians.ply, _stage_*/ folders, *.npy point clouds, anything over --max-file-mb.
@@ -21,7 +21,7 @@ import shutil
 import sys
 from pathlib import Path
 
-REPORT_KEEP = ("*.json", "*.csv", "*.html", "*.png", "*.txt", "*.log", "cameras.npz", "*.spz")
+REPORT_KEEP = ("*.json", "*.csv", "*.html", "*.png", "*.txt", "*.log", "cameras.npz", "*.spz", "diag_*.jpg")  # T-016b: diag pictures
 REPORT_DROP = ("*.ply", "*.npy", "*.npz")
 SESSION_KEEP = ("meta.json", "frames.csv", "intrinsics.json", "sfm_meta.json", "poses.csv", "fetch.json")
 

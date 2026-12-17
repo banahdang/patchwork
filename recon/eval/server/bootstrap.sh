@@ -4,6 +4,7 @@
 #   bash bootstrap.sh            # phase 1: MapAnything, DA3, VGGT, pi3, gsplat baselines, SfM, metrics
 #   bash bootstrap.sh --phase2   # + AnySplat (separate env, torch 2.2 / cu121, builds pytorch3d: slow)
 #   bash bootstrap.sh --no-weights --no-selftest
+#   PW_BOOT_ENVS=ff bash bootstrap.sh   # T-016b: only the ff env (MapAnything, VGGT, pi3, gsplat); default "ff da3"
 #
 # Safe to re-run: finished steps are skipped. Log: $PW_DATA/bootstrap.log.
 # The private repo is cloned with a read-only deploy key (preferred) or a read-only token
@@ -23,7 +24,7 @@ for arg in "$@"; do
     --phase2) PHASE2=1 ;;
     --no-weights) WEIGHTS=0 ;;
     --no-selftest) SELFTEST=0 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) die "unknown option $arg" ;;
   esac
 done
@@ -125,7 +126,10 @@ fi
 uv pip freeze --python "$PW_VENVS/ff/bin/python" > "$PW_REPORTS/_env/freeze_ff.txt"
 
 # ---------------------------------------------------------------- 6. env "da3": Depth Anything 3 (numpy<2, xformers)
-if [ ! -x "$PW_VENVS/da3/bin/python" ]; then
+# T-016b: PW_BOOT_ENVS (default "ff da3") lets a diagnostic job (hf_job_entry.sh DIAG_ONLY=1) skip the da3 env when it
+# runs one ff method only. ff is always built (orchestrator, gsplat, metrics).
+case " ${PW_BOOT_ENVS:-ff da3} " in *" da3 "*) BOOT_DA3=1 ;; *) BOOT_DA3=0; log "env da3 skipped (PW_BOOT_ENVS=${PW_BOOT_ENVS})" ;; esac
+if [ "$BOOT_DA3" -eq 1 ] && [ ! -x "$PW_VENVS/da3/bin/python" ]; then
   log "env da3"
   uv venv --python 3.12 "$PW_VENVS/da3"
 fi
@@ -134,13 +138,13 @@ DAPIP=(uv pip install --python "$PW_VENVS/da3/bin/python")
 # and tqdm at module level, but none of them is in the upstream pyproject/requirements (checked at 3d835ec, 2026-07-27).
 # The check imports depth_anything_3.api itself, so a missing undeclared module reinstalls instead of crashing in the run.
 DA3_UNDECLARED=(addict matplotlib tqdm)
-if ! "$PW_VENVS/da3/bin/python" -c "import torch, depth_anything_3.api, addict, matplotlib, tqdm, scipy, pynvml" 2>/dev/null; then
+if [ "$BOOT_DA3" -eq 1 ] && ! "$PW_VENVS/da3/bin/python" -c "import torch, depth_anything_3.api, addict, matplotlib, tqdm, scipy, pynvml" 2>/dev/null; then
   "${DAPIP[@]}" torch==2.5.1 torchvision==0.20.1 xformers==0.0.28.post3 --index-url "$TORCH_IDX"
   "${DAPIP[@]}" -e "$PW_EXT/Depth-Anything-3"
   "${DAPIP[@]}" "${DA3_UNDECLARED[@]}" scipy pillow "laspy[lazrs]" pyproj nvidia-ml-py jsonschema
   "$PW_VENVS/da3/bin/python" -c "import depth_anything_3.api" || { log "da3: depth_anything_3.api still does not import"; exit 1; }
 fi
-uv pip freeze --python "$PW_VENVS/da3/bin/python" > "$PW_REPORTS/_env/freeze_da3.txt"
+[ "$BOOT_DA3" -eq 1 ] && uv pip freeze --python "$PW_VENVS/da3/bin/python" > "$PW_REPORTS/_env/freeze_da3.txt"
 
 # ---------------------------------------------------------------- 7. env "anysplat" (phase 2)
 if [ "$PHASE2" -eq 1 ]; then

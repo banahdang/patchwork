@@ -87,6 +87,133 @@ def pointmap_consistency(p: Prepped, world_pts: np.ndarray, c2w_gl: np.ndarray, 
             "fx_implied_ratio": fx_fit / k_model["fx"], "fy_implied_ratio": fy_fit / k_model["fy"]}
 
 
+DIAG_OWN_POINTS_MAX = 60000  # own-frame points kept per check frame for the run_all point render (T-016b; npz, never uploaded)
+DIAG_PAIRS_MAX = 12
+
+
+def check_indices(n: int) -> list[int]:
+    """Positions of the input-view check frames (same choice as run_all.sanity_and_diagnostics: first, middle, last)."""
+    return sorted({0, n // 2, n - 1}) if n else []
+
+
+def cross_view_consistency(world_pts, c2w_gl, k_model, mask, f: int, max_pairs: int = DIAG_PAIRS_MAX, max_n: int = 20000) -> dict:
+    """T-016b: do OTHER frames' points agree with frame f's own depth? Frame g's kept points are projected into f
+    (model pixels, f's pose and K) and compared with f's own depth at the pixel they land on.
+
+    rel = (z_g - z_f) / z_f.  A consistent multi-view model has |rel| of a few 0.1 %; points with rel < -5 % sit clearly in
+    front of f's surface and occlude it when all frames are splatted together (ghost layers / floaters), which lowers the
+    input-view PSNR although every frame is self-consistent (wrapper_reproj_px ~ 0)."""
+    from recon.eval.gaussians import world_to_camera_cv
+
+    n = len(world_pts)
+    h, w = mask.shape[1:3]
+    pf = world_to_camera_cv(c2w_gl[f], world_pts[f].reshape(-1, 3)).reshape(h, w, 3)
+    zf = np.where(mask[f] & (pf[..., 2] > 0), pf[..., 2], np.nan)
+    others = [g for g in range(n) if g != f]
+    if len(others) > max_pairs:
+        others = [others[int(round(i))] for i in np.linspace(0, len(others) - 1, max_pairs)]
+    k = k_model[f]
+    rels, per = [], []
+    for g in others:
+        vv, uu = np.nonzero(mask[g])
+        if not len(vv):
+            continue
+        step = max(1, len(vv) // max_n)
+        pc = world_to_camera_cv(c2w_gl[f], world_pts[g][vv[::step], uu[::step]])
+        ok = pc[:, 2] > 1e-9
+        pc = pc[ok]
+        u = np.floor(k["fx"] * pc[:, 0] / pc[:, 2] + k["cx"]).astype(np.int64)
+        v = np.floor(k["fy"] * pc[:, 1] / pc[:, 2] + k["cy"]).astype(np.int64)
+        ins = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        if not ins.any():
+            continue
+        z0 = zf[v[ins], u[ins]]
+        good = np.isfinite(z0)
+        if not good.any():
+            continue
+        r = (pc[ins, 2][good] - z0[good]) / z0[good]
+        rels.append(r)
+        per.append({"g": int(g), "n": int(len(r)), "abs_rel_median": float(np.median(np.abs(r))), "front_5pct": float(np.mean(r < -0.05))})
+    if not rels:
+        return {"frame_pos": int(f), "n_pairs": 0}
+    r = np.concatenate(rels)
+    a = np.abs(r)
+    return {"frame_pos": int(f), "n_pairs": len(per), "n": int(len(r)), "abs_rel_median": float(np.median(a)),
+            "abs_rel_p90": float(np.percentile(a, 90)), "front_2pct": float(np.mean(r < -0.02)), "front_5pct": float(np.mean(r < -0.05)),
+            "behind_5pct": float(np.mean(r > 0.05)), "pairs": per}
+
+
+def _zbuffer(flat: np.ndarray, z: np.ndarray, col: np.ndarray, n_pix: int) -> tuple[np.ndarray, np.ndarray]:
+    order = np.lexsort((z, flat))
+    flat, col = flat[order], col[order]
+    first = np.r_[True, flat[1:] != flat[:-1]] if len(flat) else np.zeros(0, bool)
+    img = np.zeros((n_pix, 3), np.float32)
+    hit = np.zeros(n_pix, bool)
+    img[flat[first]] = col[first]
+    hit[flat[first]] = True
+    return img, hit
+
+
+def multiview_point_render(prepped, world_pts, c2w_gl, k_model, mask, f: int) -> dict:
+    """T-016b (E): frame f seen through ALL frames' raw points (before the point -> Gaussian merge), plain z-buffer at model
+    resolution, compared with the model's own input image of f. Own points alone reproduce the image (identity up to the
+    mask); if other frames put points in front of f's surface (multi-view inconsistent depth), the nearest-wins picture
+    degrades although every frame is self-consistent. No GT, no gsplat, no voxel merge."""
+    from recon.eval.gaussians import world_to_camera_cv
+    from recon.eval.metrics import appearance as ap
+
+    h, w = mask.shape[1:3]
+    k = k_model[f]
+    flats, zs, cols, own_flat = [], [], [], None
+    for g in range(len(world_pts)):
+        m = mask[g]
+        P = world_pts[g][m]
+        C = prepped[g].array[m] if prepped[g].array.shape[:2] == m.shape else np.zeros((len(P), 3), np.float32)
+        pc = world_to_camera_cv(c2w_gl[f], P)
+        ok = pc[:, 2] > 1e-9
+        pc, C = pc[ok], C[ok]
+        u = np.floor(k["fx"] * pc[:, 0] / pc[:, 2] + k["cx"]).astype(np.int64)
+        v = np.floor(k["fy"] * pc[:, 1] / pc[:, 2] + k["cy"]).astype(np.int64)
+        ins = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        flats.append(v[ins] * w + u[ins])
+        zs.append(pc[ins, 2].astype(np.float32))
+        cols.append(np.asarray(C[ins], np.float32))
+        if g == f:
+            own_flat = (flats[-1], zs[-1], cols[-1])
+    ref = np.asarray(prepped[f].array, np.float64)
+    img_o, hit_o = _zbuffer(*own_flat, h * w)
+    img_a, hit_a = _zbuffer(np.concatenate(flats), np.concatenate(zs), np.concatenate(cols), h * w)
+    img_o, hit_o, img_a, hit_a = img_o.reshape(h, w, 3), hit_o.reshape(h, w), img_a.reshape(h, w, 3), hit_a.reshape(h, w)
+    both = hit_o & hit_a
+    out = {"frame_id": int(prepped[f].frame_id), "model_wh": [int(w), int(h)],
+           "own_psnr_db": ap.psnr(img_o, ref, mask=hit_o) if hit_o.any() else None,
+           "all_psnr_db": ap.psnr(img_a, ref, mask=both) if both.any() else None,
+           "own_hit_pct": float(100 * hit_o.mean()), "all_hit_pct": float(100 * hit_a.mean())}
+    return out, (np.clip(img_a, 0, 1) * 255).round().astype(np.uint8)
+
+
+def image_preview(arr) -> np.ndarray:
+    """Any HxWx3 / 3xHxW / 1x3xHxW array (0-1, 0-255 or normalised) -> uint8 HxWx3, per-image min-max stretch.
+    Geometry (crop / pad / rotation) is what this is for; colours of a normalised tensor are only approximate."""
+    a = np.asarray(to_numpy(arr), np.float64)
+    while a.ndim > 3:
+        a = a[0]
+    if a.ndim == 3 and a.shape[0] in (1, 3) and a.shape[-1] not in (1, 3):
+        a = np.transpose(a, (1, 2, 0))
+    if a.ndim == 2:
+        a = a[..., None]
+    if a.shape[-1] == 1:
+        a = np.repeat(a, 3, -1)
+    lo, hi = np.nanmin(a), np.nanmax(a)
+    if 0.0 <= lo and hi <= 1.0 + 1e-6:
+        a = a
+    elif 0.0 <= lo and hi <= 255.0 + 1e-6 and hi > 1.0:
+        a = a / 255.0
+    else:
+        a = (a - lo) / max(hi - lo, 1e-12)
+    return (np.clip(a, 0, 1) * 255).round().astype(np.uint8)
+
+
 def wrapper_diagnostics(prepped: Sequence[Prepped], world_pts, c2w_gl, k_model, mask) -> dict:
     """Resolutions, intrinsics and point-map consistency (T-016) for status/extra/result JSON."""
     p0 = prepped[0]
@@ -126,6 +253,7 @@ def output_from_pointmaps(
     k_model: Sequence[dict],  # intrinsics at model resolution
     mask: np.ndarray,  # (N,H,W) bool, after the model's default confidence rule
     extra: Optional[dict] = None,
+    model_input=None,  # T-016b: the tensor/array that actually went into the model for the FIRST frame (preview only)
 ) -> MethodOutput:
     pts, cols, depth, focal, dist = [], [], [], [], []
     for i, p in enumerate(prepped):
@@ -151,6 +279,26 @@ def output_from_pointmaps(
     def later(o: MethodOutput) -> None:  # outside the timed stages (worker: save() after the repeats)
         diag = o.extra.setdefault("diagnostics", {})
         diag["wrapper"] = wrapper_diagnostics(prepped, world_pts, c2w_gl, k_model, mask)
+        chk = check_indices(len(prepped))
+        diag["cross_view"] = [cross_view_consistency(world_pts, c2w_gl, k_model, mask, f) for f in chk]
+        diag["multiview_render"] = []
+        for f in chk:
+            info, pic = multiview_point_render(prepped, world_pts, c2w_gl, k_model, mask, f)
+            diag["multiview_render"].append(info)
+            o.diag_images[f"allframes_points_{info['frame_id']:06d}"] = pic
+        diag["frames"] = {"gaussians": "method_world", "cameras": "method_world",
+                          "note": "wrapper output: Gaussians and input cameras in the same (model) world; run_all renders there, Sim3 only for pose metrics"}
+        o.extra.setdefault("frames", diag["frames"])
+        fid0 = prepped[0].frame_id
+        o.diag_images[f"model_input_{fid0:06d}"] = image_preview(prepped[0].array if model_input is None else model_input)
+        diag["model_input"] = {"frame_id": int(fid0), "source": "prepped array" if model_input is None else "model tensor",
+                               "shape": list(np.shape(to_numpy(prepped[0].array if model_input is None else model_input)))}
+        for f in chk:
+            m = mask[f]
+            P = world_pts[f][m]
+            C = prepped[f].array[m] if prepped[f].array.shape[:2] == m.shape else np.zeros((len(P), 3))
+            step = max(1, len(P) // DIAG_OWN_POINTS_MAX)
+            o.diag_points[int(prepped[f].frame_id)] = (P[::step].astype(np.float32), (np.clip(C[::step], 0, 1) * 255).round().astype(np.uint8))
         if alt:
             ga, ainfo = points_to_gaussians(*args, rule=alt)
             o.alt_gaussians[alt] = ga

@@ -88,6 +88,7 @@ class SyntheticMethod(Method):
             out.c2w[:, :3, 3] = s * (S @ out.c2w[:, :3, 3].T).T + t
             out.gaussians = out.gaussians.transformed(s, S, t)
             out.alt_gaussians = {k: g.transformed(s, S, t) for k, g in out.alt_gaussians.items()}
+            out.diag_points = {f: ((s * (S @ np.asarray(P, float).T).T + t).astype(np.float32), c) for f, (P, c) in out.diag_points.items()}
             out.extra["world_sim3"] = {"s": s}
         return out
 

@@ -192,12 +192,51 @@ def test_entry_dry_plan(tmp_path):
     assert p.returncode == 0, p.stderr
     rows = list(csv.DictReader(open(tmp_path / "home" / "run" / "timings.csv")))
     steps = [r["step"] for r in rows]
-    assert steps[:6] == ["env", "unpack", "base", "torch_smoke", "bootstrap", "selftest"]
-    assert steps[6:11] == [f"{x}_aaaaaaaa" for x in ("fetch", "convert", "guard", "eval", "report")]
+    # T-016b: the first scene is fetched / converted / guarded BEFORE the GPU install (a failed download costs no bootstrap)
+    assert steps[:4] == ["env", "unpack", "base", "torch_smoke"]
+    assert steps[4:7] == [f"{x}_aaaaaaaa" for x in ("fetch", "convert", "guard")]
+    assert steps[7:9] == ["bootstrap", "selftest"]
+    assert steps[9:11] == ["eval_aaaaaaaa", "report_aaaaaaaa"]
+    assert steps[11:16] == [f"{x}_bbbbbbbb" for x in ("fetch", "convert", "guard", "eval", "report")]
     assert all(r["status"] == "dry" for r in rows) and len(steps) == 16
     assert "20240101_open_003" in p.stdout and "20240101_open_004" in p.stdout  # second scene gets seq 3, 4
     st = json.loads((tmp_path / "home" / "run" / "status.json").read_text())
     assert st["state"] == "ok"
+
+
+def test_entry_diag_only_is_one_method_one_session_30s(tmp_path):
+    p = _entry({"STAGE": "dry", "SCENES": f"{H1},{H2}", "FRAMES": "60,120", "DIAG_ONLY": "1"}, tmp_path)
+    assert p.returncode == 0, p.stderr
+    plan = (tmp_path / "home" / "run" / "plan.txt").read_text()
+    assert "frames=60 durations=30 methods=FF-MA " in plan and "selftest=none" in plan
+    assert "boot_envs=ff boot_args=--no-selftest --no-weights" in plan
+    steps = [r["step"] for r in csv.DictReader(open(tmp_path / "home" / "run" / "timings.csv"))]
+    assert steps == ["env", "unpack", "base", "torch_smoke", "fetch_aaaaaaaa", "convert_aaaaaaaa", "guard_aaaaaaaa", "bootstrap",
+                     "eval_aaaaaaaa", "report_aaaaaaaa"]
+    assert "20240101_open_001" in p.stdout and "20240101_open_002" not in p.stdout  # one session only
+    da3 = _entry({"STAGE": "dry", "SCENES": H1, "DIAG_ONLY": "1", "DIAG_METHOD": "FF-DA3"}, tmp_path / "da3")
+    assert da3.returncode == 0 and "methods=FF-DA3 " in da3.stdout and "boot_envs=ff da3 " in da3.stdout
+
+
+def test_entry_fetch_failure_skips_the_gpu_install(tmp_path):
+    """T-016b: env/unpack/base pass (fakes), the dataset is missing -> fetch fails -> bootstrap and eval are skipped."""
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    for name, body in (("nvidia-smi", "echo fake-gpu"), ("uv", "exit 0"), ("nvcc", "echo fake")):
+        (fake / name).write_text(f"#!/bin/sh\n{body}\n")
+        (fake / name).chmod(0o755)
+    home = tmp_path / "home"
+    hub = home / "venvs" / "hub" / "bin"
+    hub.mkdir(parents=True)
+    (hub / "python").symlink_to(sys.executable)
+    (tmp_path / "mount").mkdir()
+    p = _entry({"STAGE": "one", "SCENES": H1, "NO_UPLOAD": "1", "PW_REPO": str(REPO), "DATA_MOUNT": str(tmp_path / "mount"),
+                "PW_EXTRA_PATH": str(fake), "PATH": "/usr/bin:/bin"}, tmp_path)
+    assert p.returncode == 1, (p.stdout, p.stderr)
+    rows = {r["step"]: r["status"] for r in csv.DictReader(open(home / "run" / "timings.csv"))}
+    assert rows["env"] == "ok" and rows["base"] == "ok" and rows["fetch_aaaaaaaa"].startswith("FAIL")
+    assert rows["bootstrap"] == "skipped" and rows["eval_aaaaaaaa"] == "skipped"
+    assert json.loads((home / "run" / "status.json").read_text())["state"] == "failed:fetch_aaaaaaaa"
 
 
 @pytest.mark.parametrize("env,msg", [
@@ -216,6 +255,8 @@ def test_entry_dry_plan(tmp_path):
     ({"STAGE": "dry", "DEADLINE_MIN": "soon"}, "DEADLINE_MIN must be"),
     ({"STAGE": "dry", "SPENT_USD": "30"}, "already reaches BUDGET_CAP_USD"),
     ({"STAGE": "dry", "SPENT_USD": "31.5"}, "already reaches BUDGET_CAP_USD"),
+    ({"STAGE": "dry", "DIAG_ONLY": "yes"}, "DIAG_ONLY must be 0 or 1"),
+    ({"STAGE": "dry", "DIAG_ONLY": "1", "DIAG_METHOD": "FF-MA,FF-VG"}, "DIAG_METHOD must be one method code"),
 ])
 def test_entry_rejects_bad_settings(tmp_path, env, msg):
     p = _entry(env, tmp_path)

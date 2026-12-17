@@ -41,6 +41,13 @@ CSV_COLUMNS = [
     ("p2g_inflation_p50", "diagnostics.point_to_gaussian.footprint_inflation.p50"),
     ("wrapper_model_wh", "diagnostics.wrapper.model_wh"), ("wrapper_reproj_px", "diagnostics.wrapper.reproj_px_full_median"),
     ("wrapper_fx_ratio", "diagnostics.wrapper.fx_implied_ratio_median"), ("wrapper_fy_ratio", "diagnostics.wrapper.fy_implied_ratio_median"),
+    # T-016b: gsplat-free point projections, multi-view consistency, predicted vs reference K, verdict
+    ("iv_cpu_points_all_db", "sanity.cpu_points_all_psnr_covered_db"), ("iv_cpu_points_own_db", "sanity.cpu_points_own_psnr_covered_db"),
+    ("iv_gsplat_covered_db", "sanity.input_view_psnr_covered_db"), ("xview_front_5pct", "sanity.cross_view_front_5pct"),
+    ("xview_abs_rel_med", "sanity.cross_view_abs_rel_median"), ("k_ref_fx_ratio", "sanity.k_ref_fx_ratio"),
+    ("k_ref_fy_ratio", "sanity.k_ref_fy_ratio"), ("iv_scale_half_db", "sanity.psnr_scale_half_covered_db"),
+    ("mv_raw_all_db", "sanity.multiview_all_psnr_db"), ("mv_raw_own_db", "sanity.multiview_own_psnr_db"), ("gauss_own_nn_rel", "sanity.gauss_own_nn_rel"),
+    ("iv_cpu_splat_db", "sanity.cpu_splat_covered_db"), ("render_vs_cpu_db", "sanity.render_vs_cpu_splat_db"), ("diag_verdict", "sanity.diag_verdict"),
     ("flags", "flags"),
 ]
 

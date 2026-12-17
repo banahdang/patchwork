@@ -26,8 +26,9 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
+from contracts import conventions as cv
 from recon.eval import geo_align, heldout, splits
-from recon.eval.gaussians import POINTS_TO_GAUSSIANS_RULE, scale_intrinsics
+from recon.eval.gaussians import POINTS_TO_GAUSSIANS_RULE, Gaussians, scale_intrinsics
 from recon.eval.methods import BASELINES, PHASE1, all_specs
 from recon.eval.methods.base import MethodOutput
 from recon.eval.metrics import appearance as ap
@@ -251,7 +252,7 @@ def evaluate(sess: Session, split: splits.Split, mo: MethodOutput, ref_name, ref
         r["status"] = "EMPTY"
         flags.append("EMPTY: every held-out render is >= 95 % blank")
     # ------------------------------------------------------------ sanity: input views must re-render well
-    sanity_and_diagnostics(sess, mo, ids, pos, kk, render, rname, r, flags, a)
+    sanity_and_diagnostics(sess, mo, ids, pos, kk, render, rname, r, flags, a, run_dir)
     # ------------------------------------------------------------ geometry
     r["geometry"] = geometry_for(mo, pose_align, align_info, gt, flags)
 
@@ -261,13 +262,21 @@ FOCAL_RATIO_TOL = 0.05
 P2G_ALT_GAIN_DB = 3.0
 
 
-def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render, rname, r: dict, flags: list, a) -> None:
+def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render, rname, r: dict, flags: list, a,
+                           run_dir: Optional[Path] = None) -> None:
     """Input-view re-render check + T-016 diagnostics (resolutions, intrinsics used, covered-pixel PSNR, holes,
     the diagnostic v2 point -> Gaussian rule, the wrapper's own reprojection error)."""
     from recon.eval.render import make_renderer
 
     chk = [ids[0], ids[len(ids) // 2], ids[-1]]
+    diag_dir = Path(run_dir) / "diag" if run_dir is not None else None
+    # the worker's pictures (model input, all-frames point renders) count against the same 2 MB per run
+    dump_bytes = [sum(q.stat().st_size for q in (Path(run_dir) / "method_out").glob("diag_*.jpg")) if run_dir is not None else 0]
     alt_render = {name: make_renderer(g, a.renderer if a.renderer != "auto" else None)[0] for name, g in mo.alt_gaussians.items()}
+    # T-016b: same Gaussians with every scale halved (diagnostic only): a big gain = splat footprint too large, not the pose/K
+    g_half = Gaussians(mo.gaussians.means, mo.gaussians.log_scales + np.log(0.5), mo.gaussians.quats_wxyz, mo.gaussians.opacity_logit,
+                       mo.gaussians.sh0, mo.gaussians.shN)
+    half_render = make_renderer(g_half, a.renderer if a.renderer != "auto" else None)[0]
     per = []
     for f in chk:
         gt_img, (W, H), (sx, sy) = heldout.load_eval_image(sess.rgb[f])
@@ -280,6 +289,19 @@ def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render
         for name, rf in alt_render.items():
             img2, _ = rf(pos[f], ke, gt_img.shape[1], gt_img.shape[0])
             row[f"psnr_alt_{name}_db"] = ap.psnr(img2, gt_img)
+        if rname.startswith("cpu"):
+            img_c, alpha_c = img, alpha
+        else:
+            from recon.eval.render import render_cpu
+
+            img_c, alpha_c = render_cpu(mo.gaussians, pos[f], ke, gt_img.shape[1], gt_img.shape[0])
+        both_c = (alpha_c >= 0.5) & cov
+        row["cpu_splat_covered_db"] = ap.psnr(img_c, gt_img, mask=alpha_c >= 0.5) if (alpha_c >= 0.5).any() else None
+        row["render_vs_cpu_splat_db"] = ap.psnr(img, img_c, mask=both_c) if both_c.any() else None
+        img_h, alpha_h = half_render(pos[f], ke, gt_img.shape[1], gt_img.shape[0])
+        cov_h = alpha_h >= 0.5
+        row["psnr_scale_half_covered_db"] = ap.psnr(img_h, gt_img, mask=cov_h) if cov_h.any() else None
+        input_view_probe(sess, mo, f, pos[f], kk[f], ke, gt_img, img, alpha, row, diag_dir, dump_bytes)
         per.append(row)
 
     def mean(key):
@@ -291,7 +313,24 @@ def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render
            "input_view_psnr_covered_db": mean("psnr_covered_db"), "input_view_hole_pct": mean("hole_pct"), "per_frame": per}
     for name in alt_render:
         san[f"input_view_psnr_alt_{name}_db"] = mean(f"psnr_alt_{name}_db")
+    for key in ("cpu_points_all_psnr_covered_db", "cpu_points_own_psnr_covered_db", "gsplat_vs_cpu_points_db", "gsplat_covered_on_point_hits_db",
+                "k_ref_fx_ratio", "k_ref_fy_ratio", "means_in_front_pct", "psnr_scale_half_covered_db", "cpu_splat_covered_db",
+                "render_vs_cpu_splat_db"):
+        san[key] = mean(key)
+    san["gauss_own_nn_rel"] = mean("gauss_own_nn_rel")
+    mv = [x for x in ((mo.extra.get("diagnostics") or {}).get("multiview_render") or []) if x.get("all_psnr_db") is not None]
+    san["multiview_own_psnr_db"] = float(np.mean([x["own_psnr_db"] for x in mv])) if mv else None
+    san["multiview_all_psnr_db"] = float(np.mean([x["all_psnr_db"] for x in mv])) if mv else None
+    xv = [x for x in ((mo.extra.get("diagnostics") or {}).get("cross_view") or []) if x.get("n_pairs")]
+    san["cross_view_front_5pct"] = float(np.mean([x["front_5pct"] for x in xv])) if xv else None
+    san["cross_view_abs_rel_median"] = float(np.median([x["abs_rel_median"] for x in xv])) if xv else None
+    san["frames"] = {"gaussians": (mo.extra.get("frames") or {}).get("gaussians", "method_world (not tagged)"),
+                     "cameras": (mo.extra.get("frames") or {}).get("cameras", "method_world (not tagged)"),
+                     "render": "mo.c2w + mo.intrinsics with mo.gaussians, no Sim3 (pose Sim3 is for pose metrics only)"}
+    san["diag_verdict"], san["diag_verdict_note"] = diag_verdict(san, (r.get("spec") or {}).get("output", "points") == "points")
+    san["diag_dump_bytes"] = dump_bytes[0]
     r["sanity"] = san
+    flags.append(f"DIAG_VERDICT {san['diag_verdict']}: {san['diag_verdict_note']} (T-016b)")
     if psnr_in < INPUT_VIEW_SANITY_DB:
         cov_db = san["input_view_psnr_covered_db"]
         why = (f"; covered pixels {cov_db:.1f} dB, holes {san['input_view_hole_pct']:.0f} %: mostly holes" if cov_db is not None and cov_db >= INPUT_VIEW_SANITY_DB
@@ -312,6 +351,128 @@ def sanity_and_diagnostics(sess: Session, mo: MethodOutput, ids, pos, kk, render
         if wr["reproj_px_full_median"] > WRAPPER_REPROJ_PX or any(x is not None and abs(x - 1.0) > FOCAL_RATIO_TOL for x in ratios):
             flags.append(f"WRAPPER_INCONSISTENT: own points reproject {wr['reproj_px_full_median']:.1f} px (median, full frame), "
                          f"implied/reported focal {ratios[0]:.3f}/{ratios[1]:.3f} (T-016)")
+
+
+DIAG_DUMP_MAX_BYTES = 2 * 2 ** 20  # per run (session x method x config x duration): input-view pictures
+DIAG_OWN_OK_DB = 18.0  # own-frame points projected back onto their own frame: below this the GT and the model input differ
+DIAG_GAP_DB = 3.0
+DIAG_XVIEW_FRONT = 0.05  # share of other frames' points >5 % in front of this frame's own depth
+DIAG_XVIEW_REL = 0.02  # median |dz|/z between frames
+DIAG_MV_OK_DB = 20.0  # frame f through all frames' raw points vs its model input; own points alone reproduce it exactly
+DIAG_RENDER_AGREE_DB = 20.0  # render path vs the CPU splatter on the same Gaussians, pixels both cover
+DIAG_RENDER_WORSE_DB = 1.0  # ... and the render path must also be worse against GT than the CPU splatter
+DIAG_NN_REL = 0.02  # median own-point -> nearest Gaussian distance / median camera-to-point distance
+
+
+def k_vs_reference(sess: Session, k_full: dict, full_wh) -> Optional[dict]:
+    """T-016b (D): predicted full-frame K against the session reference K (DL3DV COLMAP scaled to rgb/), same resolution."""
+    ref = getattr(sess, "intrinsics", None)
+    if not ref or not all(x in ref for x in ("fx", "fy", "cx", "cy")):
+        return None
+    sx = full_wh[0] / float(ref.get("width") or full_wh[0])
+    sy = full_wh[1] / float(ref.get("height") or full_wh[1])
+    rk = {"fx": ref["fx"] * sx, "fy": ref["fy"] * sy, "cx": ref["cx"] * sx, "cy": ref["cy"] * sy}
+    return {"ref_full": rk, "fx_ratio": k_full["fx"] / rk["fx"], "fy_ratio": k_full["fy"] / rk["fy"],
+            "cx_diff_px": k_full["cx"] - rk["cx"], "cy_diff_px": k_full["cy"] - rk["cy"],
+            "note": "pred / reference at the session rgb size; a ratio r renders the scene r x magnified about the centre"}
+
+
+def input_view_probe(sess: Session, mo: MethodOutput, f: int, c2w, k_full: dict, ke: dict, gt_img, img, alpha, row: dict,
+                     diag_dir: Optional[Path], dump_bytes: list) -> None:
+    """T-016b: renders of one input view that do not go through gsplat, so one GPU run separates the candidates:
+
+    * own-frame points (this frame's kept points only, plain projection) vs GT: low = GT and model input differ, or the
+      wrapper maps K/pose wrongly (B);
+    * all Gaussian means (plain projection, nearest wins) vs GT, and vs the gsplat render: gsplat much worse than the
+      plain projection = renderer path (C);
+    * own frame fine but all frames together poor = other frames' points sit in front (multi-view inconsistency, E).
+    """
+    from recon.eval.render import render_points_cpu
+
+    h, w = gt_img.shape[:2]
+    g = mo.gaussians
+    pa, hit_a = render_points_cpu(g.means, g.rgb, c2w, ke, w, h)
+    row["cpu_points_all_psnr_covered_db"] = ap.psnr(pa, gt_img, mask=hit_a) if hit_a.any() else None
+    row["cpu_points_all_hit_pct"] = float(100.0 * hit_a.mean())
+    both = hit_a & (alpha >= 0.5)
+    row["gsplat_vs_cpu_points_db"] = ap.psnr(img, pa, mask=both) if both.any() else None
+    row["gsplat_covered_on_point_hits_db"] = ap.psnr(img, gt_img, mask=both) if both.any() else None
+    pc = (np.linalg.inv(cv.gl_c2w_to_cv_c2w(c2w))[:3, :3] @ g.means.T).T + np.linalg.inv(cv.gl_c2w_to_cv_c2w(c2w))[:3, 3]
+    row["means_in_front_pct"] = float(100.0 * np.mean(pc[:, 2] > 0))
+    po = None
+    if f in mo.diag_points:
+        P, C = mo.diag_points[f]
+        po, hit_o = render_points_cpu(P, np.asarray(C, float) / 255.0, c2w, ke, w, h)
+        row["cpu_points_own_psnr_covered_db"] = ap.psnr(po, gt_img, mask=hit_o) if hit_o.any() else None
+        row["cpu_points_own_hit_pct"] = float(100.0 * hit_o.mean())
+        row["gauss_own_nn_rel"] = gaussians_vs_points_nn(g.means, P, c2w)
+    kr = k_vs_reference(sess, k_full, row.get("full_wh") or (w, h))
+    if kr:
+        row["k_vs_reference"] = kr
+        row["k_ref_fx_ratio"], row["k_ref_fy_ratio"] = kr["fx_ratio"], kr["fy_ratio"]
+    if diag_dir is None:
+        return
+    blank = np.zeros_like(gt_img)
+    diff = np.clip(3.0 * np.abs(img - gt_img), 0, 1)
+    grid = np.concatenate([np.concatenate([gt_img, img, diff], 1), np.concatenate([pa, blank if po is None else po, alpha[..., None].repeat(3, -1)], 1)], 0)
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    out = diag_dir / f"diag_input_{f:06d}.jpg"
+    for q in (85, 70, 50):
+        Image.fromarray((np.clip(grid, 0, 1) * 255).round().astype(np.uint8)).save(out, quality=q)
+        if dump_bytes[0] + out.stat().st_size <= DIAG_DUMP_MAX_BYTES:
+            break
+    if dump_bytes[0] + out.stat().st_size > DIAG_DUMP_MAX_BYTES:
+        out.unlink()
+        row["diag_picture"] = "dropped (2 MB budget)"
+        return
+    dump_bytes[0] += out.stat().st_size
+    row["diag_picture"] = f"diag/{out.name} (top: GT | gsplat | 3x|diff|; bottom: all means as points | own-frame points | gsplat alpha)"
+
+
+def gaussians_vs_points_nn(means: np.ndarray, P: np.ndarray, c2w, max_n: int = 20000) -> Optional[float]:
+    """(A) median distance from the wrapper's own-frame points to the nearest Gaussian mean, over the median camera-to-point
+    distance. Same frame: about half a voxel (0.25 %); Gaussians moved by another Sim3 than the cameras: tens of %."""
+    from scipy.spatial import cKDTree
+
+    if len(means) == 0 or len(P) == 0:
+        return None
+    P = np.asarray(P, float)[:: max(1, len(P) // max_n)]
+    d, _ = cKDTree(np.asarray(means, float)).query(P, k=1)
+    scale = float(np.median(np.linalg.norm(P - np.asarray(c2w)[:3, 3], axis=1)))
+    return float(np.median(d) / max(scale, 1e-12))
+
+
+def diag_verdict(san: dict, points_output: bool = True) -> tuple[str, str]:
+    """Codes from the T-016b probes, '+'-joined when several hold (thresholds DIAG_*). Point probes only apply when the
+    Gaussians were built from per-pixel points (spec.output == "points")."""
+    if not points_output:
+        return "NOT_APPLICABLE", "native Gaussians: point probes do not apply"
+    own = san.get("cpu_points_own_psnr_covered_db")
+    nn = san.get("gauss_own_nn_rel")
+    mv_own, mv_all = san.get("multiview_own_psnr_db"), san.get("multiview_all_psnr_db")
+    gs = san.get("input_view_psnr_covered_db")
+    codes, notes = [], []
+    if own is not None and own < DIAG_OWN_OK_DB:
+        codes.append("B_INPUT_OR_MAPPING")
+        notes.append(f"own-frame points vs GT {own:.1f} dB < {DIAG_OWN_OK_DB}: GT != model input, or K/pose mapping")
+    if nn is not None and nn > DIAG_NN_REL:
+        codes.append("A_FRAME_MISMATCH")
+        notes.append(f"own-frame points are {100 * nn:.1f} % of the scene distance from the nearest Gaussian: Gaussians not in the cameras' frame")
+    if mv_all is not None and mv_all < DIAG_MV_OK_DB:
+        codes.append("E_MULTIVIEW")
+        notes.append(f"this frame through all frames' raw points {mv_all:.1f} dB on its own model input (own points alone {mv_own}); "
+                     f"cross-view median |dz|/z {san.get('cross_view_abs_rel_median')}, front>5 % {san.get('cross_view_front_5pct')}: ghost layers")
+    agree, cpu_cov = san.get("render_vs_cpu_splat_db"), san.get("cpu_splat_covered_db")
+    if agree is not None and agree < DIAG_RENDER_AGREE_DB and cpu_cov is not None and gs is not None and cpu_cov - gs >= DIAG_RENDER_WORSE_DB:
+        codes.append("C_RENDERER")
+        notes.append(f"render path disagrees with the independent CPU splatter ({agree:.1f} dB between them) and is worse against GT "
+                     f"({gs:.1f} vs {cpu_cov:.1f} dB): viewmat / K / quats / SH handling")
+    info = (f"own {own}, raw multi-view {mv_all}, splat covered {gs}, CPU splatter covered {cpu_cov}, render-vs-CPU {agree}, nn {nn}, "
+            f"halved scales {san.get('psnr_scale_half_covered_db')}, v2 rule {san.get('input_view_psnr_alt_v2_db')}")
+    if not codes:
+        return "NO_HARNESS_FAULT", info
+    notes.append(info)
+    return "+".join(codes), "; ".join(notes)
 
 
 def geometry_for(mo: MethodOutput, pose_align: Optional[dict], align_info: Optional[dict], gt, flags: list) -> dict:

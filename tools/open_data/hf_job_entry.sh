@@ -6,8 +6,15 @@
 #   dry      no GPU, no network: parse the settings, print the step plan (tests run this)
 #   smoke    nvidia-smi + uv + torch 2.5.1/cu124 in a scratch venv + CUDA matmul        (target < 5 min)
 #   install  bootstrap.sh (envs ff + da3, 4 phase-1 models, weights) + GPU self test (SELFTEST=full|quick|none)
-#   one      install + first scene of SCENES: fetch -> convert -> harness -> report -> upload
-#   batch    install + every scene of SCENES (upload after each scene; stops at DEADLINE_MIN / BUDGET_CAP_USD)
+#   one      first scene of SCENES: fetch -> convert -> guard, THEN install, then harness -> report -> upload
+#   batch    as one for the first scene, then every further scene (upload after each; stops at DEADLINE_MIN / BUDGET_CAP_USD)
+#
+# T-016b: the first scene is fetched and converted BEFORE bootstrap (CPU only, hub venv), so a failed download stops the job
+# before the ~15-25 min GPU install is paid for.
+#   DIAG_ONLY=1  quick diagnostic run (target < 10 min, most of it the ff env / gsplat build): one method (DIAG_METHOD,
+#                default FF-MA), first scene only, first FRAMES value, DURATIONS=30, SELFTEST=none, bootstrap without
+#                weight prefetch and without the da3 env unless DIAG_METHOD=FF-DA3. Results carry the T-016b probes
+#                (sanity.diag_verdict, diag_*.jpg <= 2 MB per run).
 #
 # Settings (environment):
 #   OUT_REPO      private HF dataset repo for results (required unless dry / NO_UPLOAD=1); HF_TOKEN as a job secret
@@ -51,6 +58,21 @@ RUN_TAG="${RUN_TAG:-${STAGE}-$(date -u +%Y%m%dT%H%M%S)}"
 OUT_REPO="${OUT_REPO:-}"
 NO_UPLOAD="${NO_UPLOAD:-0}"
 case "$STAGE" in install) SELFTEST="${SELFTEST:-full}" ;; *) SELFTEST="${SELFTEST:-quick}" ;; esac
+DIAG_ONLY="${DIAG_ONLY:-0}"
+DIAG_METHOD="${DIAG_METHOD:-FF-MA}"
+BOOT_ARGS=(--no-selftest)
+export PW_BOOT_ENVS="${PW_BOOT_ENVS:-ff da3}"
+case "$DIAG_ONLY" in 0|1) ;; *) echo "ERROR: DIAG_ONLY must be 0 or 1 (got '$DIAG_ONLY')" >&2; exit 2 ;; esac
+if [ "$DIAG_ONLY" = 1 ]; then
+  [[ "$DIAG_METHOD" =~ ^[A-Z0-9-]+$ ]] || { echo "ERROR: DIAG_METHOD must be one method code (got '$DIAG_METHOD')" >&2; exit 2; }
+  METHODS="$DIAG_METHOD"
+  FRAMES="${FRAMES%%,*}"
+  DURATIONS=30
+  SELFTEST=none
+  BOOT_ARGS+=(--no-weights)   # the model downloads its own weights on first load; no prefetch of the other models
+  if [ "$DIAG_METHOD" = FF-DA3 ]; then PW_BOOT_ENVS="ff da3"; else PW_BOOT_ENVS="ff"; fi
+  [ "$STAGE" = batch ] && STAGE=one
+fi
 
 RUN="${RUN_DIR:-$PW_HOME/run}"
 LOGS="$RUN/logs"
@@ -84,6 +106,7 @@ IFS=',' read -r -a SCENE_LIST <<< "$SCENES"
 for h in "${SCENE_LIST[@]}"; do
   [[ "$h" =~ ^[0-9a-f]{64}$ ]] || usage_error "SCENES: '$h' is not a 64-hex DL3DV scene hash"
 done
+[ "$DIAG_ONLY" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # DIAG_ONLY: one scene
 if [ "$STAGE" = one ] || [ "$STAGE" = batch ]; then
   [ "${#SCENE_LIST[@]}" -ge 1 ] || usage_error "STAGE=$STAGE needs SCENES"
   [ "$STAGE" = one ] && SCENE_LIST=("${SCENE_LIST[0]}")
@@ -110,6 +133,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "frames=$FRAMES durations=$DURATIONS methods=$METHODS long_side=$LONG_SIDE ref=$REF run_sfm=$RUN_SFM selftest=$SELFTEST"
   echo "price=$PRICE_PER_H USD/h spent_before=$SPENT_USD alert=$BUDGET_ALERT_USD cap=$BUDGET_CAP_USD deadline_min=$DEADLINE_MIN"
   echo "out_repo=${OUT_REPO:-none} pw_home=$PW_HOME bundle=$BUNDLE data_mount=${DATA_MOUNT:-none}"
+  echo "diag_only=$DIAG_ONLY boot_envs=$PW_BOOT_ENVS boot_args=${BOOT_ARGS[*]}"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -185,7 +209,7 @@ s_env() {
   cat /etc/os-release | head -2; command -v nvcc && nvcc --version | tail -2 || echo "nvcc: not found (gsplat build needs a -devel image)"
 }
 s_unpack() {
-  if [ -d "$PW_REPO/recon/eval" ]; then echo "code present at $PW_REPO"; cat "$PW_REPO/BUNDLE_INFO.txt" 2>/dev/null; return 0; fi
+  if [ -d "$PW_REPO/recon/eval" ]; then echo "code present at $PW_REPO"; cat "$PW_REPO/BUNDLE_INFO.txt" 2>/dev/null || echo "(no BUNDLE_INFO.txt)"; return 0; fi
   [ -f "$BUNDLE" ] || { echo "no code at $PW_REPO and no bundle at $BUNDLE"; return 1; }
   sha256sum "$BUNDLE"
   mkdir -p "$PW_HOME" && tar -xzf "$BUNDLE" -C "$PW_HOME"
@@ -198,7 +222,8 @@ s_base() {  # apt basics + uv + a small venv for the Hub client (download / uplo
   command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
   uv --version
   [ -x "$HUBPY" ] || uv venv --python 3.12 "$PW_HOME/venvs/hub"
-  uv pip install --python "$HUBPY" "huggingface_hub>=0.24" numpy pillow
+  # T-016b: fetch + convert + guard run here BEFORE bootstrap, so this venv carries the converter's needs too
+  uv pip install --python "$HUBPY" "huggingface_hub>=0.24" numpy pillow "jsonschema>=4.18,<5" tzdata opencv-python-headless
 }
 s_torch_smoke() {
   [ -x "$PW_HOME/venvs/smoke/bin/python" ] || uv venv --python 3.12 "$PW_HOME/venvs/smoke"
@@ -214,7 +239,7 @@ PY
 }
 s_bootstrap() {
   export PW_VENVS="$PW_HOME/venvs" PW_EXT="$PW_HOME/ext"
-  bash "$PW_REPO/recon/eval/server/bootstrap.sh" --no-selftest
+  bash "$PW_REPO/recon/eval/server/bootstrap.sh" "${BOOT_ARGS[@]}"
   cp "$PW_DATA/bootstrap.log" "$LOGS/" 2>/dev/null || true   # _env/ goes straight to $PW_REPORTS/_env (exported above)
 }
 s_selftest() {
@@ -236,14 +261,14 @@ s_convert() {  # $1 = hash, $2 = first seq
   local root="$RUN/data" args=()
   [ -n "$DATA_MOUNT" ] && root="$DATA_MOUNT"
   if [ -f "$root/$1/fetch.json" ]; then
-    args+=(--layout "$("$FFPY" -c "import json,sys;print(json.load(open(sys.argv[1]))['layout'])" "$root/$1/fetch.json")")
-    args+=(--image-dir "$("$FFPY" -c "import json,sys;print(json.load(open(sys.argv[1]))['image_dir'])" "$root/$1/fetch.json")")
+    args+=(--layout "$("$HUBPY" -c "import json,sys;print(json.load(open(sys.argv[1]))['layout'])" "$root/$1/fetch.json")")
+    args+=(--image-dir "$("$HUBPY" -c "import json,sys;print(json.load(open(sys.argv[1]))['image_dir'])" "$root/$1/fetch.json")")
   fi
-  cd "$PW_REPO" && "$FFPY" -m tools.open_data.dl3dv_to_session --scene "$root/$1" --out "$PW_SESSIONS" --frames "$FRAMES" \
+  cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$HUBPY" -m tools.open_data.dl3dv_to_session --scene "$root/$1" --out "$PW_SESSIONS" --frames "$FRAMES" \
     --long-side "$LONG_SIDE" --seq-start "$2" --dataset "$DATASET" "${args[@]}"
 }
 s_guard() {
-  cd "$PW_REPO" && "$FFPY" - "$PW_SESSIONS" <<'PY'
+  cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$HUBPY" - "$PW_SESSIONS" <<'PY'
 import sys
 from pathlib import Path
 from tools.open_data.dl3dv_to_session import guard_public_only
@@ -291,6 +316,8 @@ finish() {
 trap 'FAILED="${FAILED:-signal}"; finish; exit 1' INT TERM
 
 # ------------------------------------------------------------------ plan
+# T-016b order: env, unpack, base, [torch_smoke], first scene fetch/convert/guard (CPU), bootstrap, selftest,
+# first scene eval/report, then fetch..report for every further scene.
 run_step env s_env
 run_step unpack s_unpack
 run_step base s_base
@@ -298,31 +325,49 @@ case "$STAGE" in
   dry|smoke)
     run_step torch_smoke s_torch_smoke
     if [ "$STAGE" = dry ]; then
-      say "[dry] plan = every step of every stage (smoke: env..torch_smoke; install: + bootstrap, selftest; one/batch: + per-scene steps)"
+      say "[dry] plan = every step of every stage (smoke: env..torch_smoke; one/batch: + first scene fetch/convert/guard, bootstrap, selftest, eval, report)"
     fi ;;
 esac
-if [ "$STAGE" = install ] || [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = dry ]; then
+SCENE_RUN=0
+if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || { [ "$STAGE" = dry ] && [ "${#SCENE_LIST[@]}" -ge 1 ]; }; then SCENE_RUN=1; fi
+SEQ=1
+NF=$(awk -F, '{print NF}' <<< "$FRAMES")
+PER_SCENE_USD=1.0
+scene_sessions() {  # $1 = first seq -> session folders in SESSIONS[]
+  SESSIONS=()
+  local k
+  for k in $(seq 0 $((NF - 1))); do SESSIONS+=("$PW_SESSIONS/zz-misc/20240101_open_$(printf %03d $(($1 + k)))"); done
+}
+prepare_scene() {  # $1 = hash, $2 = seq
+  local short="${1:0:8}"
+  run_step "fetch_$short" s_fetch "$1" && run_step "convert_$short" s_convert "$1" "$2" && run_step "guard_$short" s_guard
+}
+if [ "$SCENE_RUN" = 1 ]; then
+  # the cost cap is checked before EVERY scene, the first one too (T-015); before the first scene that is also before bootstrap
+  if over_budget_or_time "$PER_SCENE_USD"; then
+    STOPPED="budget_or_deadline_before_${SCENE_LIST[0]:0:8}"; STOPPED_FIRST=1
+  else
+    T_SCENE0=$(date +%s)
+    prepare_scene "${SCENE_LIST[0]}" "$SEQ"
+    PREP0_S=$(( $(date +%s) - T_SCENE0 ))   # the first scene's cost estimate leaves the install out
+  fi
+fi
+if [ -z "${STOPPED_FIRST:-}" ] && { [ "$STAGE" = install ] || [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = dry ]; }; then
   run_step bootstrap s_bootstrap
   [ "$SELFTEST" != none ] && run_step selftest s_selftest
 fi
-if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || { [ "$STAGE" = dry ] && [ "${#SCENE_LIST[@]}" -ge 1 ]; }; then
-  SEQ=1
-  NF=$(awk -F, '{print NF}' <<< "$FRAMES")
-  PER_SCENE_USD=1.0
+if [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
   for i in "${!SCENE_LIST[@]}"; do
     h="${SCENE_LIST[$i]}"; short="${h:0:8}"
-    # T-015: the cost cap is checked before EVERY scene, the first one too (SPENT_USD already near the cap = nothing starts); also in dry
-    if over_budget_or_time "$PER_SCENE_USD"; then
-      STOPPED="budget_or_deadline_before_${short}"; [ "$i" -eq 0 ] && STOPPED_FIRST=1; break
+    if [ "$i" -gt 0 ]; then
+      if over_budget_or_time "$PER_SCENE_USD"; then STOPPED="budget_or_deadline_before_${short}"; break; fi
+      t_scene=$(date +%s)
+      prepare_scene "$h" "$SEQ"
+    else
+      t_scene=$(( $(date +%s) - ${PREP0_S:-0} ))
     fi
-    t_scene=$(date +%s)
-    sessions=()
-    for k in $(seq 0 $((NF - 1))); do sessions+=("$PW_SESSIONS/zz-misc/20240101_open_$(printf %03d $((SEQ + k)))"); done
-    run_step "fetch_$short" s_fetch "$h" \
-      && run_step "convert_$short" s_convert "$h" "$SEQ" \
-      && run_step "guard_$short" s_guard \
-      && run_step "eval_$short" s_eval "${sessions[@]}" \
-      && run_step "report_$short" s_report
+    scene_sessions "$SEQ"
+    run_step "eval_$short" s_eval "${SESSIONS[@]}" && run_step "report_$short" s_report
     SEQ=$((SEQ + NF))
     [ -n "$FAILED" ] && break
     [ "$STAGE" != dry ] && PER_SCENE_USD=$(awk -v s="$(( $(date +%s) - t_scene ))" -v p="$PRICE_PER_H" 'BEGIN{printf "%.2f", s*p/3600}')

@@ -88,5 +88,6 @@ class MapAnythingMethod(Method):
                 raise RuntimeError(f"MapAnything returned {pts.shape[1:3]}, expected {(h, w)} (preprocessing changed the size)")
             scale = to_numpy(preds[0].get("metric_scaling_factor", np.array([np.nan]))).reshape(-1)[0]
             out = output_from_pointmaps(prepped, pts, opencv_c2w_list_to_gl(c2w_cv), ks, mask,
-                                        {"metric_scaling_factor": float(scale), "model_hw": [h, w], "config": config})
+                                        {"metric_scaling_factor": float(scale), "model_hw": [h, w], "config": config},
+                                        model_input=views[0].get("img"))
         return out

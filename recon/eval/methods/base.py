@@ -64,6 +64,10 @@ class MethodOutput:
     alt_gaussians: dict = field(default_factory=dict)
     # work that must stay out of the timed stages (diagnostics, alt rule); run once by finalize()/save()
     deferred: list = field(default_factory=list, repr=False)
+    # T-016b diagnostics: small uint8 previews (saved as diag_<name>.jpg) and own-frame points of the check frames
+    # {frame_id: (points float32 (n,3), colours uint8 (n,3))} (saved as diag_points.npz, never uploaded)
+    diag_images: dict = field(default_factory=dict, repr=False)
+    diag_points: dict = field(default_factory=dict, repr=False)
 
     def finalize(self) -> None:
         while self.deferred:
@@ -77,6 +81,11 @@ class MethodOutput:
         write_ply(out / "gaussians.ply", self.gaussians)
         for name, g in self.alt_gaussians.items():
             write_ply(out / f"gaussians_alt_{name}.ply", g)
+        for name, a in self.diag_images.items():
+            Image.fromarray(np.asarray(a, np.uint8)).save(out / f"diag_{name}.jpg", quality=85)
+        if self.diag_points:
+            np.savez_compressed(out / "diag_points.npz", **{f"p_{f}": p for f, (p, _) in self.diag_points.items()},
+                                **{f"c_{f}": c for f, (_, c) in self.diag_points.items()})
         (out / "extra.json").write_text(json.dumps(self.extra, indent=1, default=str), encoding="utf-8")
         return {"n_gaussians": len(self.gaussians), **{f"n_gaussians_alt_{k}": len(g) for k, g in self.alt_gaussians.items()}}
 
@@ -86,7 +95,12 @@ class MethodOutput:
         ks = [dict(zip(("fx", "fy", "cx", "cy"), map(float, r))) for r in z["K"]]
         extra = json.loads((out / "extra.json").read_text()) if (out / "extra.json").is_file() else {}
         alt = {p.stem[len("gaussians_alt_"):]: read_ply(p) for p in sorted(Path(out).glob("gaussians_alt_*.ply"))}
-        return MethodOutput([int(i) for i in z["frame_ids"]], z["c2w"], ks, read_ply(out / "gaussians.ply"), extra, alt)
+        mo = MethodOutput([int(i) for i in z["frame_ids"]], z["c2w"], ks, read_ply(out / "gaussians.ply"), extra, alt)
+        dp = Path(out) / "diag_points.npz"
+        if dp.is_file():
+            d = np.load(dp)
+            mo.diag_points = {int(k[2:]): (d[k], d["c_" + k[2:]]) for k in d.files if k.startswith("p_")}
+        return mo
 
 
 @dataclass

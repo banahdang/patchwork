@@ -78,5 +78,6 @@ class VGGTMethod(Method):
             c2w = opencv_w2c_list_to_gl(extr)
             pts = np.stack([backproject_depth(depth[i], c2w[i], **ks[i]) for i in range(len(prepped))])
             mask = (conf >= np.percentile(conf, 50)) & (depth > 0)
-            out = output_from_pointmaps(prepped, pts, c2w, ks, mask, {"model_hw": list(depth.shape[1:3]), "config": config})
+            out = output_from_pointmaps(prepped, pts, c2w, ks, mask, {"model_hw": list(depth.shape[1:3]), "config": config},
+                                        model_input=imgs[0])
         return out
