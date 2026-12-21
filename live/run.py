@@ -1,0 +1,156 @@
+"""CLI: replay a recorded session as a live stream and grow a map.
+
+    python -m live.run --session <session folder> --method SYN-PTS --truth <truth.npz> \
+        --window 8 --stride 4 --preset balanced --out <folder> [--drop 0.1] [--realtime] [--seed 0]
+
+Writes ``<out>/live_run.json`` (schema ``live-run/0.1-draft``), ``<out>/timeline.html`` and
+``<out>/map_final.npz`` (exported map points, colours, confidence).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import sys
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from live import SCHEMA
+from live.controls import PRESETS, from_preset, settings as make_settings
+from live.evaluate import compare, run_batch
+from live.pipeline import LiveState, run_live
+from live.source import ReplaySource
+from live.window import WindowCaller
+
+
+def _clean(o):
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, np.ndarray):
+        return _clean(o.tolist())
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, float) and not np.isfinite(o):
+        return None
+    if isinstance(o, Path):
+        return str(o)
+    return o
+
+
+def run_digest(st: LiveState) -> str:
+    """Deterministic content of a run: keyframes, global poses (1e-6), map (see GlobalMap.digest)."""
+    h = hashlib.sha256()
+    h.update(json.dumps([int(p.frame_id) for p in st.keyframes]).encode())
+    for f in sorted(st.glob_c2w):
+        h.update(np.round(st.glob_c2w[f], 6).tobytes())
+    h.update((st.gmap.digest() if st.gmap is not None else "-").encode())
+    return h.hexdigest()
+
+
+def run(session: Path, method: str, out: Path, preset: str = "balanced", sensitivity: Optional[float] = None,
+        degree: Optional[float] = None, window: Optional[int] = None, stride: Optional[int] = None, truth: Optional[Path] = None,
+        drop: float = 0.0, spike_prob: float = 0.0, spike_s: float = 0.0, seed: int = 0, realtime: bool = False,
+        runner: str = "worker", device: str = "cpu", batch: bool = True, page: bool = True, max_frames: Optional[int] = None,
+        overflow: str = "coarsen", max_points: Optional[int] = None, keep_outputs: bool = False, align: str = "centres+depth") -> dict:
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if preset in PRESETS:
+        cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, overflow=overflow, max_points=max_points,
+                          align=align)
+    else:
+        cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride,
+                            overflow, max_points, align)
+    src = ReplaySource(Path(session), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
+    caller = WindowCaller(method, out / "_work", truth=truth, runner=runner, device=device,
+                          frame_points_max=cfg.window.frame_points_max, keep_outputs=keep_outputs)
+    st = run_live(src, cfg, caller)
+    tel = st.telemetry.summary(st.stream_end)
+    res = {
+        "schema": SCHEMA,
+        "session": src.describe(),
+        "method": {"code": method, "kind": caller.spec.kind, "runner": runner, "device": device,
+                   "call_path": "staging folder -> python -m recon.eval.worker -> method_out" if runner == "worker"
+                   else "staging folder -> wrapper loaded once in-process (resident preview)"},
+        "settings": cfg.as_dict(),
+        "keyframes": {**st.keyframe_summary, "ids": [int(p.frame_id) for p in st.keyframes]},
+        "windows": st.windows,
+        "map": None if st.gmap is None else {"n_points": len(st.gmap), "voxel": st.gmap.voxel, "scene_scale": st.scene_scale,
+                                             "voxel_rule": "voxel_frac x median camera-point distance of the first window",
+                                             "coverage_cell": st.cell, "max_points": st.gmap.max_points, "overflow": st.gmap.overflow,
+                                             "cap_events": [e.__dict__ for e in st.gmap.events],
+                                             "n_exported": int(len(st.gmap.export(cfg.map.conf_min, cfg.map.min_views)["points"]))},
+        "telemetry": tel,
+        "failures": st.failures,
+        "determinism": {"digest": run_digest(st), "covers": "keyframe ids, global poses (1e-6), map voxels / points / colours / views / confidence"},
+        "environment": {"python": platform.python_version(), "platform": platform.platform(), "numpy": np.__version__},
+        "args": {"window": window, "stride": stride, "preset": preset, "drop": drop, "spike_prob": spike_prob, "spike_s": spike_s,
+                 "seed": seed, "realtime": realtime, "truth": Path(truth).name if truth else None, "max_frames": max_frames},
+    }
+    if batch and st.gmap is not None:
+        b = run_batch(st, caller)
+        res["offline_comparison"] = compare(st, b, src.session, truth)
+        res["realtime_loss"] = res["offline_comparison"]["loss"]
+    if st.gmap is not None:
+        ex = st.gmap.export()
+        np.savez_compressed(out / "map_final.npz", points=ex["points"].astype(np.float32), colors=ex["colors"], conf=ex["conf"].astype(np.float32),
+                            n_views=ex["n_views"])
+    res = _clean(res)
+    (out / "live_run.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+    if page and st.snapshots:
+        from live.timeline_page import build_page
+
+        build_page(res, st, out / "timeline.html")
+    return {"result": res, "state": st, "out": out}
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m live.run", description="PATCHWORK-LIVE L0: replay a session as a live stream")
+    ap.add_argument("--session", required=True, type=Path, help="contract session folder (export/<region>/<session_id>)")
+    ap.add_argument("--method", required=True, help="recon.eval method code (SYN-PTS on CPU; FF-MA, FF-VG, ... on the GPU server)")
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--preset", default="balanced", help="preview | balanced | precise | custom")
+    ap.add_argument("--sensitivity", type=float, help="0..1 (overrides the preset's)")
+    ap.add_argument("--degree", type=float, help="0..1 (overrides the preset's)")
+    ap.add_argument("--window", type=int, help="keyframes per call N (default from degree)")
+    ap.add_argument("--stride", type=int, help="new keyframes between calls S (default N/2)")
+    ap.add_argument("--truth", type=Path, help="synthetic truth .npz (SYN-* methods and the point accuracy comparison)")
+    ap.add_argument("--drop", type=float, default=0.0, help="fraction of frames dropped by the source (fault injection)")
+    ap.add_argument("--spike-prob", type=float, default=0.0, help="fraction of frames delayed by --spike-s")
+    ap.add_argument("--spike-s", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--realtime", action="store_true", help="sleep to release frames at wall-clock pace (default: virtual clock)")
+    ap.add_argument("--runner", default="worker", choices=("worker", "inproc"))
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--no-batch", action="store_true", help="skip the offline (one-call) comparison")
+    ap.add_argument("--max-frames", type=int)
+    ap.add_argument("--overflow", default="coarsen", choices=("coarsen", "evict_low_conf"))
+    ap.add_argument("--max-points", type=int)
+    ap.add_argument("--align", default="centres+depth", choices=("centres", "centres+depth"), help="window -> map Sim3 rule")
+    ap.add_argument("--keep-outputs", action="store_true", help="keep each call's staging folder and method_out")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    a = parse_args(argv)
+    r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
+            a.seed, a.realtime, a.runner, a.device, not a.no_batch, True, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align)["result"]
+    t = r["telemetry"]
+    print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
+    if t.get("n_updates"):
+        print(f"[live] first map {t['first_map_s']['virtual']:.2f} s (virtual), latency median {t['latency_s']['median']:.2f} s")
+    if r.get("realtime_loss"):
+        print("[live] realtime loss: " + json.dumps({k: v for k, v in r["realtime_loss"].items() if k != "note"}))
+    print(f"[live] -> {a.out / 'live_run.json'}")
+    return 0 if r["failures"] == 0 else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

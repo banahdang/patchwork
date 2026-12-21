@@ -1,0 +1,121 @@
+"""Two user controls -> one concrete settings bundle.
+
+* **sensitivity** (감도, 0..1): how much evidence a frame / point needs to be accepted.
+  Higher = more permissive (more keyframes, lower point-confidence threshold, wider
+  multi-view tolerance, fewer required observations) -> more points pass.
+* **degree** (정도, 0..1): how much work / detail the reconstruction gets.
+  Higher = longer windows, finer voxels, larger map budget, (placeholders) higher input
+  resolution, richer representation, more refinement steps.
+
+Everything a run used is written to the result JSON (``Settings.as_dict``).
+Fields marked ``applied=False`` in ``PLACEHOLDERS`` are recorded but have no effect in L0.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+
+def lerp(a: float, b: float, s: float) -> float:
+    return float(a + (b - a) * s)
+
+
+def _clip01(x: float) -> float:
+    x = float(x)
+    if not 0.0 <= x <= 1.0:
+        raise ValueError(f"control value must be in [0, 1], got {x}")
+    return x
+
+
+@dataclass(frozen=True)
+class KeyframeSettings:
+    min_dt_s: float  # never two keyframes closer than this (virtual time)
+    max_dt_s: float  # always take a keyframe after this gap
+    trans_m: float  # device-pose path: camera move (metres, device poses are metric) that triggers a keyframe
+    rot_deg: float  # device-pose path: rotation that triggers a keyframe
+    img_diff: float  # image path: mean abs difference of 32x24 grey thumbnails (0..1)
+
+
+@dataclass(frozen=True)
+class MapSettings:
+    conf_min: float  # points with confidence below this are not exported / shown by default
+    consistency_tol_pct: float  # multi-view agreement tolerance, % of depth
+    min_views: int  # exported points need at least this many distinct frames
+    voxel_frac: float  # voxel = voxel_frac x median camera-point distance of the first window
+    max_points: int  # memory cap (voxels)
+    overflow: str = "coarsen"  # coarsen | evict_low_conf
+    align: str = "centres+depth"  # window -> global Sim3: centres | centres+depth (live.map.align_window)
+
+
+@dataclass(frozen=True)
+class WindowSettings:
+    window: int  # keyframes per call (N)
+    stride: int  # new keyframes between calls (S)
+    frame_points_max: int  # PW_FRAME_POINTS_MAX handed to the wrapper per call (= per-frame budget x window)
+
+
+@dataclass(frozen=True)
+class Settings:
+    sensitivity: float
+    degree: float
+    preset: str
+    keyframes: KeyframeSettings
+    map: MapSettings
+    window: WindowSettings
+    placeholders: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+PRESETS = {
+    "preview": {"sensitivity": 0.7, "degree": 0.1},
+    "balanced": {"sensitivity": 0.5, "degree": 0.5},
+    "precise": {"sensitivity": 0.3, "degree": 0.9},
+}
+
+
+def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custom", window: int | None = None,
+             stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
+             align: str = "centres+depth") -> Settings:
+    s, d = _clip01(sensitivity), _clip01(degree)
+    kf = KeyframeSettings(
+        min_dt_s=lerp(0.75, 0.125, s),
+        max_dt_s=lerp(3.0, 1.0, s),
+        trans_m=lerp(0.50, 0.05, s),
+        rot_deg=lerp(15.0, 2.0, s),
+        img_diff=lerp(0.10, 0.01, s),
+    )
+    n = int(window) if window else int(round(lerp(4, 16, d)))
+    st = int(stride) if stride else max(1, n // 2)
+    if n < 2 or not 1 <= st < n:
+        raise ValueError(f"need window >= 2 and 1 <= stride < window (got {n}, {st})")
+    mp = MapSettings(
+        conf_min=lerp(0.80, 0.10, s),
+        consistency_tol_pct=lerp(0.5, 5.0, s),
+        min_views=int(round(lerp(3, 1, s))),
+        voxel_frac=lerp(0.02, 0.005, d),
+        max_points=int(max_points) if max_points else int(round(lerp(50_000, 400_000, d))),
+        overflow=overflow,
+        align=align,
+    )
+    if mp.overflow not in ("coarsen", "evict_low_conf"):
+        raise ValueError(f"overflow must be coarsen or evict_low_conf, got {overflow}")
+    ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n)
+    ph = {
+        "input_long_side": {"value": int(round(lerp(252, 518, d) / 14)) * 14, "applied": False,
+                            "note": "L0: wrappers resize internally to their fixed size; not passed yet"},
+        "representation": {"value": "points" if d < 0.5 else ("points+gaussians" if d < 0.85 else "gaussians"), "applied": False,
+                           "note": "L3 (incremental splats)"},
+        "refine_steps": {"value": int(round(lerp(0, 2000, d))), "applied": False, "note": "L3 (short gsplat refinement)"},
+    }
+    return Settings(s, d, preset, kf, mp, ws, ph)
+
+
+def from_preset(name: str, **kw) -> Settings:
+    if name not in PRESETS:
+        raise KeyError(f"unknown preset {name}; known: {sorted(PRESETS)}")
+    p = dict(PRESETS[name])
+    p.update({k: v for k, v in kw.items() if k in ("sensitivity", "degree") and v is not None})
+    rest = {k: v for k, v in kw.items() if k not in ("sensitivity", "degree")}
+    return settings(p["sensitivity"], p["degree"], preset=name, **rest)

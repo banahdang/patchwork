@@ -1,0 +1,232 @@
+"""Incremental point map in one global frame.
+
+* **Alignment** of a window to the global frame: Sim3 from the camera centres of the
+  keyframes the window shares with the map (``recon.eval.metrics.pose.align`` = Umeyama,
+  chordal-rotation fallback when the overlap is degenerate). Pose matrices stay in the
+  canonical convention of ``contracts.conventions``; only that module converts axes.
+* **Multi-view agreement** (per call, before integration): a point of frame f is supported
+  by another frame g of the same call when g has a point within ``tol_pct`` % of the
+  point's range from f's camera. score = supporting frames / min(3, frames compared);
+  score 0 -> rejected.
+* **Integration**: only the window's *new* frames (not yet in the map) are added, so every
+  frame is integrated exactly once and ``n_views`` = distinct frames per voxel.
+* **Confidence** (0..1) per voxel = 0.5 x min(n_views / 4, 1) + 0.5 x mean agreement score.
+* **Memory cap**: at most ``max_points`` voxels. ``coarsen`` grows the voxel 1.5x and
+  re-merges until under the cap (n_views -> max of the merged voxels, a lower bound);
+  ``evict_low_conf`` drops the lowest-confidence voxels down to 90 % of the cap.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from typing import Optional, Sequence
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from recon.eval.metrics.pose import Alignment, align
+
+_OFF = 1 << 20
+
+
+def voxel_keys(points: np.ndarray, voxel: float) -> np.ndarray:
+    ijk = np.floor(np.asarray(points, float) / voxel).astype(np.int64) + _OFF
+    if (ijk < 0).any() or (ijk >= 2 * _OFF).any():
+        raise ValueError("map extent exceeds the voxel key range (2^21 voxels per axis)")
+    return (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
+
+
+def agreement(points: np.ndarray, frame: np.ndarray, centres: dict, tol_pct: float, neighbours: int = 7) -> np.ndarray:
+    """Per-point multi-view agreement score in [0, 1] (see module doc). ``frame`` = -1 -> no attribution -> score 1."""
+    score = np.ones(len(points))
+    if len(points) == 0 or (frame < 0).all():
+        return score
+    order = [f for f in sorted(centres) if (frame == f).any()]
+    if len(order) < 2:
+        return np.zeros(len(points))
+    trees = {f: cKDTree(points[frame == f]) for f in order}
+    for i, f in enumerate(order):
+        idx = np.flatnonzero(frame == f)
+        P = points[idx]
+        r = np.linalg.norm(P - centres[f][:3, 3], axis=1) * tol_pct / 100.0
+        lo, hi = max(0, i - neighbours), min(len(order), i + neighbours + 1)
+        others = [g for g in order[lo:hi] if g != f]
+        sup = np.zeros(len(idx))
+        for g in others:
+            d, _ = trees[g].query(P, k=1, distance_upper_bound=float(r.max()) if len(r) else 0.0)
+            sup += d <= r
+        score[idx] = np.minimum(1.0, sup / max(1, min(3, len(others))))
+    return score
+
+
+@dataclass
+class MapEvent:
+    update: int
+    kind: str
+    detail: dict
+
+
+@dataclass
+class GlobalMap:
+    voxel: float
+    max_points: int
+    overflow: str = "coarsen"
+    keys: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
+    sum_xyz: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
+    sum_rgb: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
+    n_pts: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    n_views: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
+    agree_sum: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    birth: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
+    events: list = field(default_factory=list)
+    peak_bytes: int = 0
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    @property
+    def nbytes(self) -> int:
+        return int(sum(a.nbytes for a in (self.keys, self.sum_xyz, self.sum_rgb, self.n_pts, self.n_views, self.agree_sum, self.birth)))
+
+    def points(self) -> np.ndarray:
+        return self.sum_xyz / self.n_pts[:, None] if len(self) else np.zeros((0, 3))
+
+    def colors(self) -> np.ndarray:
+        return (self.sum_rgb / self.n_pts[:, None]).round().astype(np.uint8) if len(self) else np.zeros((0, 3), np.uint8)
+
+    def confidence(self) -> np.ndarray:
+        if not len(self):
+            return np.zeros(0)
+        return 0.5 * np.minimum(self.n_views / 4.0, 1.0) + 0.5 * (self.agree_sum / self.n_pts)
+
+    def integrate(self, points: np.ndarray, colors: np.ndarray, frame: np.ndarray, score: np.ndarray, update: int) -> dict:
+        keep = score > 0
+        P, C, F, S = points[keep], colors[keep].astype(float), frame[keep], score[keep]
+        n_in = int(len(points))
+        if len(P):
+            k = voxel_keys(P, self.voxel)
+            # distinct frames per voxel among the new points
+            kf = np.unique(np.stack([k, F], 1), axis=0)
+            uk, cnt = np.unique(kf[:, 0], return_counts=True)
+            all_k = np.concatenate([self.keys, k])
+            uniq, inv = np.unique(all_k, return_inverse=True)
+            inv = inv.reshape(-1)
+            m = len(uniq)
+            sx, sr, npt, nv, ag = np.zeros((m, 3)), np.zeros((m, 3)), np.zeros(m), np.zeros(m, np.int64), np.zeros(m)
+            b = np.full(m, update, np.int64)
+            no = len(self.keys)
+            if no:
+                io = inv[:no]
+                sx[io], sr[io], npt[io], nv[io], ag[io], b[io] = self.sum_xyz, self.sum_rgb, self.n_pts, self.n_views, self.agree_sum, self.birth
+            inn = inv[no:]
+            np.add.at(sx, inn, P)
+            np.add.at(sr, inn, C)
+            np.add.at(npt, inn, 1.0)
+            np.add.at(ag, inn, S)
+            nv[np.searchsorted(uniq, uk)] += cnt
+            self.keys, self.sum_xyz, self.sum_rgb, self.n_pts, self.n_views, self.agree_sum, self.birth = uniq, sx, sr, npt, nv, ag, b
+        self.peak_bytes = max(self.peak_bytes, self.nbytes)
+        over = self._enforce_cap(update)
+        self.peak_bytes = max(self.peak_bytes, self.nbytes)
+        return {"n_in": n_in, "n_rejected_agreement": int((~keep).sum()), "n_integrated": int(keep.sum()), "n_map": len(self), "cap": over}
+
+    def _enforce_cap(self, update: int) -> Optional[dict]:
+        if len(self) <= self.max_points:
+            return None
+        before, v0 = len(self), self.voxel
+        if self.overflow == "evict_low_conf":
+            target = int(0.9 * self.max_points)
+            conf = self.confidence()
+            order = np.lexsort((self.keys, conf))  # lowest confidence first, key breaks ties (deterministic)
+            keep = np.sort(order[len(self) - target:])
+            self._subset(keep)
+        else:
+            while len(self) > self.max_points:
+                self.voxel *= 1.5
+                self._remerge()
+        ev = {"policy": self.overflow, "before": before, "after": len(self), "voxel_before": v0, "voxel_after": self.voxel}
+        self.events.append(MapEvent(update, "cap", ev))
+        return ev
+
+    def _subset(self, idx: np.ndarray) -> None:
+        for name in ("keys", "sum_xyz", "sum_rgb", "n_pts", "n_views", "agree_sum", "birth"):
+            setattr(self, name, getattr(self, name)[idx])
+
+    def _remerge(self) -> None:
+        k = voxel_keys(self.points(), self.voxel)
+        uniq, inv = np.unique(k, return_inverse=True)
+        inv = inv.reshape(-1)
+        m = len(uniq)
+        sx, sr, npt, ag = np.zeros((m, 3)), np.zeros((m, 3)), np.zeros(m), np.zeros(m)
+        nv, b = np.zeros(m, np.int64), np.full(m, np.iinfo(np.int64).max)
+        np.add.at(sx, inv, self.sum_xyz)
+        np.add.at(sr, inv, self.sum_rgb)
+        np.add.at(npt, inv, self.n_pts)
+        np.add.at(ag, inv, self.agree_sum)
+        np.maximum.at(nv, inv, self.n_views)
+        np.minimum.at(b, inv, self.birth)
+        self.keys, self.sum_xyz, self.sum_rgb, self.n_pts, self.n_views, self.agree_sum, self.birth = uniq, sx, sr, npt, nv, ag, b
+
+    def export(self, conf_min: float = 0.0, min_views: int = 1) -> dict:
+        conf = self.confidence()
+        m = (conf >= conf_min) & (self.n_views >= min_views)
+        return {"points": self.points()[m], "colors": self.colors()[m], "conf": conf[m], "n_views": self.n_views[m], "birth": self.birth[m]}
+
+    def digest(self) -> str:
+        h = hashlib.sha256()
+        for a in (self.keys, np.round(self.points(), 6), self.colors(), self.n_views, np.round(self.confidence(), 6)):
+            h.update(np.ascontiguousarray(a).tobytes())
+        return h.hexdigest()
+
+
+def frame_ranges(points: np.ndarray, frame: np.ndarray, c2w: dict) -> dict:
+    """Median camera-to-point distance per frame (scale cue that does not need a camera baseline)."""
+    out = {}
+    for f, T in c2w.items():
+        m = frame == f
+        if m.sum() >= 20:
+            out[int(f)] = float(np.median(np.linalg.norm(points[m] - T[:3, 3], axis=1)))
+    return out
+
+
+ALIGN_MODES = ("centres", "centres+depth")
+
+
+def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: str = "centres+depth",
+                 win_range: Optional[dict] = None, glob_range: Optional[dict] = None) -> tuple[Alignment, dict]:
+    """Sim3 window world -> global world from the keyframes the window shares with the map.
+
+    * ``centres``: Umeyama on the shared camera centres (``recon.eval.metrics.pose.align``).
+    * ``centres+depth`` (default): scale = median over shared frames of (global / window median point range),
+      rotation = chordal mean of the shared camera rotations, translation from the centres. The baseline between
+      a few neighbouring keyframes is short, so a centre-only scale drifts from window to window; the per-frame
+      depth ratio uses every point of the shared frames. Falls back to ``centres`` without ranges.
+    """
+    from recon.eval.metrics.pose import chordal_rotation
+
+    shared = sorted(set(win_c2w) & set(glob_c2w))
+    if not shared:
+        raise ValueError("window shares no keyframe with the map (stride >= window?)")
+    Te = np.stack([win_c2w[f] for f in shared])
+    Tg = np.stack([glob_c2w[f] for f in shared])
+    ratios = [glob_range[f] / win_range[f] for f in shared if win_range and glob_range and f in win_range and f in glob_range and win_range[f] > 0]
+    used = mode
+    if mode == "centres+depth" and ratios:
+        R = chordal_rotation(Te[:, :3, :3], Tg[:, :3, :3])
+        s = float(np.median(ratios))
+        t = (Tg[:, :3, 3] - s * Te[:, :3, 3] @ R.T).mean(0)
+        a = Alignment(s, R, t, "sim3-depth", False)
+    else:
+        if mode not in ALIGN_MODES:
+            raise ValueError(f"align mode must be one of {ALIGN_MODES}")
+        used = "centres"
+        a = align(Te, Tg, "sim3", min_spread)
+    d = a.apply_points(Te[:, :3, 3]) - Tg[:, :3, 3]
+    return a, {"mode": used, "n_shared": len(shared), "scale": float(a.s), "degenerate": bool(a.degenerate),
+               "rmse_centres": float(np.sqrt((d ** 2).sum(1).mean())),
+               "depth_ratio_spread": float(np.ptp(ratios) / np.median(ratios)) if len(ratios) > 1 else None}
+
+
+def window_new_frames(frame_ids: Sequence[int], glob_c2w: dict) -> list[int]:
+    return [f for f in frame_ids if f not in glob_c2w]
