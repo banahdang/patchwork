@@ -24,7 +24,7 @@ import numpy as np
 
 from live.controls import Settings
 from live.keyframes import KeyframeSelector
-from live.map import GlobalMap, agreement, align_window, frame_ranges, window_new_frames
+from live.map import GlobalMap, agreement, align_window, frame_ranges, grid_by_frame, window_new_frames
 from live.source import FramePacket, StreamSource
 from live.telemetry import Telemetry, coverage_cells
 from live.window import WindowCaller, WindowResult
@@ -46,6 +46,8 @@ class LiveState:
     failures: int = 0
     frame_range: dict = field(default_factory=dict)  # frame_id -> median point range in global units (alignment scale cue)
     late: dict = field(default_factory=dict)  # late policy counters (L-002)
+    frame_grid: dict = field(default_factory=dict)  # frame_id -> pixel-lattice points in the global frame (align mode "points")
+    raw: list = field(default_factory=list)  # L-003: per window {ids, new, c2w, ranges, grid, align}: evaluation only (live.diagnose)
 
 
 def scene_scale_of(res: WindowResult) -> float:
@@ -65,6 +67,7 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
     """Align one window result into the map and integrate its new frames. Returns per-stage times and info."""
     s = state.settings
     t0 = time.perf_counter()
+    win_range = None
     if not state.glob_c2w:
         from recon.eval.metrics.pose import Alignment
 
@@ -75,25 +78,31 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
         state.gmap = GlobalMap(v, s.map.max_points, s.map.overflow)
         state.cell = 4.0 * v
     else:
-        a, ainfo = align_window(res.c2w, state.glob_c2w, mode=s.map.align, win_range=frame_ranges(res.points, res.frame, res.c2w),
-                                glob_range=state.frame_range)
+        win_range = frame_ranges(res.points, res.frame, res.c2w)
+        use_grid = s.map.align == "points"
+        a, ainfo = align_window(res.c2w, state.glob_c2w, mode=s.map.align, win_range=win_range, glob_range=state.frame_range,
+                                win_grid=grid_by_frame(res.grid, sorted(res.c2w)) if use_grid else None,
+                                glob_grid=state.frame_grid if use_grid else None)
     ids = sorted(res.c2w)
     Tw = a.apply_poses(np.stack([res.c2w[f] for f in ids]))
     c2w_g = {f: T for f, T in zip(ids, Tw)}
     P = a.apply_points(res.points) if len(res.points) else res.points
     t_align = time.perf_counter() - t0
     t1 = time.perf_counter()
-    score = agreement(P, res.frame, c2w_g, s.map.consistency_tol_pct, neighbours=max(1, s.window.window - 1))
     new = ids if integrate_all else window_new_frames(ids, state.glob_c2w)
+    score = agreement(P, res.frame, c2w_g, s.map.consistency_tol_pct, neighbours=max(1, s.window.window - 1), only=new)
     m = np.isin(res.frame, new) | (res.frame < 0)
     info = state.gmap.integrate(P[m], res.colors[m], res.frame[m], score[m], update)
-    info["n_rejected_agreement_window"] = int((score == 0).sum())
     rng_g = frame_ranges(P, res.frame, {f: c2w_g[f] for f in new})
     for f in new:
         state.glob_c2w[f] = c2w_g[f]
         if f in rng_g:
             state.frame_range[f] = rng_g[f]
+    if s.map.align == "points":
+        state.frame_grid.update(grid_by_frame(res.grid, new, a))
     t_map = time.perf_counter() - t1
+    state.raw.append({"ids": ids, "new": [int(f) for f in new], "c2w": res.c2w, "ranges": win_range if win_range is not None else rng_g,
+                      "grid": res.grid, "align": a})  # references only, read after the stream by live.diagnose
     return {"align": t_align, "map": t_map, "alignment": ainfo, "new_frames": [int(f) for f in new], **info}
 
 
@@ -137,6 +146,8 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         stages = dict(res.timing)
         rec = {"index": idx, "frame_ids": [int(p.frame_id) for p in frames], "status": res.status, "points_source": res.points_source,
                "timing_s": res.timing, "n_frames": len(frames)}
+        if res.model_input:
+            rec["model_input"] = res.model_input
         if res.info:
             rec["worker"] = res.info
         if res.status == "OK":

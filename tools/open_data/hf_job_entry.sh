@@ -13,20 +13,28 @@
 #            independent: A is reported and uploaded before the AnySplat install starts; a failed B leaves A in place
 #            (state partial:<steps>, exit 4). Pages: report.html (no viewer), compare.html, report_3d.html (few splats).
 #            With DRY_COMPARE=1 and STAGE=dry the compare step plan is printed instead of the one/batch plan.
-#   live     L-002: ONE scene, ONE contiguous session (first FRAMES value, default 60 frames, SAMPLING default contig):
-#            fetch -> convert -> guard -> bootstrap (ff env only, no weight prefetch) -> live_weights (the live method's
-#            weights into HF_HOME, soft) -> live_probe (resident worker start + warm-up + one call; a failure stops here)
-#            -> one soft step per LIVE_RUNS entry (python -m live.run --runner resident, results in reports/live/<run>/)
-#            -> live_summary (live_summary.md/.csv, live_compare.html). Upload under runs/<RUN_TAG> (default live-<UTC>).
+#   live     L-002/L-003: one contiguous session per scene of SCENES (first FRAMES value, default 60 frames, SAMPLING default contig):
+#            first scene fetch -> convert -> guard -> bootstrap (ff env only, no weight prefetch) -> live_weights (the live
+#            method's weights into HF_HOME, soft) -> live_probe (resident worker start + warm-up + one call; a failure stops here)
+#            -> one soft step per LIVE_RUNS entry (python -m live.run --runner resident -> reports/live/<hash8>/<run>/), then every
+#            further scene (soft: fetch, convert, guard, LIVE_RUNS_MORE), then live_grid (LIVE_GRID settings on the first scene, one
+#            model load), then live_summary (live_summary.md/.csv, live_compare.html). Results are uploaded after every run
+#            (state running:after_<step>). Upload under runs/<RUN_TAG> (default live-<UTC>).
 #            With DRY_LIVE=1 and STAGE=dry the live step plan is printed.
 #
 # L-002 settings (STAGE=live):
-#   LIVE_RUNS=main,preview,precise,nowarm,drop30   any subset, in this order of preference:
-#            main = balanced + warm start | preview | precise (both + warm start) | nowarm = balanced, no warm start |
-#            drop30 = balanced + warm start + 30 % frame loss (fault injection on the real model)
+#   LIVE_RUNS=main,alignpts,preview,precise   runs of the first scene, any subset of
+#       main = balanced + warm start + --diag (oracle, per-window errors, alignment replay, harness-equivalent call) + timeline page
+#       alignpts = main with --align points, preview / precise = presets + warm start, nowarm = balanced without warm start,
+#       drop30 = main with LIVE_DROP frame loss, native = main at the model's own input size (518)
+#   LIVE_RUNS_MORE=main,alignpts   runs of every further scene (empty string = none)
+#   LIVE_GRID=window:stride:long_side,...   settings grid on the first scene (empty string = none)
 #   LIVE_METHOD=FF-MA  LIVE_DEVICE=cuda  LIVE_WARM=3 (first map from 3 keyframes)  LIVE_DROP=0.3  LIVE_WINDOW= LIVE_STRIDE= (preset)
 #   LIVE_WEIGHTS=      (empty = the wrapper default, facebook/map-anything; e.g. facebook/map-anything-apache)
-#   LIVE_CALL_TIMEOUT_S=600  LIVE_LOAD_TIMEOUT_S=1800  LIVE_RUN_TIMEOUT_S=1500 (whole live.run, shell timeout)  LIVE_RUN_EST_USD=0.3
+#   LIVE_CALL_TIMEOUT_S=300  LIVE_LOAD_TIMEOUT_S=600  LIVE_RUN_TIMEOUT_S=480 (whole live.run, shell timeout; a run takes about 70 s)
+#   LIVE_GRID_TIMEOUT_S=900  LIVE_RUN_EST_USD=0.05  UPLOAD_TIMEOUT_S=180 (each upload)
+#   DEADLINE_MIN: default 40 for this stage. No step starts after it, so the job ends before DEADLINE_MIN + 15 (the longest step)
+#   + 1 (kill) + 2 x 3 (uploads) min: keep the platform timeout at DEADLINE_MIN + 25 or more.
 #   LIVE_SESSION / LIVE_TRUTH   test seams (default: the converted session; no truth)
 #
 # T-016b: the first scene is fetched and converted BEFORE bootstrap (CPU only, hub venv), so a failed download stops the job
@@ -86,6 +94,8 @@ LIVE_PLAN=0
 if [ "$LIVE_PLAN" = 1 ]; then   # L-002: one contiguous 2 fps segment unless set
   SAMPLING="${SAMPLING:-contig}"
   FRAMES="${FRAMES:-60}"
+  DEADLINE_MIN="${DEADLINE_MIN:-40}"
+  UPLOAD_TIMEOUT_S="${UPLOAD_TIMEOUT_S:-180}"
 fi
 PW_HOME="${PW_HOME:-/opt/pw}"
 export PW_HOME
@@ -122,7 +132,9 @@ SAMPLING="${SAMPLING:-uniform}"
 SEGMENT_START="${SEGMENT_START:-0.25}"
 HELDOUT_PRIMARY="${HELDOUT_PRIMARY:-ref_sim3}"
 COMPARE_FF="${COMPARE_FF:-FF-MA}"
-LIVE_RUNS="${LIVE_RUNS:-main,preview,precise,nowarm,drop30}"
+LIVE_RUNS="${LIVE_RUNS:-main,alignpts,preview,precise}"
+LIVE_RUNS_MORE="${LIVE_RUNS_MORE-main,alignpts}"
+LIVE_GRID="${LIVE_GRID-10:5:518,10:5:420,10:5:336,10:7:518,10:7:420,6:3:420,8:4:420,14:7:420}"
 LIVE_METHOD="${LIVE_METHOD:-FF-MA}"
 LIVE_DEVICE="${LIVE_DEVICE:-cuda}"
 LIVE_WARM="${LIVE_WARM:-3}"
@@ -130,10 +142,11 @@ LIVE_DROP="${LIVE_DROP:-0.3}"
 LIVE_WINDOW="${LIVE_WINDOW:-}"
 LIVE_STRIDE="${LIVE_STRIDE:-}"
 LIVE_WEIGHTS="${LIVE_WEIGHTS:-}"
-LIVE_CALL_TIMEOUT_S="${LIVE_CALL_TIMEOUT_S:-600}"
-LIVE_LOAD_TIMEOUT_S="${LIVE_LOAD_TIMEOUT_S:-1800}"
-LIVE_RUN_TIMEOUT_S="${LIVE_RUN_TIMEOUT_S:-1500}"
-LIVE_RUN_EST_USD="${LIVE_RUN_EST_USD:-0.3}"
+LIVE_CALL_TIMEOUT_S="${LIVE_CALL_TIMEOUT_S:-300}"
+LIVE_LOAD_TIMEOUT_S="${LIVE_LOAD_TIMEOUT_S:-600}"
+LIVE_RUN_TIMEOUT_S="${LIVE_RUN_TIMEOUT_S:-480}"
+LIVE_GRID_TIMEOUT_S="${LIVE_GRID_TIMEOUT_S:-900}"
+LIVE_RUN_EST_USD="${LIVE_RUN_EST_USD:-0.05}"
 if [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ]; }; then PHASE2="${PHASE2:-1}"; else PHASE2="${PHASE2:-0}"; fi
 SOFT_FAILED=""
 BOOT_ARGS=(--no-selftest)
@@ -167,8 +180,13 @@ case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY m
 [[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
 if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
 if [ "$LIVE_PLAN" = 1 ]; then
-  [[ "$LIVE_RUNS" =~ ^(main|preview|precise|nowarm|drop30)(,(main|preview|precise|nowarm|drop30))*$ ]] \
-    || { echo "ERROR: LIVE_RUNS must be a comma list of main|preview|precise|nowarm|drop30 (got '$LIVE_RUNS')" >&2; exit 2; }
+  _names='(main|alignpts|preview|precise|nowarm|drop30|native)'
+  [[ "$LIVE_RUNS" =~ ^$_names(,$_names)*$ ]] \
+    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|precise|nowarm|drop30|native (got '$LIVE_RUNS')" >&2; exit 2; }
+  [ -z "$LIVE_RUNS_MORE" ] || [[ "$LIVE_RUNS_MORE" =~ ^$_names(,$_names)*$ ]] \
+    || { echo "ERROR: LIVE_RUNS_MORE must be empty or a comma list like LIVE_RUNS (got '$LIVE_RUNS_MORE')" >&2; exit 2; }
+  [ -z "$LIVE_GRID" ] || [[ "$LIVE_GRID" =~ ^[0-9]+:[0-9]+:[0-9]+(,[0-9]+:[0-9]+:[0-9]+)*$ ]] \
+    || { echo "ERROR: LIVE_GRID must be empty or window:stride:long_side,... (got '$LIVE_GRID')" >&2; exit 2; }
   [[ "$LIVE_METHOD" =~ ^[A-Z0-9-]+$ ]] || { echo "ERROR: LIVE_METHOD must be one method code (got '$LIVE_METHOD')" >&2; exit 2; }
   [[ "$LIVE_WARM" =~ ^[0-9]+$ ]] && { [ "$LIVE_WARM" = 0 ] || [ "$LIVE_WARM" -ge 2 ]; } \
     || { echo "ERROR: LIVE_WARM must be 0 (off) or a whole number >= 2 (got '$LIVE_WARM')" >&2; exit 2; }
@@ -176,7 +194,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   for _v in LIVE_WINDOW LIVE_STRIDE; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
-  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S; do
+  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S UPLOAD_TIMEOUT_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] && [ "${!_v}" -ge 10 ] || { echo "ERROR: $_v must be whole seconds >= 10 (got '${!_v}')" >&2; exit 2; }
   done
   FRAMES="${FRAMES%%,*}"
@@ -237,7 +255,6 @@ for h in "${SCENE_LIST[@]}"; do
 done
 [ "$DIAG_ONLY" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # DIAG_ONLY: one scene
 [ "$COMPARE_PLAN" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # compare: one scene
-[ "$LIVE_PLAN" = 1 ] && [ "${#SCENE_LIST[@]}" -gt 1 ] && SCENE_LIST=("${SCENE_LIST[0]}")   # live: one scene
 if [ "$STAGE" = one ] || [ "$STAGE" = batch ] || [ "$STAGE" = compare ] || [ "$STAGE" = live ]; then
   [ "${#SCENE_LIST[@]}" -ge 1 ] || usage_error "STAGE=$STAGE needs SCENES"
   [ "$STAGE" = one ] && SCENE_LIST=("${SCENE_LIST[0]}")
@@ -278,7 +295,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
   echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
-  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s"
+  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -356,7 +373,9 @@ do_upload() {  # $1 = state; never fails the job by itself
   local py="$HUBPY"
   [ -x "$py" ] || py="$FFPY"
   if [ ! -x "$py" ]; then say "WARNING: no python with huggingface_hub yet - nothing uploaded"; return 0; fi
-  (cd "$PW_REPO" && "$py" -m tools.open_data.hf_upload --run "$RUN" --repo "$OUT_REPO" --tag "$RUN_TAG") >> "$LOGS/upload.log" 2>&1 \
+  local lim=()
+  [ -n "${UPLOAD_TIMEOUT_S:-}" ] && lim=(timeout --kill-after=10 "$UPLOAD_TIMEOUT_S")   # L-003: a hanging upload must not eat the job
+  (cd "$PW_REPO" && "${lim[@]}" "$py" -m tools.open_data.hf_upload --run "$RUN" --repo "$OUT_REPO" --tag "$RUN_TAG") >> "$LOGS/upload.log" 2>&1 \
     && say "uploaded -> $OUT_REPO/runs/$RUN_TAG" || say "WARNING: upload failed (logs/upload.log stays in the container)"
 }
 
@@ -497,22 +516,43 @@ s_live_probe() {  # resident worker start (ff python) + model load + warm-up + o
   { git -C "$PW_REPO" rev-parse HEAD 2>/dev/null && git -C "$PW_REPO" status --short 2>/dev/null | head -20; } > "$PW_REPORTS/live/commit.txt" \
     || cat "$PW_REPO/BUNDLE_INFO.txt" > "$PW_REPORTS/live/commit.txt" 2>/dev/null || echo "unknown" > "$PW_REPORTS/live/commit.txt"
   echo "code: $(head -1 "$PW_REPORTS/live/commit.txt")"
-  timeout --kill-after=30 "$(( LIVE_LOAD_TIMEOUT_S + LIVE_CALL_TIMEOUT_S + 60 ))" "$FFPY" -m live.probe --method "$LIVE_METHOD" --device "$LIVE_DEVICE" \
-    --session "$LIVE_SESSION" --out "$PW_REPORTS/live/probe.json" --load-timeout "$LIVE_LOAD_TIMEOUT_S" --call-timeout "$LIVE_CALL_TIMEOUT_S" "${extra[@]}"
-  local rc=$?
-  pkill -f "[l]ive.resident" 2>/dev/null || true
+  local rc=0 lim=$(( LIVE_LOAD_TIMEOUT_S + LIVE_CALL_TIMEOUT_S + 60 ))
+  timeout --kill-after=30 "$lim" "$FFPY" -m live.probe --method "$LIVE_METHOD" --device "$LIVE_DEVICE" \
+    --session "$LIVE_SESSION" --out "$PW_REPORTS/live/probe.json" --load-timeout "$LIVE_LOAD_TIMEOUT_S" --call-timeout "$LIVE_CALL_TIMEOUT_S" "${extra[@]}" \
+    || rc=$?
+  live_cleanup "$PW_REPORTS/live/_probe" "$rc" "live.probe" "$lim"
   return $rc
+}
+# L-003 (QA L-002 M1, L4): the steps run under `set -e`, so the command must be `cmd || rc=$?`; this then runs after success,
+# failure and timeout alike. Only the server this run started is stopped: its pid is in <work>/resident_worker.pid (removed by the
+# client when it closed the server itself), and the pid must still be a live.resident process.
+live_cleanup() {  # $1 = work folder, $2 = exit code, $3 = what, $4 = limit in s
+  local f="$1/resident_worker.pid" pid=""
+  if [ -f "$f" ]; then
+    pid="$(cat "$f" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && grep -qa "live\.resident" "/proc/$pid/cmdline" 2>/dev/null; then
+      echo "cleanup: stopping the resident worker left behind (pid $pid)"
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$f"
+  fi
+  rm -rf "$1/_stage" "$1/_calls"
+  if [ "$2" -eq 124 ]; then echo "TIMEOUT: $3 took longer than $4 s"; fi
+  if [ "$2" -eq 137 ]; then echo "TIMEOUT or out of memory: $3 was killed (exit 137; limit $4 s + 30 s)"; fi
+  return 0
 }
 live_args() {  # $1 = run name -> LIVE_ARGS[]
   LIVE_ARGS=()
   local warm=(--warm-start "$LIVE_WARM")
   [ "$LIVE_WARM" = 0 ] && warm=()
   case "$1" in
-    main) LIVE_ARGS=(--preset balanced "${warm[@]}") ;;
-    preview) LIVE_ARGS=(--preset preview "${warm[@]}") ;;
-    precise) LIVE_ARGS=(--preset precise "${warm[@]}") ;;
-    nowarm) LIVE_ARGS=(--preset balanced) ;;
-    drop30) LIVE_ARGS=(--preset balanced "${warm[@]}" --drop "$LIVE_DROP" --seed 0) ;;
+    main) LIVE_ARGS=(--preset balanced "${warm[@]}" --diag) ;;   # the only run with a timeline page and the diagnosis
+    alignpts) LIVE_ARGS=(--preset balanced "${warm[@]}" --align points --no-page) ;;
+    preview) LIVE_ARGS=(--preset preview "${warm[@]}" --no-page) ;;
+    precise) LIVE_ARGS=(--preset precise "${warm[@]}" --no-page) ;;
+    nowarm) LIVE_ARGS=(--preset balanced --no-page) ;;
+    drop30) LIVE_ARGS=(--preset balanced "${warm[@]}" --drop "$LIVE_DROP" --seed 0 --no-page) ;;
+    native) LIVE_ARGS=(--preset balanced "${warm[@]}" --input-long-side 0 --no-page) ;;
   esac
   [ -n "$LIVE_WINDOW" ] && LIVE_ARGS+=(--window "$LIVE_WINDOW")
   [ -n "$LIVE_STRIDE" ] && LIVE_ARGS+=(--stride "$LIVE_STRIDE")
@@ -520,25 +560,40 @@ live_args() {  # $1 = run name -> LIVE_ARGS[]
   [ -n "${LIVE_TRUTH:-}" ] && LIVE_ARGS+=(--truth "$LIVE_TRUTH")
   return 0
 }
-s_live_run() {  # $1 = run name: python -m live.run (resident worker) -> reports/live/<name>/
+s_live_run() {  # $1 = scene folder name, $2 = run name: python -m live.run (resident worker) -> reports/live/<scene>/<name>/
   live_env
-  live_args "$1"
-  local rc
-  echo "live run $1: ${LIVE_ARGS[*]}"
+  live_args "$2"
+  local rc=0 out="$PW_REPORTS/live/$1/$2"
+  echo "live run $1/$2: ${LIVE_ARGS[*]}"
   timeout --kill-after=30 "$LIVE_RUN_TIMEOUT_S" "$FFPY" -m live.run --session "$LIVE_SESSION" --method "$LIVE_METHOD" --device "$LIVE_DEVICE" \
-    --runner resident --out "$PW_REPORTS/live/$1" --label "$1" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
-    "${LIVE_ARGS[@]}"
-  rc=$?
-  pkill -f "[l]ive.resident" 2>/dev/null || true   # a killed live.run must not leave its server on the GPU
-  rm -rf "$PW_REPORTS/live/$1/_work/_stage" "$PW_REPORTS/live/$1/_work/_calls"
-  [ $rc -eq 124 ] && echo "TIMEOUT: live.run took longer than LIVE_RUN_TIMEOUT_S=$LIVE_RUN_TIMEOUT_S s"
+    --runner resident --out "$out" --label "$1/$2" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
+    "${LIVE_ARGS[@]}" || rc=$?
+  live_cleanup "$out/_work" "$rc" "live.run" "$LIVE_RUN_TIMEOUT_S"
   return $rc
+}
+s_live_grid() {  # LIVE_GRID on the current LIVE_SESSION, one model load -> reports/live/grid/grid.json
+  live_env
+  local rc=0 out="$PW_REPORTS/live/grid" extra=()
+  [ -n "${LIVE_TRUTH:-}" ] && extra+=(--truth "$LIVE_TRUTH")
+  [ -n "$LIVE_WEIGHTS" ] && extra+=(--weights "$LIVE_WEIGHTS")
+  timeout --kill-after=30 "$LIVE_GRID_TIMEOUT_S" "$FFPY" -m live.grid --session "$LIVE_SESSION" --method "$LIVE_METHOD" --device "$LIVE_DEVICE" \
+    --out "$out" --points "$LIVE_GRID" --warm-start "$LIVE_WARM" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
+    "${extra[@]}" || rc=$?
+  live_cleanup "$out/_work" "$rc" "live.grid" "$LIVE_GRID_TIMEOUT_S"
+  return $rc
+}
+live_scene_json() {  # $1 = hash, $2 = position, $3 = runs: reports/live/<hash8>/scene.json with the public label of the scene
+  mkdir -p "$PW_REPORTS/live/${1:0:8}"
+  awk -F, -v h="$1" -v n="$2" -v runs="$3" 'NR>1 && $1==h {env=$5; cat=$9; dev=$11}
+    END{gsub(/,/, "\", \"", runs); ko=(env=="indoor"?"실내":(env=="outdoor"?"실외":"공개 영상"));
+        printf "{\"hash\": \"%s\", \"n\": %d, \"label\": \"%s %s (%s)\", \"runs\": [\"%s\"]}\n", h, n, ko, cat, substr(h,1,8), runs}' \
+    "$PW_REPO/tools/open_data/dl3dv_labels_public.csv" > "$PW_REPORTS/live/${1:0:8}/scene.json" 2>/dev/null || true
 }
 s_live_summary() {
   live_env
   local py="$FFPY"
   [ -x "$py" ] || py="$(command -v python3)"
-  "$py" -m live.compare_page --runs "$PW_REPORTS/live" --out "$PW_REPORTS/live" --order "$LIVE_RUNS" --main "${LIVE_RUNS%%,*}"
+  "$py" -m live.compare_page --runs "$PW_REPORTS/live" --out "$PW_REPORTS/live" --order "$LIVE_RUNS" --main main
   cp "$PW_REPORTS/live/live_summary.md" "$LOGS/live_summary.md"   # hf_upload keeps *.md only under logs/
 }
 
@@ -595,7 +650,7 @@ SEQ=1
 NF=$(awk -F, '{print NF}' <<< "$FRAMES")
 PER_SCENE_USD=1.0
 [ "$COMPARE_PLAN" = 1 ] && PER_SCENE_USD="${COMPARE_EST_USD:-3.0}"   # T-017: A + B on one scene (see 실행안내 T-017)
-[ "$LIVE_PLAN" = 1 ] && PER_SCENE_USD="${LIVE_EST_USD:-1.0}"   # L-002: install + 5 live runs on one scene (see GPU_제출안내)
+[ "$LIVE_PLAN" = 1 ] && PER_SCENE_USD="${LIVE_EST_USD:-1.0}"   # L-003: the whole job (see GPU_제출안내)
 scene_sessions() {  # $1 = first seq -> session folders in SESSIONS[]
   SESSIONS=()
   local k
@@ -626,21 +681,54 @@ if [ -z "${STOPPED_FIRST:-}" ] && { [ "$STAGE" = install ] || [ "$STAGE" = one ]
     fi
   fi
 fi
-# ------------------------------------------------------------------ L-002 live: one scene, resident worker, runs independent
+# ------------------------------------------------------------------ L-002 / L-003 live: scenes x runs, then the grid; steps independent
+live_stop() {  # $1 = step name: 0 = do not start it (budget / deadline)
+  [ "$STAGE" = dry ] && return 1
+  over_budget_or_time "$LIVE_RUN_EST_USD" || return 1
+  STOPPED="${STOPPED:-budget_or_deadline_before_$1}"; skip_step "$1" "budget / deadline"; return 0
+}
+live_scene_runs() {  # $1 = hash8, $2 = runs: every run is a soft step and is uploaded as soon as it ends
+  local r names
+  IFS=',' read -r -a names <<< "$2"
+  for r in "${names[@]}"; do
+    live_stop "live_$1_$r" && continue
+    soft_step "live_$1_$r" s_live_run "$1" "$r"
+    [ "$STAGE" != dry ] && do_upload "running:after_live_$1_$r"
+  done
+}
 if [ "$LIVE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
-  scene_sessions "$SEQ"
-  LIVE_SESSION="${LIVE_SESSION:-${SESSIONS[0]}}"   # one session (first FRAMES value); LIVE_SESSION = test seam
+  _session_seam="${LIVE_SESSION:-}"   # LIVE_SESSION / LIVE_TRUTH = test seams (first scene)
+  _h0="${SCENE_LIST[0]}"
+  scene_sessions 1
+  LIVE_SESSION="${_session_seam:-${SESSIONS[0]}}"; _session0="$LIVE_SESSION"; _truth0="${LIVE_TRUTH:-}"
+  for _i in "${!SCENE_LIST[@]}"; do   # what the page expects, also for a scene that later fails to prepare
+    if [ "$_i" = 0 ]; then live_scene_json "${SCENE_LIST[$_i]}" 0 "$LIVE_RUNS"
+    elif [ -n "$LIVE_RUNS_MORE" ]; then live_scene_json "${SCENE_LIST[$_i]}" "$_i" "$LIVE_RUNS_MORE"; fi
+  done
   soft_step live_weights s_live_weights
-  IFS=',' read -r -a _live_runs <<< "$LIVE_RUNS"
   if ! run_step live_probe s_live_probe; then
-    for _r in "${_live_runs[@]}"; do skip_step "live_$_r" "live_probe failed (see logs/live_probe.log, reports/live/probe.json)"; done
+    IFS=',' read -r -a _live_runs <<< "$LIVE_RUNS"
+    for _r in "${_live_runs[@]}"; do skip_step "live_${_h0:0:8}_$_r" "live_probe failed (see logs/live_probe.log, reports/live/probe.json)"; done
   else
-    for _r in "${_live_runs[@]}"; do
-      if [ "$STAGE" != dry ] && over_budget_or_time "$LIVE_RUN_EST_USD"; then
-        STOPPED="budget_or_deadline_before_live_$_r"; skip_step "live_$_r" "budget / deadline"; continue
+    live_scene_runs "${_h0:0:8}" "$LIVE_RUNS"
+    for _i in "${!SCENE_LIST[@]}"; do
+      { [ "$_i" = 0 ] || [ -z "$LIVE_RUNS_MORE" ]; } && continue
+      _h="${SCENE_LIST[$_i]}"; _s="${_h:0:8}"; _q=$(( _i + 1 ))
+      live_stop "fetch_$_s" && continue
+      # a further scene that cannot be prepared is reported and skipped; the others and the grid still run
+      if soft_step "fetch_$_s" s_fetch "$_h" && soft_step "convert_$_s" s_convert "$_h" "$_q" && soft_step "guard_$_s" s_guard; then
+        scene_sessions "$_q"; LIVE_SESSION="${SESSIONS[0]}"
+        [ -n "$_truth0" ] && LIVE_TRUTH="$(dirname "$_truth0")/$(basename "$LIVE_SESSION").npz"
+        live_scene_runs "$_s" "$LIVE_RUNS_MORE"
+      else
+        say "scene $_s could not be prepared: its runs are skipped"
       fi
-      soft_step "live_$_r" s_live_run "$_r"
     done
+    LIVE_SESSION="$_session0"; LIVE_TRUTH="$_truth0"
+    if [ -n "$LIVE_GRID" ] && ! live_stop live_grid; then
+      soft_step live_grid s_live_grid
+      [ "$STAGE" != dry ] && do_upload "running:after_live_grid"
+    fi
   fi
   # the summary also runs after a failed probe or failed runs: it lists what is missing (logs are uploaded either way)
   if [ "$FAILED" = live_probe ]; then

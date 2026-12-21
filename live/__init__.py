@@ -10,5 +10,5 @@ nothing in ``contracts``, ``recon``, ``tools`` or ``research`` imports ``live``
 (enforced by ``live/tests/test_dependency_direction.py``).
 """
 
-SCHEMA = "live-run/0.1-draft"
+SCHEMA = "live-run/0.2-draft"
 __all__ = ["SCHEMA"]

@@ -7,8 +7,8 @@ from typing import Optional
 
 import numpy as np
 
-from recon.eval.methods.base import Method, MethodOutput, MethodSpec, list_inputs, resize_to_patch_grid
-from recon.eval.methods.common import k_from_matrix, opencv_c2w_list_to_gl, output_from_pointmaps, to_numpy
+from recon.eval.methods.base import Method, MethodOutput, MethodSpec, input_long_side, list_inputs, resize_to_patch_grid
+from recon.eval.methods.common import frame_grid_max, k_from_matrix, opencv_c2w_list_to_gl, output_from_pointmaps, to_numpy
 
 SPEC = MethodSpec(
     code="FF-MA",
@@ -62,7 +62,8 @@ class MapAnythingMethod(Method):
         st = timer.stage if timer else (lambda name: nullcontext())
         with st("preprocess"):
             files = list_inputs(input_dir)
-            prepped = [resize_to_patch_grid(f, SPEC.input_long_side, SPEC.patch) for f in files]
+            long_side = input_long_side(SPEC.input_long_side, SPEC.patch)  # L-003: per-call resolution, default = spec
+            prepped = [resize_to_patch_grid(f, long_side, SPEC.patch) for f in files]
             h, w = prepped[0].array.shape[:2]
             views = []
             for p in prepped:
@@ -87,7 +88,11 @@ class MapAnythingMethod(Method):
             if pts.shape[1:3] != (h, w):
                 raise RuntimeError(f"MapAnything returned {pts.shape[1:3]}, expected {(h, w)} (preprocessing changed the size)")
             scale = to_numpy(preds[0].get("metric_scaling_factor", np.array([np.nan]))).reshape(-1)[0]
+            conf = None
+            if frame_grid_max() > 0 and all("conf" in p for p in preds):  # L-003: only for the live pixel-lattice points
+                conf = np.stack([to_numpy(p["conf"])[0] for p in preds])
+                conf = conf.reshape(mask.shape) if conf.size == mask.size else None
             out = output_from_pointmaps(prepped, pts, opencv_c2w_list_to_gl(c2w_cv), ks, mask,
                                         {"metric_scaling_factor": float(scale), "model_hw": [h, w], "config": config},
-                                        model_input=views[0].get("img"))
+                                        model_input=views[0].get("img"), conf=conf)
         return out

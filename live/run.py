@@ -3,7 +3,7 @@
     python -m live.run --session <session folder> --method SYN-PTS --truth <truth.npz> \
         --window 8 --stride 4 --preset balanced --out <folder> [--drop 0.1] [--realtime] [--seed 0]
 
-Writes ``<out>/live_run.json`` (schema ``live-run/0.1-draft``), ``<out>/timeline.html`` and
+Writes ``<out>/live_run.json`` (schema ``live-run/0.2-draft``), ``<out>/timeline.html`` and
 ``<out>/map_final.npz`` (exported map points, colours, confidence).
 """
 
@@ -22,7 +22,9 @@ import numpy as np
 
 from live import SCHEMA
 from live.controls import PRESETS, from_preset, settings as make_settings
-from live.evaluate import compare, map_agreement, run_batch, timing_metrics
+from live.diagnose import diagnose
+from live.evaluate import compare, map_agreement, reference_poses, run_batch, timing_metrics
+from live.map import ALIGN_MODES
 from live.pipeline import LiveState, run_live
 from live.source import ReplaySource
 from live.window import WindowCaller
@@ -83,29 +85,47 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         runner: str = "worker", device: str = "cpu", batch: bool = True, page: bool = True, max_frames: Optional[int] = None,
         overflow: str = "coarsen", max_points: Optional[int] = None, keep_outputs: bool = False, align: str = "centres+depth",
         warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0, prewarm: bool = True, weights: Optional[str] = None,
-        call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None) -> dict:
+        call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None,
+        input_long_side: Optional[int] = None, diag: bool = False, caller: Optional[WindowCaller] = None,
+        batch_state: Optional[LiveState] = None) -> dict:
+    """``caller``: an already open caller to reuse (``live.grid``: one model load for many settings); it stays open.
+    ``batch_state``: a batch result of the same keyframes and resolution to compare with instead of a new batch call."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s)
+    extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s,
+                 input_long_side=input_long_side)
     if preset in PRESETS:
         cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:
         cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride, **extra)
     src = ReplaySource(Path(session), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
-    caller = WindowCaller(method, out / "_work", truth=truth, runner=runner, device=device, frame_points_max=cfg.window.frame_points_max,
-                          keep_outputs=keep_outputs, timeout_s=call_timeout_s, weights=weights, load_timeout_s=load_timeout_s)
+    grid_max = GRID_POINTS_PER_FRAME if (diag or align == "points") else 0
+    own = caller is None
+    if own:
+        caller = WindowCaller(method, out / "_work", truth=truth, runner=runner, device=device, frame_points_max=cfg.window.frame_points_max,
+                              keep_outputs=keep_outputs, timeout_s=call_timeout_s, weights=weights, load_timeout_s=load_timeout_s,
+                              input_long_side=cfg.window.input_long_side, frame_grid_max=grid_max)
+    else:
+        caller.frame_points_max, caller.input_long_side, caller.frame_grid_max = cfg.window.frame_points_max, cfg.window.input_long_side, grid_max
+        runner, device = caller.runner, caller.device
     try:
         return _run(out, method, src, cfg, caller, runner, device, batch, page, truth, prewarm, label,
                     dict(window=window, stride=stride, preset=preset, drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed,
                          realtime=realtime, truth=Path(truth).name if truth else None, max_frames=max_frames, warm_start=warm_start,
-                         late_policy=late_policy, runner=runner, prewarm=prewarm, label=label))
+                         late_policy=late_policy, runner=runner, prewarm=prewarm, label=label, align=align, diag=diag,
+                         input_long_side=input_long_side), diag, batch_state, own)
     finally:
-        caller.close()
+        if own:
+            caller.close()
+
+
+GRID_POINTS_PER_FRAME = 1200  # L-003: pixel-lattice points per frame (align mode "points", --diag)
 
 
 def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, runner: str, device: str, batch: bool, page: bool,
-         truth: Optional[Path], prewarm: bool, label: Optional[str], args: dict) -> dict:
-    if runner == "resident":
+         truth: Optional[Path], prewarm: bool, label: Optional[str], args: dict, diag: bool = False,
+         batch_state: Optional[LiveState] = None, own_caller: bool = True) -> dict:
+    if runner == "resident" and own_caller:
         caller.open(warmup_size=src.session.image_size() if prewarm else None)
     st = run_live(src, cfg, caller)
     tel = st.telemetry.summary(st.stream_end)
@@ -136,8 +156,9 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
     res["metrics"] = {"timing": timing_metrics(st, tel, input_fps), "trajectory": None, "map_agreement": None,
                       "limits": "DL3DV / phone sessions have no geometric ground truth: trajectory = keyframe poses vs the session's "
                                 "reference poses (DL3DV-provided / SfM), map = agreement with the one-call batch map, not accuracy"}
+    b = None
     if batch and st.gmap is not None:
-        b = run_batch(st, caller)
+        b = batch_state if batch_state is not None else run_batch(st, caller)
         res["offline_comparison"] = compare(st, b, src.session, truth)
         res["realtime_loss"] = res["offline_comparison"]["loss"]
         res["metrics"]["trajectory"] = {"reference_poses": res["offline_comparison"]["reference_poses"],
@@ -146,6 +167,12 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
         res["metrics"]["map_agreement"] = map_agreement(st, b, mp.conf_min, mp.min_views)
         bt = res["offline_comparison"].get("batch_timing_s") or {}
         res["metrics"]["timing"]["batch_infer_s"] = bt.get("infer")
+    if diag and st.gmap is not None:
+        try:
+            res["diagnosis"] = diagnose(st, b if b is not None and b.gmap is not None else None, sess, caller if batch else None)
+        except Exception as exc:  # noqa: BLE001 - an evaluation-only extra must not lose the run
+            res["diagnosis"] = {"error": f"{type(exc).__name__}: {exc}"}
+        (out / "window_poses.json").write_text(json.dumps(_clean(window_poses(st, sess))), encoding="utf-8")
     if st.gmap is not None:
         ex = st.gmap.export()
         np.savez_compressed(out / "map_final.npz", points=ex["points"].astype(np.float32), colors=ex["colors"], conf=ex["conf"].astype(np.float32),
@@ -156,7 +183,17 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
         from live.timeline_page import build_page
 
         build_page(res, st, out / "timeline.html")
-    return {"result": res, "state": st, "out": out}
+    return {"result": res, "state": st, "out": out, "batch": b}
+
+
+def window_poses(st: LiveState, sess) -> dict:
+    """Raw window poses + the applied Sim3 + reference poses: enough to redo any pose analysis without a GPU."""
+    ref_name, ref = reference_poses(sess)
+    r = lambda a: np.round(np.asarray(a, float), 7)  # noqa: E731
+    return {"schema": "live-window-poses/0.1", "convention": "patchwork-gl-c2w-v1", "reference_poses": ref_name,
+            "reference": {int(f): r(T) for f, T in ref.items()},
+            "windows": [{"ids": w["ids"], "new": w["new"], "c2w": [r(w["c2w"][f]) for f in w["ids"]], "ranges": w["ranges"],
+                         "align": {"s": w["align"].s, "R": r(w["align"].R), "t": r(w["align"].t)}} for w in st.raw]}
 
 
 def parse_args(argv=None):
@@ -182,7 +219,7 @@ def parse_args(argv=None):
     ap.add_argument("--max-frames", type=int)
     ap.add_argument("--overflow", default="coarsen", choices=("coarsen", "evict_low_conf"))
     ap.add_argument("--max-points", type=int)
-    ap.add_argument("--align", default="centres+depth", choices=("centres", "centres+depth"), help="window -> map Sim3 rule")
+    ap.add_argument("--align", default="centres+depth", choices=ALIGN_MODES, help="window -> map Sim3 rule")
     ap.add_argument("--keep-outputs", action="store_true", help="keep each call's staging folder and method_out")
     ap.add_argument("--warm-start", type=int, default=0, metavar="K", help="first map from K keyframes (2..N), window grows to N; 0 = off")
     ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"), help="when processing falls behind: queue (wait) or drop stale")
@@ -192,6 +229,10 @@ def parse_args(argv=None):
     ap.add_argument("--call-timeout", type=float, default=900.0, help="seconds per window call")
     ap.add_argument("--load-timeout", type=float, default=1800.0, help="resident: seconds for start + model load (+ weight download)")
     ap.add_argument("--syn-world", choices=("fixed", "per_call"), help="SYN-* methods: PW_SYN_WORLD (per_call = a different world per call)")
+    ap.add_argument("--syn-warp", help="SYN-PTS: PW_SYN_WARP=a,b (per-window depth scale sd, tilt sd: a non-Sim3 window error)")
+    ap.add_argument("--input-long-side", type=int, help="model input long side, px, multiple of 14 (default from degree; 0 = wrapper default)")
+    ap.add_argument("--diag", action="store_true", help="evaluation only: oracle stitching, per-window errors, alignment replay, harness call")
+    ap.add_argument("--no-page", action="store_true", help="no timeline.html")
     ap.add_argument("--label", help="free label stored in the result (GPU stage: run name)")
     return ap.parse_args(argv)
 
@@ -200,9 +241,12 @@ def main(argv=None) -> int:
     a = parse_args(argv)
     if a.syn_world:
         os.environ["PW_SYN_WORLD"] = a.syn_world
+    if a.syn_warp:
+        os.environ["PW_SYN_WARP"] = a.syn_warp
     r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
-            a.seed, a.realtime, a.runner, a.device, not a.no_batch, True, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
-            a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label)["result"]
+            a.seed, a.realtime, a.runner, a.device, not a.no_batch, not a.no_page, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
+            a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label,
+            a.input_long_side, a.diag)["result"]
     t = r["telemetry"]
     print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
     if t.get("n_updates"):
@@ -215,6 +259,11 @@ def main(argv=None) -> int:
         print(f"[live] late policy drop: {r['late']['n_frames_dropped_late']} frames, {r['late']['n_keyframes_dropped']} keyframes dropped")
     if r.get("realtime_loss"):
         print("[live] realtime loss: " + json.dumps({k: v for k, v in r["realtime_loss"].items() if k != "note"}))
+    dg = r.get("diagnosis") or {}
+    if dg:
+        print("[live] diagnosis: " + (dg.get("error") or json.dumps({**{k: (dg.get(k) or {}).get("ate_pct") for k in ("live", "oracle", "batch", "batch_piecewise")},
+              "replay": {k: v.get("ate_pct") for k, v in dg["align_replay"].items()},
+              "harness_equivalent": ((dg.get("harness_equivalent") or {}).get("trajectory") or {}).get("ate_pct")})))
     print(f"[live] -> {a.out / 'live_run.json'}")
     return 0 if r["failures"] == 0 else 3
 

@@ -4,7 +4,8 @@ The page shows the map after every update (play / slider), the keyframe trajecto
 colour by RGB or by confidence, a sensitivity slider that only changes the *display*
 threshold (same mapping as ``live.controls``: conf_min = 0.8 -> 0.1 as sensitivity 0 -> 1),
 the latency per update (stacked by stage) and the summary numbers. Korean labels, large
-type, works on a phone. Points are thinned so the file stays under ``MAX_BYTES``.
+type, works on a phone. Points are thinned so the file stays under ``MAX_BYTES``
+(the final map gets a quarter of the point budget, the page is rebuilt with fewer points if it is still too large).
 """
 
 from __future__ import annotations
@@ -16,8 +17,11 @@ from pathlib import Path
 
 import numpy as np
 
-MAX_BYTES = 5 * 2 ** 20
-TOTAL_POINTS = 250_000
+MAX_BYTES = 2 ** 20  # L-003: 1 MiB (the L-002 page was 1.7 MB)
+TOTAL_POINTS = 60_000  # over all snapshots, about 13.4 bytes each in the page
+
+
+KEEP_UP_KO = {"yes": "예", "marginal": "한계", "behind": "아니오"}
 
 
 def display_frame(cam_c2w: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -40,14 +44,15 @@ def _b64(a: np.ndarray) -> str:
     return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode()
 
 
-def page_data(res: dict, st) -> dict:
+def page_data(res: dict, st, total_points: int = TOTAL_POINTS) -> dict:
     snaps = st.snapshots
     R, centre, _ = display_frame(snaps[-1]["cam_c2w"].astype(float))
-    per = max(1000, TOTAL_POINTS // max(1, len(snaps)))
+    last = total_points // 4
+    per = max(200, (total_points - last) // max(1, len(snaps) - 1))
     allp = []
     sub = []
     for s in snaps:
-        step = max(1, int(np.ceil(len(s["points"]) / per)))
+        step = max(1, int(np.ceil(len(s["points"]) / (last if s is snaps[-1] else per))))
         P = (s["points"][::step].astype(float) - centre) @ R.T
         sub.append((P, s["colors"][::step], s["conf"][::step], s))
         allp.append(P)
@@ -91,12 +96,12 @@ def summary_rows(res: dict) -> list[tuple[str, str]]:
             ("첫 지도까지 (가상 시계)", f(t.get("first_map_s", {}).get("virtual"), 2, " 초")),
             ("지연 중앙값 · p90", f"{f(t.get('latency_s', {}).get('median'), 2)} · {f(t.get('latency_s', {}).get('p90'), 2)} 초"),
             ("갱신 간격 중앙값", f(t.get("update_interval_s", {}).get("median"), 2, " 초")),
-            ("실시간 따라가기", "예" if t.get("keeps_up") else "아니오"),
+            ("실시간 따라가기", KEEP_UP_KO.get(((res.get("metrics") or {}).get("timing") or {}).get("keep_up_state"), "–")),
             ("지도 점(복셀) · 표시 기준 통과", f"{res['map']['n_points']:,} · {res['map']['n_exported']:,}" if res.get("map") else "–"),
             ("최대 메모리 (본 프로세스 · worker)", f"{t['memory']['max_rss_mib']['self']:.0f} · {t['memory']['max_rss_mib']['children']:.0f} MiB" if t.get("memory") else "–")]
     L = res.get("realtime_loss") or {}
     if "ate_pct_live" in L:
-        rows.append(("궤적 ATE % (라이브 · 배치)", f"{L['ate_pct_live']:.2f} · {L['ate_pct_batch']:.2f}"))
+        rows.append(("궤적 ATE, 궤적 길이의 % (라이브 · 배치)", f"{L['ate_pct_live']:.2f} · {L['ate_pct_batch']:.2f}"))
     if "accuracy_median_m_filtered_live" in L:
         rows.append(("점 정확도 중앙값 m (라이브 · 배치)", f"{L['accuracy_median_m_filtered_live']:.3f} · {L['accuracy_median_m_filtered_batch']:.3f}"))
         rows.append(("완성도 0.10 m 차이 (라이브 − 배치)", f"{L['completeness_0.10m_pct_filtered_delta_pp']:+.1f} %p"))
@@ -163,8 +168,8 @@ window.addEventListener('resize',size);sens();size();
 """
 
 
-def build_page(res: dict, st, path: Path) -> Path:
-    data = page_data(res, st)
+def build_page(res: dict, st, path: Path, total_points: int = TOTAL_POINTS) -> Path:
+    data = page_data(res, st, total_points)
     rows = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>" for k, v in summary_rows(res))
     syn = res["method"]["code"].startswith("SYN-")
     warn = ("<p class='note'><b>합성 장면 · 가짜 방법(SYN-*) 결과</b>: 파이프라인 동작 확인용이며 실제 모델 성능이 아니다. "
@@ -188,13 +193,15 @@ def build_page(res: dict, st, path: Path) -> Path:
 <p class="note leg"><span style="background:#9aa5b1"></span>대기<span style="background:#e9c46a"></span>모델 적재·프로세스<span style="background:#2a9d8f"></span>추론(전처리·추론·후처리)
 <span style="background:#e76f51"></span>정렬<span style="background:#264653"></span>지도 갱신<span style="background:#8d99ae"></span>키프레임 선택</p>
 <p class="note">지연 = 창의 마지막 키프레임이 도착한 때부터 지도 갱신이 끝날 때까지. 처리기 1개(직렬) 가정.
-지금 worker는 호출마다 프로세스를 새로 띄우므로 "모델 적재·프로세스"가 매번 든다(상주 서버는 다음 카드).</p></section>
+runner가 worker면 호출마다 프로세스를 새로 띄우므로 "모델 적재·프로세스"가 매번 들고, resident면 들지 않는다.</p></section>
 <script type="application/json" id="data">{json.dumps(data, separators=(',', ':'))}</script>
 <script>{JS}</script></main></body></html>"""
     path = Path(path)
     path.write_text(doc, encoding="utf-8")
     if path.stat().st_size > MAX_BYTES:
-        raise RuntimeError(f"timeline page {path.stat().st_size} B > {MAX_BYTES} B; lower TOTAL_POINTS")
+        if total_points < 4000:
+            raise RuntimeError(f"timeline page {path.stat().st_size} B > {MAX_BYTES} B with {total_points} points")
+        return build_page(res, st, path, total_points // 2)
     return path
 
 

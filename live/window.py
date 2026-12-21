@@ -54,13 +54,15 @@ class WindowResult:
     timing: dict = field(default_factory=dict)
     points_source: str = "frame_points"
     error: Optional[str] = None
+    grid: Optional[dict] = None  # L-003: pixel-lattice points {points, frame, pix, conf} (align mode "points")
+    model_input: dict = field(default_factory=dict)  # L-003: {"input_long_side" asked, "model_hw" the wrapper reported}
     info: dict = field(default_factory=dict)  # resident: gpu memory, call index, worker-side timing
 
 
 class WindowCaller:
     def __init__(self, method: str, work_dir: Path, truth: Optional[Path] = None, runner: str = "worker", device: str = "cpu",
                  frame_points_max: int = 40_000, keep_outputs: bool = False, timeout_s: float = 900.0, weights: Optional[str] = None,
-                 load_timeout_s: float = 1800.0):
+                 load_timeout_s: float = 1800.0, input_long_side: int = 0, frame_grid_max: int = 0):
         if runner not in RUNNERS:
             raise ValueError(f"runner must be one of {RUNNERS}")
         from recon.eval.methods import all_specs
@@ -74,6 +76,7 @@ class WindowCaller:
         self._model = None
         self.n_calls = 0
         self.load_timeout_s = load_timeout_s
+        self.input_long_side, self.frame_grid_max = int(input_long_side), int(frame_grid_max)  # L-003, both per call
         self.resident = None  # live.resident.ResidentWorker
         self.startup: dict = {}  # resident: spawn / import / load / warm-up seconds (before the stream)
         self.restarts = 0
@@ -96,7 +99,8 @@ class WindowCaller:
         if warmup_size:
             try:
                 r = self.resident.request({"op": "warmup", "size": list(warmup_size), "n": warmup_n,
-                                           "frame_points_max": self.frame_points_max}, self.timeout_s)
+                                           "frame_points_max": self.frame_points_max, "input_long_side": self.input_long_side,
+                                           "frame_grid_max": self.frame_grid_max}, self.timeout_s)
             except WorkerError as exc:
                 r = {"ok": False, "error": str(exc)}
             self.startup["warmup_s"] = r.get("warmup_s")
@@ -126,9 +130,12 @@ class WindowCaller:
             raise RuntimeError("staging folder does not hold exactly the window frames")
         return inp
 
+    def call_env(self) -> dict:
+        return {"PW_INPUT_LONG_SIDE": str(self.input_long_side), "PW_FRAME_GRID_MAX": str(self.frame_grid_max)}
+
     def env(self, resident: bool = False) -> dict:
         e = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                 PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none")
+                 PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", **self.call_env())
         if resident:
             from live.resident import LIVE_ENV
 
@@ -196,7 +203,8 @@ class WindowCaller:
                 self.restarts += 1
                 timing["load"] = float(self.resident.start()["wall_s"])
             r = self.resident.request({"op": "run", "id": index, "input": str(inp), "out": str(out),
-                                       "frame_points_max": self.frame_points_max}, self.timeout_s)
+                                       "frame_points_max": self.frame_points_max, "input_long_side": self.input_long_side,
+                                       "frame_grid_max": self.frame_grid_max}, self.timeout_s)
         except WorkerError as exc:
             return self._failed(index, exc.status, exc.message)
         if not r.get("ok"):
@@ -205,6 +213,7 @@ class WindowCaller:
         timing.update(preprocess=float(wt.get("preprocess", 0.0)), infer=float(wt.get("infer", 0.0)),
                       postprocess=float(wt.get("postprocess", 0.0)) + float(wt.get("finalize", 0.0)))
         res = self._read_out(out, index, timing)
+        res.model_input = {"input_long_side": self.input_long_side, "model_hw": r.get("model_hw")}
         res.info = {"gpu_mem_peak_gib": r.get("gpu_mem_peak_gib"), "call_index": r.get("call_index"), "worker_timing_s": wt,
                     "pid": self.resident.hello.get("pid")}
         return res
@@ -214,8 +223,9 @@ class WindowCaller:
         from recon.eval.metrics.resources import StageTimer
 
         timing = {"load": 0.0}
-        old = {k: os.environ.get(k) for k in ("PW_FRAME_POINTS_MAX", "PW_P2G_ALT", "PW_WRAPPER_OUTPUT")}
-        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", PW_WRAPPER_OUTPUT="frame_points")
+        old = {k: os.environ.get(k) for k in ("PW_FRAME_POINTS_MAX", "PW_P2G_ALT", "PW_WRAPPER_OUTPUT", "PW_INPUT_LONG_SIDE",
+                                              "PW_FRAME_GRID_MAX")}
+        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", PW_WRAPPER_OUTPUT="frame_points", **self.call_env())
         try:
             if self._model is None:
                 t = time.perf_counter()
@@ -253,9 +263,10 @@ class WindowCaller:
             return WindowResult(index, ids, c2w, K, g["points"].astype(np.float64), g["colors"].astype(np.uint8),
                                 np.full(len(g["points"]), -1, np.int64), "OK", timing, "gaussians")
         if fp.is_file():
-            f = np.load(fp)
+            with np.load(fp) as z2:
+                f = {k: z2[k] for k in z2.files}
             return WindowResult(index, ids, c2w, K, f["points"].astype(np.float64), f["colors"].astype(np.uint8),
-                                f["frame"].astype(np.int64), "OK", timing, "frame_points")
+                                f["frame"].astype(np.int64), "OK", timing, "frame_points", grid=_grid(f))
         from recon.eval.gaussians import SH_C0, read_ply
 
         g = read_ply(out / "gaussians.ply")
@@ -269,12 +280,20 @@ class WindowCaller:
         if mo.frame_points:
             f = mo.frame_points
             return WindowResult(index, ids, c2w, K, np.asarray(f["points"], np.float64), np.asarray(f["colors"], np.uint8),
-                                np.asarray(f["frame"], np.int64), "OK", timing, "frame_points")
+                                np.asarray(f["frame"], np.int64), "OK", timing, "frame_points", grid=_grid(f),
+                                model_input={"input_long_side": self.input_long_side, "model_hw": mo.extra.get("model_hw")})
         from recon.eval.gaussians import SH_C0
 
         g = mo.gaussians
         col = (np.clip(g.sh0 * SH_C0 + 0.5, 0, 1) * 255).round().astype(np.uint8)
         return WindowResult(index, ids, c2w, K, g.means.astype(np.float64), col, np.full(len(g), -1, np.int64), "OK", timing, "gaussians")
+
+
+def _grid(f: dict) -> Optional[dict]:
+    if "grid_points" not in f:
+        return None
+    return {"points": np.asarray(f["grid_points"], np.float64), "frame": np.asarray(f["grid_frame"], np.int64),
+            "pix": np.asarray(f["grid_pix"], np.int64), "conf": np.asarray(f["grid_conf"], np.float64)}
 
 
 def plan_windows(n_keyframes: int, window: int, stride: int, first: Optional[int] = None) -> list[tuple[int, int]]:

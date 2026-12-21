@@ -4,8 +4,10 @@
   same agreement neighbourhood = window - 1 keyframes, same filters).
 * **trajectory**: ATE (Sim3, ``recon.eval.metrics.pose.ate``) of live and batch keyframe
   poses against the session's reference poses (evaluation-only SfM registration if
-  present, else the reference SfM, else device poses). ``ate_pct`` = ATE / reference
-  spread x 100 (the reference world has arbitrary scale).
+  present, else the reference SfM, else device poses), computed by the harness function
+  ``recon.eval.metrics.pose.pose_metrics``: ``ate_pct`` = ATE RMSE / reference PATH LENGTH x 100
+  (the p0_eval definition). Up to L-002 this file divided by the reference SPREAD (RMS distance
+  to the centroid); that number is kept as ``ate_spread_pct`` (= ate_pct x path_over_spread).
 * **points** (synthetic truth only): map -> truth world by the Sim3 of the keyframe poses
   to the true poses, then accuracy (median nearest-truth distance, % within tau) and
   completeness (% of truth points seen by a keyframe with a map point within tau),
@@ -25,7 +27,7 @@ from contracts import conventions as cv
 from live.pipeline import LiveState, apply_window
 from live.window import WindowCaller
 from recon.eval.metrics.geometry import completeness, point_to_point
-from recon.eval.metrics.pose import are, ate, spread, umeyama
+from recon.eval.metrics.pose import pose_metrics, umeyama
 
 BATCH_INDEX = 9999
 TAUS_M = (0.10, 0.25)
@@ -37,6 +39,22 @@ def reference_poses(session) -> tuple[Optional[str], dict]:
     if session.device_T is not None:
         return "device_poses", {f: T for f, T in zip(session.frame_ids, session.device_T)}
     return None, {}
+
+
+def min_spread_of(session, ref_name: Optional[str], ref: dict, ids) -> float:
+    """The harness's degenerate-baseline rule (``run_all.placement_min_spread``) for these frames."""
+    from recon.eval.run_all import placement_min_spread
+
+    r = session.sfm_eval.get(ref_name) or session.sfm.get(ref_name)
+    return placement_min_spread(ref, None if r is None else r.points, ref_name == "device_poses", ids)
+
+
+def session_path_length(session, ref: dict) -> Optional[float]:
+    """Reference path length over ALL session frames: one denominator for runs that keep different keyframes."""
+    from recon.eval.metrics.pose import path_length
+
+    ids = [f for _, f in sorted(zip(session.t, session.frame_ids)) if f in ref]
+    return path_length(np.stack([ref[f][:3, 3] for f in ids])) if len(ids) > 1 else None
 
 
 def run_batch(live: LiveState, caller: WindowCaller) -> LiveState:
@@ -60,15 +78,20 @@ def run_batch(live: LiveState, caller: WindowCaller) -> LiveState:
     return b
 
 
-def _ate(glob: dict, ref: dict) -> Optional[dict]:
+def trajectory_metrics(glob: dict, ref: dict, min_spread: float = 0.0, session_path: Optional[float] = None) -> Optional[dict]:
+    """Estimated poses vs reference poses with the harness's own ``pose_metrics`` (same alignment, RMSE, denominator)."""
     ids = sorted(set(glob) & set(ref))
     if len(ids) < 3:
         return None
-    Te, Tr = np.stack([glob[f] for f in ids]), np.stack([ref[f] for f in ids])
-    e, a = ate(Te, Tr, "sim3")
-    sp = spread(Tr[:, :3, 3])
-    return {"n": len(ids), "ate_sim3": e, "ate_pct": 100.0 * e / sp if sp > 0 else None, "sim3_scale": float(a.s),
-            "are_deg": are(Te, Tr)[0]}
+    m = pose_metrics(np.stack([glob[f] for f in ids]), np.stack([ref[f] for f in ids]), min_spread=min_spread)
+    e, L, sp = m["ate_sim3"], m["path_length"], m["spread"]
+    return {"n": len(ids), "ate_sim3": e, "ate_pct": m["ate_pct"],
+            "ate_pct_session_path": 100.0 * e / session_path if session_path else None,
+            "ate_spread_pct": 100.0 * e / sp if sp > 0 else None, "path_length": L, "spread": sp,
+            "path_over_spread": L / sp if sp > 0 else None, "sim3_scale": m["sim3_scale"], "are_deg": m["are_deg"],
+            "rpe_1f": m["rpe_1f"], "degenerate": m["degenerate"],
+            "definition": "recon.eval.metrics.pose.pose_metrics: ate_pct = ATE RMSE / reference path length x 100; "
+                          "ate_spread_pct = the live definition up to L-002 (/ reference spread)"}
 
 
 def visible_truth(means: np.ndarray, Ts: np.ndarray, K: dict, w: int, h: int, max_range: float = 40.0) -> np.ndarray:
@@ -110,8 +133,10 @@ def _points_vs_truth(state: LiveState, truth: dict, vis_idx: np.ndarray, conf_mi
 
 def compare(live: LiveState, batch: LiveState, session, truth_path: Optional[Path] = None) -> dict:
     ref_name, ref = reference_poses(session)
-    out = {"reference_poses": ref_name, "trajectory": {"live": _ate(live.glob_c2w, ref) if ref else None,
-                                                       "batch": _ate(batch.glob_c2w, ref) if ref else None},
+    ms, sp = (min_spread_of(session, ref_name, ref, sorted(live.glob_c2w)), session_path_length(session, ref)) if ref else (0.0, None)
+    out = {"reference_poses": ref_name,
+           "trajectory": {"live": trajectory_metrics(live.glob_c2w, ref, ms, sp) if ref else None,
+                          "batch": trajectory_metrics(batch.glob_c2w, ref, ms, sp) if ref else None},
            "points": None, "batch_status": batch.windows[-1]["status"] if batch.windows else None,
            "batch_n_points": len(batch.gmap) if batch.gmap is not None else 0,
            "batch_timing_s": batch.windows[-1].get("timing_s") if batch.windows else None}
@@ -134,6 +159,7 @@ def loss_numbers(c: dict) -> dict:
     tl, tb = (c["trajectory"] or {}).get("live"), (c["trajectory"] or {}).get("batch")
     if tl and tb:
         L["ate_pct_live"], L["ate_pct_batch"] = tl["ate_pct"], tb["ate_pct"]
+        L["ate_spread_pct_live"], L["ate_spread_pct_batch"] = tl["ate_spread_pct"], tb["ate_spread_pct"]
         L["ate_pct_delta"] = tl["ate_pct"] - tb["ate_pct"]
         L["ate_ratio_live_over_batch"] = tl["ate_sim3"] / tb["ate_sim3"] if tb["ate_sim3"] > 0 else None
         if tl.get("are_deg") is not None and tb.get("are_deg") is not None:
@@ -180,7 +206,10 @@ def map_agreement(live: LiveState, batch: LiveState, conf_min: float = 0.0, min_
     out = {"scene_size": size, "scene_size_rule": "median camera-point distance of the batch call (batch world units)",
            "align": "Sim3 of the shared keyframe centres (Umeyama), live -> batch", "n_shared_keyframes": len(ids),
            "align_rmse_pct": 100.0 * float(np.sqrt((resid ** 2).sum(1).mean())) / size,
-           "note": "agreement of the live map with the one-call batch map of the same keyframes; DL3DV has no geometric truth"}
+           "note": "agreement of the live map with the one-call batch map of the same keyframes; DL3DV has no geometric truth",
+           "reading": "the median's floor is about half the voxel and a nearest-neighbour distance hardly sees a shift along a surface: "
+                      "differences of 1-2 points in the within-2 % share or of a few tenths of a voxel in the median mean nothing; read "
+                      "the p90 / p99 tail and the trajectory error for partial misalignment"}
     for label, (cm, mv) in {"all": (0.0, 1), "filtered": (conf_min, min_views)}.items():
         el, eb = live.gmap.export(cm, mv)["points"], batch.gmap.export(cm, mv)["points"]
         if len(el) == 0 or len(eb) == 0:
@@ -192,9 +221,27 @@ def map_agreement(live: LiveState, batch: LiveState, conf_min: float = 0.0, min_
         d_bl = 100.0 * point_to_point(Pb, Pl) / size
         out[label] = {"n_live": int(len(el)), "n_batch": int(len(eb)), "n_used_live": int(len(Pl)), "n_used_batch": int(len(Pb)),
                       "live_to_batch_median_pct": float(np.median(d_lb)), "batch_to_live_median_pct": float(np.median(d_bl)),
+                      **{f"{n}_p{q}_pct": float(np.percentile(d, q)) for n, d in (("live_to_batch", d_lb), ("batch_to_live", d_bl)) for q in (90, 99)},
                       **{f"live_within_{tau:g}pct": float(100 * np.mean(d_lb <= tau)) for tau in MAP_TAUS_PCT},
                       **{f"batch_within_{tau:g}pct": float(100 * np.mean(d_bl <= tau)) for tau in MAP_TAUS_PCT}}
     return out
+
+
+KEEP_UP_OK, KEEP_UP_MAX = 0.9, 1.0
+
+
+def keep_up_state(ratio: Optional[float], wait_max: Optional[float], budget_s: Optional[float]) -> tuple[Optional[str], str]:
+    """yes: load ratio < 0.9 and no call waited longer than one update budget; behind: ratio > 1.0 (the queue must grow);
+    marginal: everything between (0.9-1.0, or < 0.9 with a long queue, e.g. after a transport stall)."""
+    if ratio is None:
+        return None, "fewer than two keyframes or no successful call"
+    if ratio > KEEP_UP_MAX:
+        return "behind", f"load ratio {ratio:.2f} > {KEEP_UP_MAX}"
+    if ratio >= KEEP_UP_OK:
+        return "marginal", f"load ratio {ratio:.2f} in {KEEP_UP_OK}-{KEEP_UP_MAX}"
+    if wait_max is not None and budget_s and wait_max > budget_s:
+        return "marginal", f"load ratio {ratio:.2f}, but a call waited {wait_max:.1f} s (> one budget {budget_s:.1f} s)"
+    return "yes", f"load ratio {ratio:.2f} < {KEEP_UP_OK}"
 
 
 def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] = None) -> dict:
@@ -212,6 +259,14 @@ def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] 
     lat = telemetry.get("latency_s", {})
     need = S * kf_dt if kf_dt else None
     med_comp = float(np.median(comp)) if comp else None
+    ratio = (med_comp / need) if (med_comp and need) else None
+    # the last call may be the end-of-stream flush (fewer than S new keyframes): it waits behind the previous call by
+    # construction, so it says nothing about keeping up
+    body = [w for w in live.windows if "telemetry" in w]
+    if len(body) > 1 and len(body[-1].get("new_frames", [])) < S:
+        body = body[:-1]
+    waits = [w["telemetry"]["queue_wait_s"] for w in body]
+    state, why = keep_up_state(ratio, max(waits) if waits else None, need)
     return {
         "first_map_s": (telemetry.get("first_map_s") or {}).get("virtual"),
         "latency_median_s": lat.get("median"), "latency_p90_s": lat.get("p90"), "latency_max_s": lat.get("max"),
@@ -221,11 +276,15 @@ def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] 
         "compute_per_update_median_s": med_comp,
         "keyframe_interval_median_s": kf_dt,
         "time_budget_per_update_s": need,
-        "budget_ratio": (med_comp / need) if (med_comp and need) else None,
+        "budget_ratio": ratio,
+        "keep_up_state": state, "keep_up_reason": why,
+        "queue_wait_max_s_without_flush": max(waits) if waits else None,
         "input_fps": input_fps,
         "keeps_up": telemetry.get("keeps_up"),
         "lag_at_end_s": telemetry.get("lag_at_end_s"),
         "gpu_mem_peak_gib": max(gm) if gm else None,
         "note": "budget_ratio = median compute per update / (stride x median keyframe capture interval); < 1 = the lane keeps up with "
-                "the input on average. Times are measurements on the machine that ran this (virtual clock, one lane).",
+                "the input on average. Times are measurements on the machine that ran this (virtual clock, one lane). "
+                "keep_up_state (L-003) replaces keeps_up for judging; keeps_up (lag of the LAST update after the stream end < "
+                "max(2 s, 10 %)) mostly shows whether an end-of-stream flush call had to wait, and flips between equal runs.",
     }

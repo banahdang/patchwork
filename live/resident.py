@@ -14,6 +14,9 @@ model libraries to stderr (fd 1 -> fd 2 before anything is imported), so stdout 
                                             <- {"id", "status": "OK"|"OOM"|"CRASH", "timing", "gpu_mem_peak_gib", "points_source", ...}
     {"op": "quit"}                          <- {"ok": true}
 
+``run`` / ``warmup`` also take ``input_long_side`` (px, 0 = wrapper default) and ``frame_grid_max`` (L-003). A reply repeats
+the request ``id``; the client skips replies to other ids (none can occur today: a timed-out server is killed).
+
 ``run`` calls ``wrapper.run(input_dir)`` exactly as the P0 worker does (same staging folder with the window's frames
 only, same ``C-img`` config, no poses in), with ``PW_WRAPPER_OUTPUT=frame_points`` so a point-map wrapper returns its
 per-frame points (``frame_points``, the same arrays as the worker's ``frame_points.npz``) without the per-call
@@ -162,6 +165,8 @@ def serve(argv=None) -> int:
         rid = req.get("id")
         try:
             os.environ["PW_FRAME_POINTS_MAX"] = str(int(req.get("frame_points_max", 40_000)))
+            os.environ["PW_INPUT_LONG_SIDE"] = str(int(req.get("input_long_side", 0)))  # L-003: per call, 0 = wrapper default
+            os.environ["PW_FRAME_GRID_MAX"] = str(int(req.get("frame_grid_max", 0)))
             t0 = time.perf_counter()
             if op == "warmup":
                 import shutil
@@ -179,7 +184,7 @@ def serve(argv=None) -> int:
             timing["write"] = time.perf_counter() - t1
             n_calls += 1
             send({"ok": True, "op": "run", "id": rid, "status": "OK", "call_index": n_calls, "timing": timing, "gpu_mem_peak_gib": mem,
-                  "frame_ids": [int(f) for f in mo.frame_ids], **info})
+                  "frame_ids": [int(f) for f in mo.frame_ids], "model_hw": mo.extra.get("model_hw"), **info})
         except BaseException as exc:  # noqa: BLE001 - one failed window must not kill the server
             st = _classify(exc)
             if st == "OOM":
@@ -217,6 +222,10 @@ class ResidentWorker:
         self._log = None
 
     @property
+    def pid_path(self) -> Path:
+        return self.log_path.with_suffix(".pid")
+
+    @property
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
@@ -238,6 +247,8 @@ class ResidentWorker:
         self.proc = subprocess.Popen(self.command(), cwd=str(REPO), env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self._log, text=True, bufsize=1)
 
+        self.pid_path.write_text(str(self.proc.pid), encoding="utf-8")  # the GPU stage cleans up exactly this process
+
         def reader(stream, q):
             for ln in stream:
                 q.put(ln)
@@ -246,6 +257,7 @@ class ResidentWorker:
         threading.Thread(target=reader, args=(self.proc.stdout, self.q), daemon=True).start()
         self.hello = self._next(60.0, want="event")
         if self.hello.get("event") != "hello":
+            self.stop(kill=True)  # L-003 (QA L-002 L2): never leave a server behind that did not say hello
             raise WorkerError("CRASH", f"no hello from the resident worker: {self.hello}")
         msg = self._next(self.load_timeout_s, want="event")
         if msg.get("event") != "ready":
@@ -288,7 +300,11 @@ class ResidentWorker:
         except (BrokenPipeError, OSError) as exc:
             self.stop(kill=True)
             raise WorkerError("CRASH", f"resident worker is gone: {exc}")
-        return self._next(timeout)
+        end = time.monotonic() + timeout
+        while True:
+            r = self._next(max(0.0, end - time.monotonic()))
+            if "id" not in req or r.get("id") in (None, req["id"]):
+                return r
 
     def stop(self, kill: bool = False) -> None:
         if self.proc is None:
@@ -311,6 +327,7 @@ class ResidentWorker:
         if self._log:
             self._log.close()
             self._log = None
+        self.pid_path.unlink(missing_ok=True)
         self.proc = None
 
 

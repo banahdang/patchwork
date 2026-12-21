@@ -42,7 +42,7 @@ def test_end_to_end_worker(synth, tmp_path):
     assert L["ate_ratio_live_over_batch"] < 3.0
     json.dumps(res)  # plain JSON
     page = (tmp_path / "a" / "timeline.html").read_text(encoding="utf-8")
-    assert (tmp_path / "a" / "timeline.html").stat().st_size < 5 * 2 ** 20
+    assert (tmp_path / "a" / "timeline.html").stat().st_size <= 2 ** 20
     assert "<script src" not in page and "https://" not in page and "http://" not in page
     assert "지도가 자라는 과정" in page and "감도" in page and 'name="viewport"' in page
     assert (tmp_path / "a" / "map_final.npz").is_file()

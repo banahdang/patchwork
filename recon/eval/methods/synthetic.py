@@ -12,6 +12,9 @@ rule, JSON/CSV and report run end to end without a GPU.
 PW_SYN_WORLD = fixed (default: the same arbitrary world for every call with the same number of frames) | per_call
 (L-002: the world Sim3 is drawn from the input frame ids, so two calls on different frames get different worlds;
 the pose / depth noise stream is unchanged).
+PW_SYN_WARP = "a,b" (L-003, SYN-PTS only, default off): per call, depth is multiplied by 1 + da + gx (u - 0.5) + gy (v - 0.5) with
+da ~ N(0, a), gx, gy ~ N(0, b) drawn from the input frame ids: a per-window depth scale error against the camera
+baseline and a depth tilt, i.e. an error that no Sim3 can remove. PW_INPUT_LONG_SIDE scales the SYN-PTS point grid.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from recon.eval.gaussians import Gaussians
-from recon.eval.methods.base import Method, MethodOutput, MethodSpec, Prepped, list_inputs
+from recon.eval.methods.base import Method, MethodOutput, MethodSpec, Prepped, input_long_side, list_inputs
 from recon.eval.methods.common import output_from_pointmaps
 
 LEVELS = {
@@ -43,6 +46,17 @@ def world_mode() -> str:
     if v not in ("fixed", "per_call"):
         raise ValueError(f"PW_SYN_WORLD must be fixed or per_call, got {v!r}")
     return v
+
+
+def warp_sd() -> tuple[float, float]:
+    v = os.environ.get("PW_SYN_WARP", "").strip()
+    if not v:
+        return 0.0, 0.0
+    try:
+        a, b = (float(x) for x in v.split(","))
+    except ValueError:
+        raise ValueError(f"PW_SYN_WARP must look like 0.03,0.05 (depth scale sd, tilt sd), got {v!r}") from None
+    return a, b
 
 
 def spec_for(code: str) -> MethodSpec:
@@ -109,6 +123,8 @@ class SyntheticMethod(Method):
                 fp = dict(out.frame_points)
                 fp["points"] = (s * (S @ np.asarray(fp["points"], float).T).T + t).astype(np.float32)
                 fp["radius"] = (s * np.asarray(fp["radius"], float)).astype(np.float32)
+                if "grid_points" in fp:
+                    fp["grid_points"] = (s * (S @ np.asarray(fp["grid_points"], float).T).T + t).astype(np.float32)
                 out.frame_points = fp
             out.extra["world_sim3"] = {"s": s}
         return out
@@ -121,11 +137,26 @@ class SyntheticMethod(Method):
         g = Gaussians(z["means"], z["log_scales"], np.tile([1.0, 0, 0, 0], (len(z["means"]), 1)), z["opacity_logit"], z["sh0"])
         w2, h2 = 120, 90
         kk = {"fx": k["fx"] / 2, "fy": k["fy"] / 2, "cx": k["cx"] / 2, "cy": k["cy"] / 2}
+        sx = sy = 0.5
+        L = input_long_side(518)
+        extra = {"synthetic": self.code}
+        if L != 518:  # L-003: a coarser point grid stands in for a lower model input resolution
+            w2, h2 = max(16, round(120 * L / 518)), max(12, round(90 * L / 518))
+            sx, sy = w2 / 240.0, h2 / 180.0
+            kk = {"fx": k["fx"] * sx, "fy": k["fy"] * sy, "cx": k["cx"] * sx, "cy": k["cy"] * sy}
+            extra["model_hw"] = [h2, w2]
+        warp = 1.0
+        a, b = warp_sd()
+        if a or b:
+            wr = np.random.default_rng([self.seed, 7, zlib.crc32(",".join(map(str, ids)).encode())])
+            da, gx, gy = wr.normal(0, 1, 3) * np.array([a, b, b])
+            uu, vv = np.meshgrid((np.arange(w2) + 0.5) / w2 - 0.5, (np.arange(h2) + 0.5) / h2 - 0.5)
+            warp = 1.0 + da + gx * uu + gy * vv
         prepped, pts, masks = [], [], []
         for i, fid in enumerate(ids):
             rgb, alpha, owner, depth = render_cpu(g, z["c2w"][fid], kk, w2, h2, return_owner=True)
-            d = depth * (1 + rng.normal(0, 0.01, depth.shape))
+            d = depth * (1 + rng.normal(0, 0.01, depth.shape)) * warp
             pts.append(backproject_depth(d, T[i], **kk))
             masks.append(owner >= 0)
-            prepped.append(Prepped(fid, rgb.astype(np.float32), 0.5, 0.5, 0, 0, (w2 * 2, h2 * 2)))
-        return output_from_pointmaps(prepped, np.stack(pts), T, [kk] * len(ids), np.stack(masks), {"synthetic": self.code})
+            prepped.append(Prepped(fid, rgb.astype(np.float32), sx, sy, 0, 0, (240, 180)))
+        return output_from_pointmaps(prepped, np.stack(pts), T, [kk] * len(ids), np.stack(masks), extra)

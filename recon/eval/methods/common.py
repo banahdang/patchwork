@@ -254,6 +254,7 @@ def output_from_pointmaps(
     mask: np.ndarray,  # (N,H,W) bool, after the model's default confidence rule
     extra: Optional[dict] = None,
     model_input=None,  # T-016b: the tensor/array that actually went into the model for the FIRST frame (preview only)
+    conf: Optional[np.ndarray] = None,  # L-003: (N,H,W) model confidence, only stored with the pixel-lattice points
 ) -> MethodOutput:
     pts, cols, depth, focal, dist, fidx = [], [], [], [], [], []
     for i, p in enumerate(prepped):
@@ -283,6 +284,7 @@ def output_from_pointmaps(
         ex["point_to_gaussian"] = {"skipped": "PW_WRAPPER_OUTPUT=frame_points (live)"}
         out = MethodOutput([p.frame_id for p in prepped], c2w_gl, [p.to_full(k) for p, k in zip(prepped, k_model)], g, ex)
         out.frame_points = frame_points(args, np.concatenate(fidx)[keep], [int(q.frame_id) for q in prepped], fp_max)
+        out.frame_points.update(frame_grid(world_pts, mask, conf, [int(q.frame_id) for q in prepped], frame_grid_max()))
         return out
     rule, alt = p2g_rules()
     g, info = points_to_gaussians(*args, rule=rule)
@@ -316,6 +318,7 @@ def output_from_pointmaps(
         fp_max = frame_points_max()
         if fp_max > 0:
             o.frame_points = frame_points(args, np.concatenate(fidx)[keep], [int(q.frame_id) for q in prepped], fp_max)
+            o.frame_points.update(frame_grid(world_pts, mask, conf, [int(q.frame_id) for q in prepped], frame_grid_max()))
             diag["frame_points"] = {"n": int(len(o.frame_points["points"])), "max": fp_max,
                                     "note": "T-017: per-frame points before the voxel merge (X-REF lowop init), not scored"}
         if alt:
@@ -341,6 +344,30 @@ def frame_points_max() -> int:
     if not v.isdigit():
         raise ValueError(f"PW_FRAME_POINTS_MAX must be a whole number, got {v!r}")
     return int(v)
+
+
+def frame_grid_max() -> int:
+    """L-003: PW_FRAME_GRID_MAX (default 0 = off) = most pixel-lattice points per frame added to frame_points.npz."""
+    v = os.environ.get("PW_FRAME_GRID_MAX", "0").strip() or "0"
+    if not v.isdigit():
+        raise ValueError(f"PW_FRAME_GRID_MAX must be a whole number, got {v!r}")
+    return int(v)
+
+
+def frame_grid(world_pts: np.ndarray, mask: np.ndarray, conf: Optional[np.ndarray], frame_ids: Sequence[int], max_per_frame: int) -> dict:
+    """L-003: the masked points on a FIXED pixel lattice of every frame, with the pixel index. Two calls at the same input
+    resolution use the same lattice, so points of a shared frame correspond by (frame, pixel) without any matching
+    (``frame_points`` keeps every k-th *valid* point, whose pixels differ from call to call). {} when off."""
+    if max_per_frame <= 0:
+        return {}
+    n, h, w = mask.shape[:3]
+    g = max(1, int(np.ceil(np.sqrt(h * w / max_per_frame))))
+    vv, uu = [a.reshape(-1) for a in np.meshgrid(np.arange(g // 2, h, g), np.arange(g // 2, w, g), indexing="ij")]
+    m = mask[:, vv, uu].astype(bool) & np.isfinite(world_pts[:, vv, uu]).all(-1)
+    fi, li = np.nonzero(m)
+    c = np.ones(len(fi)) if conf is None else np.asarray(conf)[fi, vv[li], uu[li]]
+    return {"grid_points": world_pts[fi, vv[li], uu[li]].astype(np.float32), "grid_frame": np.asarray(frame_ids, np.int64)[fi],
+            "grid_pix": (vv[li] * w + uu[li]).astype(np.int64), "grid_conf": c.astype(np.float32), "grid_hw": np.array([h, w])}
 
 
 def frame_points(args, frame_index: np.ndarray, frame_ids: Sequence[int], max_total: int) -> dict:

@@ -35,6 +35,21 @@ def _imports(path: Path) -> set[str]:
     return out
 
 
+def _unguarded(path: Path, names: set) -> set:
+    """Of ``names``, the modules imported anywhere outside a ``try`` body (L-003, QA L-002 L5)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    safe = {id(n) for t in ast.walk(tree) if isinstance(t, ast.Try) and t.handlers for b in t.body for n in ast.walk(b)}
+    out = set()
+    for n in ast.walk(tree):
+        if id(n) in safe:
+            continue
+        if isinstance(n, ast.Import):
+            out |= {a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+            out.add(n.module.split(".")[0])
+    return out & set(names)
+
+
 def top_level_packages() -> list[str]:
     """Every top-level folder of the repository that holds Python files (except live itself)."""
     out = []
@@ -75,6 +90,14 @@ def test_import_scan_sees_dynamic_imports(tmp_path):
     g = tmp_path / "n.py"
     g.write_text("import importlib\nimportlib.import_module('recon.eval')\ns = 'live'\n")
     assert "live" not in _imports(g)
+
+
+def test_optional_imports_are_guarded(tmp_path):
+    for rel, names in LIVE_OPTIONAL.items():
+        assert not _unguarded(REPO / rel, names), f"{rel}: optional imports outside try/except"
+    f = tmp_path / "m.py"
+    f.write_text("import torch\ntry:\n    import torch\nexcept ImportError:\n    pass\n")
+    assert _unguarded(f, {"torch"}) == {"torch"}
 
 
 def test_live_imports_only_contracts_recon():

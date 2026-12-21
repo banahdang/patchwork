@@ -37,16 +37,21 @@ def voxel_keys(points: np.ndarray, voxel: float) -> np.ndarray:
     return (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
 
 
-def agreement(points: np.ndarray, frame: np.ndarray, centres: dict, tol_pct: float, neighbours: int = 7) -> np.ndarray:
-    """Per-point multi-view agreement score in [0, 1] (see module doc). ``frame`` = -1 -> no attribution -> score 1."""
+def agreement(points: np.ndarray, frame: np.ndarray, centres: dict, tol_pct: float, neighbours: int = 7,
+              only: Optional[Sequence[int]] = None) -> np.ndarray:
+    """Per-point multi-view agreement score in [0, 1] (see module doc). ``frame`` = -1 -> no attribution -> score 1.
+    ``only`` (L-003): score just these frames' points (the ones that will be integrated); the others stay at 1."""
     score = np.ones(len(points))
     if len(points) == 0 or (frame < 0).all():
         return score
     order = [f for f in sorted(centres) if (frame == f).any()]
     if len(order) < 2:
         return np.zeros(len(points))
-    trees = {f: cKDTree(points[frame == f]) for f in order}
+    trees: dict = {}  # built on first use
+    want = None if only is None else set(int(f) for f in only)
     for i, f in enumerate(order):
+        if want is not None and f not in want:
+            continue
         idx = np.flatnonzero(frame == f)
         P = points[idx]
         r = np.linalg.norm(P - centres[f][:3, 3], axis=1) * tol_pct / 100.0
@@ -54,7 +59,9 @@ def agreement(points: np.ndarray, frame: np.ndarray, centres: dict, tol_pct: flo
         others = [g for g in order[lo:hi] if g != f]
         sup = np.zeros(len(idx))
         for g in others:
-            d, _ = trees[g].query(P, k=1, distance_upper_bound=float(r.max()) if len(r) else 0.0)
+            if g not in trees:
+                trees[g] = cKDTree(points[frame == g])
+            d, _ = trees[g].query(P, k=1, distance_upper_bound=float(r.max()) if len(r) else 0.0, workers=-1)
             sup += d <= r
         score[idx] = np.minimum(1.0, sup / max(1, min(3, len(others))))
     return score
@@ -190,11 +197,75 @@ def frame_ranges(points: np.ndarray, frame: np.ndarray, c2w: dict) -> dict:
     return out
 
 
-ALIGN_MODES = ("centres", "centres+depth")
+ALIGN_MODES = ("centres", "centres+depth", "points")
+POINTS_MIN = 100  # fewer matched pixels than this -> fall back to centres+depth
+
+
+def grid_by_frame(grid: Optional[dict], frames: Sequence[int], a: Optional[Alignment] = None) -> dict:
+    """{frame: {pix, points, conf}} of the pixel-lattice points, moved by ``a`` when given."""
+    out: dict = {}
+    if grid is None:
+        return out
+    for f in frames:
+        m = grid["frame"] == f
+        if m.any():
+            P = grid["points"][m]
+            out[int(f)] = {"pix": grid["pix"][m], "points": P if a is None else a.apply_points(P), "conf": grid["conf"][m]}
+    return out
+
+
+def match_grid(win: dict, glob: dict, shared: Sequence[int], conf_drop_pct: float = 20.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Same-pixel point pairs (window, map, frame) of the shared frames. Of each frame, the ``conf_drop_pct`` % least
+    confident pixels of either call are left out (wrappers without confidence report a constant: nothing is dropped)."""
+    X, Y, F = [], [], []
+    for f in shared:
+        if f not in win or f not in glob:
+            continue
+        w, g = win[f], glob[f]
+        _, i, j = np.intersect1d(w["pix"], g["pix"], assume_unique=True, return_indices=True)
+        if len(i) == 0:
+            continue
+        cw, cg = w["conf"][i], g["conf"][j]
+        ok = (cw >= np.percentile(cw, conf_drop_pct)) & (cg >= np.percentile(cg, conf_drop_pct))
+        X.append(w["points"][i[ok]])
+        Y.append(g["points"][j[ok]])
+        F.append(np.full(int(ok.sum()), f))
+    if not X:
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, int)
+    return np.concatenate(X), np.concatenate(Y), np.concatenate(F)
+
+
+def weighted_sim3(X: np.ndarray, Y: np.ndarray, w: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """Weighted least-squares similarity Y ~ s R X + t (Umeyama with weights)."""
+    w = w / w.sum()
+    mx, my = w @ X, w @ Y
+    Xc, Yc = X - mx, Y - my
+    U, D, Vt = np.linalg.svd((Yc * w[:, None]).T @ Xc)
+    E = np.diag([1.0, 1.0, np.sign(np.linalg.det(U) * np.linalg.det(Vt)) or 1.0])
+    R = U @ E @ Vt
+    s = float((D * np.diag(E)).sum() / (w * (Xc ** 2).sum(1)).sum())
+    return s, R, my - s * R @ mx
+
+
+def robust_points_sim3(X: np.ndarray, Y: np.ndarray, rng_y: np.ndarray, iters: int = 10) -> tuple[Alignment, dict]:
+    """Sim3 of same-pixel pairs. Depth errors grow with depth, so residuals are taken relative to the point's range
+    ``rng_y`` (weight 1 / range^2); pairs beyond 3 x the median relative residual are left out and the fit repeats."""
+    w = 1.0 / np.maximum(rng_y, 1e-9) ** 2
+    keep = np.ones(len(X), bool)
+    for _ in range(iters):
+        s, R, t = weighted_sim3(X[keep], Y[keep], w[keep])
+        r = np.linalg.norm(s * X @ R.T + t - Y, axis=1) / np.maximum(rng_y, 1e-9)
+        new = r <= max(3.0 * float(np.median(r)), 1e-9)
+        if (new == keep).all():
+            break
+        keep = new
+    return Alignment(s, R, t, "sim3-points", False), {"n_pairs": int(len(X)), "inlier_frac": float(keep.mean()),
+                                                      "residual_median_pct_range": 100.0 * float(np.median(r))}
 
 
 def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: str = "centres+depth",
-                 win_range: Optional[dict] = None, glob_range: Optional[dict] = None) -> tuple[Alignment, dict]:
+                 win_range: Optional[dict] = None, glob_range: Optional[dict] = None, win_grid: Optional[dict] = None,
+                 glob_grid: Optional[dict] = None) -> tuple[Alignment, dict]:
     """Sim3 window world -> global world from the keyframes the window shares with the map.
 
     * ``centres``: Umeyama on the shared camera centres (``recon.eval.metrics.pose.align``).
@@ -202,6 +273,8 @@ def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: s
       rotation = chordal mean of the shared camera rotations, translation from the centres. The baseline between
       a few neighbouring keyframes is short, so a centre-only scale drifts from window to window; the per-frame
       depth ratio uses every point of the shared frames. Falls back to ``centres`` without ranges.
+    * ``points`` (L-003): robust Sim3 of the shared frames' own 3D points at the same pixels in both calls
+      (``grid_by_frame`` / ``match_grid`` / ``robust_points_sim3``). Falls back to ``centres+depth`` below POINTS_MIN pairs.
     """
     from recon.eval.metrics.pose import chordal_rotation
 
@@ -211,21 +284,32 @@ def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: s
     Te = np.stack([win_c2w[f] for f in shared])
     Tg = np.stack([glob_c2w[f] for f in shared])
     ratios = [glob_range[f] / win_range[f] for f in shared if win_range and glob_range and f in win_range and f in glob_range and win_range[f] > 0]
-    used = mode
-    if mode == "centres+depth" and ratios:
+    if mode not in ALIGN_MODES:
+        raise ValueError(f"align mode must be one of {ALIGN_MODES}")
+    used, pinfo, a = mode, None, None
+    if mode == "points":
+        X, Y, F = match_grid(win_grid or {}, glob_grid or {}, shared)
+        if len(X) >= POINTS_MIN:
+            C = {f: glob_c2w[f][:3, 3] for f in shared}
+            a, pinfo = robust_points_sim3(X, Y, np.linalg.norm(Y - np.stack([C[f] for f in F]), axis=1))
+        else:
+            used = "centres+depth"
+            pinfo = {"n_pairs": int(len(X)), "fallback": f"fewer than {POINTS_MIN} same-pixel pairs"}
+    if a is not None:
+        pass
+    elif used == "centres+depth" and ratios:
         R = chordal_rotation(Te[:, :3, :3], Tg[:, :3, :3])
         s = float(np.median(ratios))
         t = (Tg[:, :3, 3] - s * Te[:, :3, 3] @ R.T).mean(0)
         a = Alignment(s, R, t, "sim3-depth", False)
     else:
-        if mode not in ALIGN_MODES:
-            raise ValueError(f"align mode must be one of {ALIGN_MODES}")
         used = "centres"
         a = align(Te, Tg, "sim3", min_spread)
     d = a.apply_points(Te[:, :3, 3]) - Tg[:, :3, 3]
     return a, {"mode": used, "n_shared": len(shared), "scale": float(a.s), "degenerate": bool(a.degenerate),
                "rmse_centres": float(np.sqrt((d ** 2).sum(1).mean())),
-               "depth_ratio_spread": float(np.ptp(ratios) / np.median(ratios)) if len(ratios) > 1 else None}
+               "depth_ratio_spread": float(np.ptp(ratios) / np.median(ratios)) if len(ratios) > 1 else None,
+               **({"points": pinfo} if pinfo else {})}
 
 
 def window_new_frames(frame_ids: Sequence[int], glob_c2w: dict) -> list[int]:

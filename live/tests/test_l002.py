@@ -188,7 +188,7 @@ def test_compare_page(synth, tmp_path):
     assert "http://" not in page and "https://" not in page and "<script" not in page and 'name=\'viewport\'' in page
     assert "예시(합성)" in page and "정확도가 아니다" in page
     csv = (tmp_path / "runs" / "live_summary.csv").read_text(encoding="utf-8").splitlines()
-    assert len(csv) == 3 and csv[1].startswith("main,")
+    assert len(csv) == 3 and csv[1].startswith(",main,")
     md = (tmp_path / "runs" / "live_summary.md").read_text(encoding="utf-8")
     assert "| main |" in md and "결과가 없는 실행" in md
     json.loads((tmp_path / "runs" / "main" / "live_run.json").read_text())

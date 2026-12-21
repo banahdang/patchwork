@@ -4,7 +4,7 @@
 모델 래퍼를 그대로 빌려 쓰되, 저장소 안의 **독립 패키지**로 따로 검증한다.
 
 - 현재 단계: **L0 재생 스트림**(카드 L-001) + **L0b 상주 worker·GPU 단계**(카드 L-002). 녹화된 계약 세션을 실시간 속도(가상 시계)로 흘려보내고, 창(window) 단위로 기존 래퍼를 반복 호출한다.
-- 새 모델 설치 없음. 작업 공간(CPU 2코어, GPU 없음)에서는 합성 장면 + 가짜 방법 `SYN-PTS`로만 끝까지 시험했다. **실제 모델(FF-MA)은 L-002의 `STAGE=live` GPU 작업으로 처음 돈다(아래 5절). 그 전까지 모든 수치는 합성 값이다.**
+- 새 모델 설치 없음. 작업 공간(CPU 2코어, GPU 없음)에서는 합성 장면 + 가짜 방법 `SYN-PTS`로만 끝까지 시험했다. 실제 모델(FF-MA)은 L-002의 `STAGE=live` GPU 작업에서 처음 돌렸다(광장 1장면, 첫 지도 1.65 s, 지연 중앙 2.46 s). 이 문서의 합성 수치에는 "합성"이라고 적는다.
 - 의존 방향 고정: `live → contracts, recon`만. 저장소의 다른 최상위 패키지(목록은 시험이 저장소를 훑어 자동으로 만든다; 동적 import 포함)는 `live`를 import하지 않는다(`tests/test_dependency_direction.py`). GPU 진입점 `tools/open_data/hf_job_entry.sh`는 `python -m live.run`을 **별도 프로세스로 실행**할 뿐 import하지 않는다.
 
 ## 1. 구조
@@ -27,7 +27,9 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | `map.py` | 창 → 전역 정렬, 다시점 일치 점수, 복셀 누적, 신뢰도, 메모리 상한 |
 | `controls.py` | 감도·정도(0~1) → 구체 설정, 프리셋 `preview`·`balanced`·`precise` |
 | `telemetry.py` | 단계별 지연, 첫 지도까지 시간, 갱신 빈도, 점 수·커버리지 추이, 최대 메모리(가상·벽시계 둘 다) |
-| `evaluate.py` | 같은 키프레임을 **한 번에** 넣은 배치와 비교 → "실시간 손실" |
+| `evaluate.py` | 같은 키프레임을 **한 번에** 넣은 배치와 비교 → "실시간 손실". 궤적 지표는 하네스 함수 `recon.eval.metrics.pose.pose_metrics` 그대로(L-003) |
+| `diagnose.py` | 평가 전용 진단(`--diag`, L-003): 오라클 정렬, 창별 오차, 정렬 방식 재연, 하네스와 같은 입력의 한 번 호출. 스트림이 끝난 뒤 저장해 둔 창 결과로만 계산한다(라이브 digest 불변) |
+| `grid.py` | 설정 격자(L-003): 창:보폭:해상도 여러 점을 모델 적재 1회로 돌려 `grid.json` |
 | `pipeline.py` | 위를 잇는 루프 |
 | `run.py` | CLI, 결과 JSON(`live-run/0.1-draft`) |
 | `timeline_page.py` | 외부 CDN 없는 단일 HTML(재생·슬라이더·궤적·신뢰도 색·감도 슬라이더·지연 그래프·요약), 4시점 PNG |
@@ -35,12 +37,25 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 ## 2. 핵심 규칙 (v0)
 
 - **창 일정**: 키프레임이 N장 모이면 첫 호출, 이후 새 키프레임 S장마다 최근 N장으로 호출, 스트림이 끝나면 남은 키프레임으로 한 번 더. N장이 안 되면 끝에서 한 번. (`window.plan_windows`)
-- **작게 시작하는 첫 창**(`--warm-start K`, L-002): 첫 호출을 키프레임 K장(2..N)에서 하고, 창이 S장씩 자라 N장이 된 뒤부터 미끄러진다. 첫 창의 프레임당 점 예산은 N장 창과 같다. 합성 30초(SYN-PTS, N=8 S=4): 첫 지도 8.36 s → K=3 2.60 s → K=2 1.30 s, ATE 0.82→0.80 %, 배치 지도와 2 % 안 비율 96.5→93.6 %(합성에서만 잰 값).
-- **늦은 프레임 정책**(`--late-policy wait|drop`, L-002): `wait`(기본)는 창을 줄 세운다. `drop`은 (1) 도착이 촬영보다 `--late-frame-s`(기본 1 s) 넘게 늦은 프레임을 키프레임 선택 전에 버리고, (2) 처리기가 바빠 새 키프레임이 S장보다 많이 쌓이면 가장 새로운 S장만 남기고 나머지를 버린다(지도와 겹치는 앵커 N−S장은 유지). 버린 수는 결과 JSON `late`. 처리기 시간이 측정값이므로 `drop` 실행은 기계마다 결과가 다를 수 있다(`wait`는 결정적).
+- **작게 시작하는 첫 창**(`--warm-start K`, L-002): 첫 호출을 키프레임 K장(2..N)에서 하고, 창이 S장씩 자라 N장이 된 뒤부터 미끄러진다. 첫 창의 프레임당 점 예산은 N장 창과 같다. 합성 30초(SYN-PTS, N=8 S=4): 첫 지도 8.36 s → K=3 2.60 s → K=2 1.30 s, ATE(분포 폭 %) 0.82→0.80 %, 배치 지도와 2 % 안 비율 96.5→93.6 %(합성에서만 잰 값).
+- **늦은 프레임 정책**(`--late-policy wait|drop`, L-002): `wait`(기본)는 창을 줄 세운다. `drop`은 (1) 도착이 촬영보다 `--late-frame-s`(기본 1 s) 넘게 늦은 프레임을 키프레임 선택 전에 버리고, (2) 처리기가 바빠 새 키프레임이 S장보다 많이 쌓이면 가장 새로운 S장만 남기고 나머지를 버린다(지도와 겹치는 앵커 N−S장은 유지). 버린 수는 결과 JSON `late`. 처리기 시간이 측정값이므로 `drop` 실행은 기계마다 결과가 다를 수 있다(`wait`는 결정적). `drop`의 이점은 **지연**(수 초 안으로 들어옴)이지 품질이 아니다. `wait`와 `drop`은 남는 키프레임 수가 달라서 두 실행의 ATE는 서로 비교할 수 없다(L-002 표의 2.81 % 대 0.81 %는 정책 효과가 아니라 키프레임 117장 대 약 27장의 차이).
 - **정렬**: 창과 지도가 공유하는 키프레임(N−S장)으로 Sim3.
   - `centres+depth`(기본): 축척 = 공유 프레임별 "점까지 거리 중앙값" 비의 중앙값, 회전 = 공유 카메라 회전의 코달 평균, 이동 = 카메라 중심.
-  - `centres`: 카메라 중심 Umeyama(`recon.eval.metrics.pose.align`). 인접 키프레임 몇 장은 기저선이 짧아 **축척이 창마다 표류**한다(합성 장면 20초: ATE 3.9 % vs 배치 0.55 %). `centres+depth`로 0.68 %(배치의 약 1.2배)로 줄었다 — 합성 장면에서만 잰 값.
+  - `centres`: 카메라 중심 Umeyama(`recon.eval.metrics.pose.align`). 인접 키프레임 몇 장은 기저선이 짧아 **축척이 창마다 표류**한다(합성 장면 20초: ATE, 분포 폭 기준 3.9 % vs 배치 0.55 %). `centres+depth`로 0.68 %(배치의 약 1.2배)로 줄었다 — 합성 장면에서만 잰 값.
+  - `points`(L-003, `--align points`): 겹치는 프레임의 **같은 화소** 3D 점끼리 맞춘 강건 Sim3. 래퍼가 프레임마다 고정 화소 격자(최대 1,200점)의 점을 따로 내서 대응 찾기가 필요 없다. 거리의 제곱 역수로 가중하고, 프레임마다 신뢰도 하위 20 %와 상대 잔차가 중앙값의 3배를 넘는 쌍을 뺀다. 쌍이 100개 미만이면 `centres+depth`로 물러난다. 합성에서 창마다 깊이가 **기울면** 이 방식이 훨씬 나쁘고(아래 표), 배율만 다르면 비슷하다. 그래서 기본값은 `centres+depth`로 두고 실제 모델에서 비교한다.
   - 좌표 변환은 `contracts.conventions`만 쓴다(정준 자세 `patchwork-gl-c2w-v1`).
+
+  합성 30초, 창마다 다른 세계 + 창별 깊이 왜곡(`PW_SYN_WARP=배율 표준편차,기울기 표준편차`), 첫 창 3, 씨앗 4개 평균, ATE(궤적 길이 %):
+
+  | 왜곡 | 창/보폭 | 중심만 | 중심+깊이 비 | 같은 화소 점 | 오라클 | 배치 |
+  |---|---|---|---|---|---|---|
+  | 없음 | 8/4 | 4.34 | 0.18 | 0.19 | 0.12 | 0.14 |
+  | 배율 2 % | 8/4 | 4.34 | 0.22 | 0.22 | 0.12 | 0.14 |
+  | 기울기 4 % | 8/4 | 4.34 | 0.22 | **0.76** | 0.12 | 0.14 |
+  | 배율 3 % + 기울기 5 % | 8/4 | 4.34 | 0.30 | **0.99** | 0.12 | 0.14 |
+  | 배율 5 % + 기울기 10 % | 8/4 | 4.34 | 0.47 | **2.02** | 0.12 | 0.14 |
+
+  이 왜곡은 깊이에만 넣고 자세는 그대로 둔다. 그래서 자세를 쓰는 방식에 유리한 시험이다. 실제 모델이 어느 쪽인지는 GPU의 정렬 비교가 답한다.
 - **다시점 일치**: 한 창 안에서 프레임 f의 점은, 다른 프레임 g에 점의 거리 × 허용 폭 % 안에 점이 있으면 g의 지지를 받는다. 점수 = 지지 프레임 수 / min(3, 비교 프레임 수). 0이면 버린다.
 - **누적**: 창마다 지도에 아직 없는 **새 프레임의 점만** 넣는다(각 프레임은 한 번만 적분 → `n_views` = 복셀을 본 서로 다른 프레임 수). 복셀 = `voxel_frac × 첫 창의 카메라–점 거리 중앙값`(모델 세계는 축척이 임의라서 상대 크기).
 - **신뢰도**(0~1) = 0.5 × min(n_views/4, 1) + 0.5 × 평균 일치 점수.
@@ -53,9 +68,18 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | 감도 | 키프레임 영상 차이 0.10→0.01, 이동 0.5→0.05 m, 회전 15→2°, 최소 간격 0.75→0.125 s, 최대 간격 3→1 s | 적용 |
 | 감도 | 점 신뢰도 문턱 0.8→0.1, 일치 허용 폭 0.5→5 %, 최소 관측 3→1 | 적용(신뢰도 문턱·최소 관측은 내보내기·표시 기준) |
 | 정도 | 창 길이 4→16(보폭 기본 N/2), 복셀 2 %→0.5 %, 지도 상한 5만→40만, 프레임당 점 2,500→20,000 | 적용 |
-| 정도 | 입력 해상도 252→518, 표현(점→가우시안), 정제 스텝 0→2000 | **자리표시**(`placeholders`, `applied: false`) — L3 |
+| 정도 | 모델 입력 긴 변 336→518 px(14의 배수, `--input-long-side`, 0 = 래퍼 기본값) | 적용(L-003, FF-MA와 SYN-PTS; 다른 래퍼는 자기 크기를 쓴다. 실제 크기는 `windows[].model_input.model_hw`) |
+| 정도 | 표현(점→가우시안), 정제 스텝 0→2000 | **자리표시**(`placeholders`, `applied: false`) — L3 |
 
-프리셋: `preview`(감도 0.7, 정도 0.1) · `balanced`(0.5, 0.5) · `precise`(0.3, 0.9). 모든 결과 JSON의 `settings`에 전체 설정이 남는다.
+프리셋과 부하율 목표(**가설**: 지난 GPU 실측에서 추론 시간이 화소 수에 비례한다고 놓고 추정, GPU 격자로 잰다):
+
+| 프리셋 | 감도 / 정도 | 창 / 보폭 | 입력 긴 변 | L-002 실측 부하율(518 px) | 추정 부하율 |
+|---|---|---|---|---|---|
+| `preview` | 0.7 / 0.1 | 5 / 2 | 350 | 0.94 | 약 0.5 |
+| `balanced` | 0.5 / 0.5 | 10 / 5 | 420 | 0.98 | 약 0.6~0.75 (목표 0.7 이하) |
+| `precise` | 0.3 / 0.9 | 15 / 7 | 504 | 0.75 | 약 0.55~0.7 |
+
+모든 결과 JSON의 `settings`에 전체 설정이 남는다.
 감도↑ → 통과 점 수↑ 단조성은 시험으로 확인(합성 장면, 감도 0.1/0.5/0.9). 본격 민감도 실험은 L2.
 
 ## 4. 실행
@@ -67,13 +91,14 @@ python3 -c "from recon.eval import synth_scene; print(synth_scene.build('/tmp/pw
 python3 -m live.run --session /tmp/pw_syn/export/zz-misc/20261207_iph13mini_001 --method SYN-PTS \
     --truth /tmp/pw_syn/truth/20261207_iph13mini_001.npz --window 8 --stride 4 --preset balanced --out /tmp/pw_live
 # 선택: --drop 0.1 --spike-prob 0.1 --spike-s 2 --seed 0 --realtime --runner resident|inproc --align centres --overflow evict_low_conf --max-points 50000
+#       --align points --input-long-side 420 --diag --no-page --syn-warp 0.03,0.05
 #       --warm-start 3 --late-policy drop --late-frame-s 1 --syn-world per_call --no-prewarm --call-timeout 600 --load-timeout 1800
 python3 -m pytest -q live
 ```
 
-산출: `<out>/live_run.json`, `<out>/timeline.html`, `<out>/map_final.npz`(점·색·신뢰도·관측 수).
+산출: `<out>/live_run.json`, `<out>/timeline.html`(1 MB 이하), `<out>/map_final.npz`(점·색·신뢰도·관측 수), `--diag`면 `<out>/window_poses.json`(창별 원래 자세 + 적용한 Sim3 + 기준 자세: GPU 없이 자세 분석을 다시 할 수 있다).
 
-### 결과 JSON `live-run/0.1-draft` 주요 키
+### 결과 JSON `live-run/0.2-draft` 주요 키
 
 | 키 | 내용 |
 |---|---|
@@ -87,35 +112,47 @@ python3 -m pytest -q live
 | `offline_comparison` / `realtime_loss` | 라이브 vs 배치: 궤적 ATE %·ARE °, 점 정확도·완성도(합성 정답 있을 때), 차이 |
 | `metrics` (L-002) | 실데이터 비교: `trajectory`(기준 자세 대비 라이브·배치 ATE·ARE), `map_agreement`(라이브 지도 ↔ 배치 지도: 키프레임 중심 Sim3 후 최근접 거리 중앙값, 장면 크기 대비 %, 1·2·5 % 안 비율, 양방향), `timing`(첫 지도, 지연 중앙·p90, 창당 추론 첫/이후, 부하율, 입력 따라감, GPU 메모리), `limits`(기하 정답 없음) |
 | `resident` (L-002) | 상주 worker: 파이썬 경로, 시작·import·적재·워밍업 시간, 첫 창 추론, 이후 창 추론 중앙·최대, 재시작 수, GPU 메모리 최대 |
+| `diagnosis` (L-003, `--diag`) | `loss_split`(연쇄 정렬 = 라이브 − 오라클, 작은 창 = 오라클 − 배치), `align_replay`(정렬 방식별), `windows[]`(창별 오차·축척 비·회전 변화·잔차), `harness_equivalent` |
 | `late` (L-002) | 늦은 프레임 정책과 버린 프레임·키프레임 수 |
 | `determinism.digest` | 키프레임·전역 자세·지도 해시(같은 세션·설정·씨앗 → 같은 값; 시간은 제외) |
+
+**궤적 오차 정의(L-003에서 바뀜)**: `ate_pct` = Sim3 정렬 뒤 위치 오차 RMSE ÷ **기준 궤적 길이** × 100. 하네스와 같은 함수, 같은 정의다. L-002까지의 `ate_pct`는 **분포 폭**(중심에서의 RMS 거리)으로 나눈 값이고 지금은 `ate_spread_pct`로 남긴다. 환산: 새 값 = 예전 값 ÷ `path_over_spread`. 광장 구간은 약 5.5(그래서 L-002의 배치 0.96 % ≈ 0.175 %, 라이브 2.05 % ≈ 0.37 %), 합성 30초 장면은 3.74. 키프레임 수가 다른 실행끼리는 분모가 같은 `ate_pct_session_path`(세션 전체 프레임의 길이)로 비교한다.
+
+**오라클 읽는 법**: 창마다 기준 자세에 Sim3를 따로 맞추므로 배치보다 작게 나올 수 있다. 공정한 비교 상대는 배치 자세를 같은 구간으로 잘라 똑같이 맞춘 `batch_piecewise`다.
+
+**입력 따라감 판정(`keep_up_state`)**: 부하율 < 0.9이고 갱신 예산(보폭 × 키프레임 간격)보다 오래 줄 선 호출이 없으면 `yes`(예), 0.9~1.0이거나 줄이 길었으면 `marginal`(한계), 1.0 초과면 `behind`(아니오). 스트림 끝의 자투리 호출은 앞 호출 뒤에 줄 서는 것이 당연하므로 판정에서 뺀다. 예전 `keeps_up`(마지막 갱신이 스트림 끝에서 max(2 s, 10 %) 안)은 그 자투리 호출 때문에 같은 부하율에서도 갈렸다. 값은 남기지만 판정에 쓰지 않는다. 폰 세션의 시각은 0.5초 격자라서, DL3DV(실제 간격 0.533초)에서는 실제 부하율이 표시값보다 약 6 % 낮다.
+
+**지도 일치 읽는 법**: 중앙값의 바닥은 복셀 크기의 절반 안팎이고 표면을 따라 미끄러진 어긋남은 거의 보이지 않는다. 2 % 안 비율의 1~2 %p 차이는 차이로 읽지 않는다. 일부만 어긋난 지도는 `*_p90_pct`·`*_p99_pct`에서 드러난다.
 
 **시간 해석**: 가상 시계 = 재생 일정 + 이 컴퓨터에서 잰 계산 시간, 처리기 1개(직렬) 가정. 지연 = 창의 마지막 키프레임 도착 → 지도 갱신 완료.
 `worker` runner는 호출마다 새 프로세스라 SYN-PTS에서도 호출당 약 0.4 s가 프로세스 시작·import에 든다(`overhead`). `resident`는 이 비용이 없다(합성 12초 장면 지연 중앙 0.73 → 0.26 s, 이 CPU).
 
-## 5. GPU에서 실제 모델로 돌리기 (L-002, `STAGE=live`)
+## 5. GPU에서 실제 모델로 돌리기 (`STAGE=live`)
 
-Hugging Face Jobs(L40S)에서 한 작업으로 돈다. 제출 인자는 `pw-out/L-002/GPU_제출안내.md`.
+Hugging Face Jobs(L40S)에서 한 작업으로 돈다. 제출 인자는 `pw-out/L-003/GPU_제출안내.md`.
 
 ```
-env → unpack(코드가 $PW_HOME/patchwork에 있으면 그대로, BUNDLE_INFO.txt 없어도 됨) → base → fetch → convert → guard(zz-misc 공개 데이터만)
- → bootstrap(ff 환경만, 가중치 미리 받기 없음) → live_weights(라이브 방법 가중치만 HF_HOME으로, soft)
- → live_probe(상주 worker 시작 + 워밍업 + 3장 호출; 실패하면 실행은 건너뛰고 로그·probe.json 업로드)
- → live_<실행> × LIVE_RUNS(각각 soft: 하나가 실패해도 다음 실행) → live_summary → 업로드(runs/live-<UTC>/)
+env → unpack → base → 첫 장면 fetch·convert·guard(zz-misc 공개 데이터만) → bootstrap(ff 환경만) → live_weights(soft)
+ → live_probe(실패하면 실행을 모두 건너뛰고 로그·probe.json 업로드)
+ → 첫 장면 LIVE_RUNS → 다음 장면마다 fetch·convert·guard + LIVE_RUNS_MORE → live_grid(첫 장면) → live_summary → 업로드
 ```
 
-| 실행(`LIVE_RUNS`) | 설정 |
+- 실행·장면·격자는 서로 독립이다(하나가 실패해도 계속). **실행 하나가 끝날 때마다 업로드**한다(`running:after_<단계>`).
+- 시간 제한: 실행 480 s, 격자 900 s, 업로드 180 s, `DEADLINE_MIN` 기본 40(그 뒤로는 새 단계를 시작하지 않음). 플랫폼 `timeout`은 `DEADLINE_MIN` + 25분 이상으로 둔다.
+- 실패·시간 초과 때도 정리가 돈다: 그 실행이 띄운 상주 worker만 `_work/resident_worker.pid`로 찾아 끝내고 임시 폴더를 지운다(`pkill`을 쓰지 않는다).
+
+| 실행 이름 | 설정 |
 |---|---|
-| `main`(주 실행) | balanced + warm start(`LIVE_WARM`=3) |
-| `preview` / `precise` | 해당 프리셋 + warm start |
-| `nowarm` | balanced, warm start 없음(비교) |
-| `drop30` | balanced + warm start + 프레임 탈락 30 %(`LIVE_DROP`, 씨앗 0) — 결함이 실제 모델 품질에 주는 영향(L-001 검수 M1) |
+| `main`(주 실행) | balanced + 첫 창 3장(`LIVE_WARM`) + `--diag` + 타임라인 |
+| `alignpts` | main과 같고 `--align points` |
+| `preview` / `precise` | 해당 프리셋 + 첫 창 3장 |
+| `nowarm` / `drop30` / `native` | 첫 창 = 창 길이 / 프레임 탈락 30 % / 입력 518 px(기본 목록에는 없음) |
 
 - 모든 실행은 `python -m live.run --runner resident --device cuda`를 ff 환경 파이썬(`$PW_HOME/venvs/ff/bin/python` = `PATCHWORK_PY_FF`)으로 실행하고, 상주 worker도 같은 파이썬으로 뜬다(`run_all.python_for_env("ff")`). `PYTHONPATH`=저장소, `HF_HOME`=`$PW_HOME/hf`.
 - 상주 worker는 래퍼에 `PW_WRAPPER_OUTPUT=frame_points`를 준다: MapAnything 래퍼의 `run()`(같은 전처리·`infer` 인자·`pred['mask']`)은 그대로이고, 후처리에서 점→가우시안 규칙과 진단만 건너뛴다. 프레임별 점 배열은 기존 `frame_points.npz`와 같다(시험으로 비트 단위 확인).
 - 실행마다 상주 worker가 새로 떠서 모델을 다시 적재한다(실행 사이 공유 없음). 적재·워밍업은 스트림 전이라 가상 시계 지연에 넣지 않고 따로 기록한다.
-- 결과: `reports/live/<실행>/live_run.json`, `timeline.html`, `_work/resident_worker.log`; `reports/live/probe.json`, `live_compare.html`, `live_summary.csv`; `logs/live_summary.md`(업로더가 .md는 logs 아래만 올림), 단계별 `logs/live_*.log`. `map_final.npz`는 올리지 않는다.
-- CPU 사전 검증: `live/tests/test_gpu_stage.py`가 GPU 전용 단계(env·base·bootstrap)와 내려받기만 스텁으로 바꾸고, 합성 DL3DV 장면의 실제 변환·guard·probe·5실행(SYN-PTS, resident, cpu)·요약·업로드 스테이징까지 끝까지 돌린다. `DRY_LIVE=1 STAGE=dry`는 단계 목록만 찍는다.
+- 결과: `reports/live/<장면 앞 8자리>/<실행>/live_run.json`, `_work/resident_worker.log`, 주 실행만 `timeline.html`·`window_poses.json`; `reports/live/grid/grid.json`, `reports/live/probe.json`, `live_compare.html`, `live_summary.csv`; `logs/live_summary.md`(업로더가 .md는 logs 아래만 올림), 단계별 `logs/live_*.log`. `map_final.npz`는 올리지 않는다.
+- CPU 사전 검증: `live/tests/test_gpu_stage.py`가 GPU 전용 단계(env·base·bootstrap)와 내려받기만 스텁으로 바꾸고, 합성 DL3DV 장면의 실제 변환·guard·probe·장면 2개·격자(SYN-PTS, resident, cpu)·요약·업로드 스테이징까지 끝까지 돌린다. `DRY_LIVE=1 STAGE=dry`는 단계 목록만 찍는다.
 - 실데이터 지표의 한계: DL3DV에는 기하 정답(라이다 등)이 없다. 궤적은 DL3DV 제공 자세 대비, 지도는 같은 키프레임을 한 번에 처리한 배치 지도와의 일치도일 뿐 정확도가 아니다.
 
 직접 돌릴 때(P0 서버 준비가 된 GPU 기계):
@@ -131,7 +168,8 @@ PATCHWORK_PY_FF=/path/to/venvs/ff/bin/python HF_HOME=/path/to/hf \
 
 | 단계 | 내용 |
 |---|---|
-| L0b (L-002) | 상주 worker(`--runner resident`), warm start, 늦은 프레임 정책, 실데이터 지표, GPU 단계 `STAGE=live` — **GPU 결과 대기** |
+| L0c (L-003) | 하네스와 같은 ATE 정의, 손실 분해·정렬 비교, 입력 해상도, 설정 격자, 장면 3개 — **GPU 결과 대기** |
+| L0b (L-002) | 상주 worker(`--runner resident`), warm start, 늦은 프레임 정책, 실데이터 지표, GPU 단계 `STAGE=live` — 첫 GPU 실행 완료(광장 1장면) |
 | L1 | 스트리밍 모델 비교(창 호출 FF-* vs 스트리밍 전용 모델 — 후보는 별도 조사, 라이선스 확인 필요), 실제 GPU에서 지연·손실 측정 |
 | L2 | 조절기 실험: 감도·정도 격자 × 세션 → 손실·지연·점 수 곡선, 프리셋 재조정 |
 | L3 | 점진 스플랫: 창 결과를 가우시안으로, 짧은 정제 스텝, 자리표시 설정(해상도·표현·정제) 활성화 |
@@ -141,5 +179,5 @@ PATCHWORK_PY_FF=/path/to/venvs/ff/bin/python HF_HOME=/path/to/hf \
 ## 7. 범위 밖 (이 카드)
 
 - 사생활(블러): 사용자 결정으로 런칭 때 적용. 지금 `ReplaySource`는 계약 세션(이미 블러된 export)을 읽는다. GPU 단계는 공개 데이터(zz-misc) guard를 그대로 쓴다.
-- 합성 방법의 창별 임의 세계(`PW_SYN_WORLD=per_call`)는 창마다 다른 Sim3만 준다. 실제 모델처럼 창마다 **모양**이 다르게 틀어지는 것은 흉내 내지 않는다.
+- 합성 방법의 창별 임의 세계(`PW_SYN_WORLD=per_call`)는 창마다 다른 Sim3만 준다. `PW_SYN_WARP`(L-003)는 창별 깊이 배율·기울기만 더한다. 자세가 창 안에서 휘는 것 같은 실제 모델의 오차 모양은 흉내 내지 않는다.
 - 루프 닫기·전역 최적화, 점 기반 정렬 정제, 다중 처리 레인.

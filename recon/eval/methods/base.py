@@ -17,6 +17,7 @@ metrics. Nothing here knows which frames are held out.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -123,6 +124,17 @@ class Prepped:
         """Intrinsics of the model image -> intrinsics of the full session frame."""
         k = crop_intrinsics(k_model, -self.crop_x0, -self.crop_y0)
         return scale_intrinsics(k, 1.0 / self.sx, 1.0 / self.sy)
+
+
+def input_long_side(default: int, patch: int = 14) -> int:
+    """L-003: model input long side (px) of this call. PW_INPUT_LONG_SIDE unset / empty / 0 = ``default`` (the spec value,
+    the P0 behaviour); otherwise that value (112..1036, a multiple of ``patch``)."""
+    v = os.environ.get("PW_INPUT_LONG_SIDE", "").strip()
+    if v in ("", "0"):
+        return default
+    if not v.isdigit() or not 112 <= int(v) <= 1036 or int(v) % patch:
+        raise ValueError(f"PW_INPUT_LONG_SIDE must be 0 or a multiple of {patch} in 112..1036, got {v!r}")
+    return int(v)
 
 
 def resize_to_patch_grid(path: Path, long_side: int, patch: int = 14) -> Prepped:
