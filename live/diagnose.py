@@ -10,7 +10,7 @@ All numbers are ATE % with the harness definition (``evaluate.trajectory_metrics
 2. **Per-window errors** (``windows``): error of the window's own frames, scale of the map against the reference and its
    change from the previous window, rotation change, alignment residual, error of the new frames in the final map.
 3. **Alignment replay** (``align_replay``): the SAME stored window results chained again with every alignment rule
-   (centres, centres+depth, points), no model calls. ``ref_scale`` / ``ref_rotation`` = the run's own rule with only the
+   (``live.map.ALIGN_MODES``), no model calls. ``ref_scale`` / ``ref_rotation`` = the run's own rule with only the
    scale / only the rotation of each step taken from the reference: shows which part of the chain drifts.
 4. **Harness-equivalent call** (``harness_equivalent``): one call on exactly the harness's input frames (30 s split, held-out
    frames left out) at the wrapper's own resolution: directly comparable with ``results.csv`` ate_pct of recon.eval.
@@ -23,11 +23,11 @@ from typing import Optional
 import numpy as np
 
 from live.evaluate import min_spread_of, reference_poses, session_path_length, trajectory_metrics
-from live.map import align_window, grid_by_frame
+from live.map import ALIGN_MODES, align_window, grid_by_frame
 from recon.eval.metrics.pose import Alignment, align, angles_deg, chordal_rotation
 
 HARNESS_INDEX = 9998
-MODES = ("centres", "centres+depth", "points")
+MODES = ALIGN_MODES
 
 
 def _to_ref(c2w: dict, ids, ref: dict) -> Optional[Alignment]:
@@ -178,7 +178,10 @@ def diagnose(live, batch, session, caller=None) -> Optional[dict]:
             continue
         glob, infos = replay(live.raw, m)
         pi = [i["points"] for i in infos if i.get("points")]
+        cues = [i["scale_cues"]["picked"] for i in infos if i.get("scale_cues")]
         rep[m] = {**(pct(glob) or {}), "is_run_mode": m == live.settings.map.align}
+        if cues:
+            rep[m]["scale_picked"] = {k: cues.count(k) for k in sorted(set(cues))}
         if pi:
             rep[m]["points"] = {"median_pairs": float(np.median([p["n_pairs"] for p in pi])), "fallbacks": sum("fallback" in p for p in pi),
                                 "median_inlier_frac": float(np.median([p["inlier_frac"] for p in pi if "inlier_frac" in p] or [0.0])),

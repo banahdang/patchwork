@@ -36,6 +36,13 @@ eval "real_$(declare -f s_convert)"
 s_convert() {  # the real converter, then the SYN-PTS truth of the converted session (CPU stand-in for the model)
   real_s_convert "$@" || return 1
   cd "$PW_REPO" && PYTHONPATH="$PW_REPO" "$HUBPY" -c "import sys; from pathlib import Path; from tools.open_data import synth_dl3dv as sd; print(sd.truth_for_session(Path(sys.argv[1]) / '_synth_src' / 'truth' / '20261207_iph13mini_001.npz', Path(sys.argv[2]), Path(sys.argv[3])))" "$RUN/data/_src_$1" "$PW_SESSIONS/zz-misc/${SESSION_DATE}_open_$(printf %03d "$2")" "$PW_HOME/truth"
+  "$HUBPY" - "$PW_HOME/truth/${SESSION_DATE}_open_$(printf %03d "$2").npz" "$PW_SESSIONS/zz-misc/${SESSION_DATE}_open_$(printf %03d "$2")/intrinsics.json" <<'PY'
+import json, sys
+import numpy as np
+z, k = dict(np.load(sys.argv[1])), json.load(open(sys.argv[2]))  # the converter resized the images: K in session pixels
+z["K"] = np.array([k[x] for x in ("fx", "fy", "cx", "cy")])
+np.savez(sys.argv[1], **z)
+PY
 }
 s_bootstrap() { echo "bootstrap ${BOOT_ARGS[*]} envs=$PW_BOOT_ENVS" >> "$LOG"; }
 '''
@@ -69,12 +76,14 @@ def test_live_dry_plan(tmp_path):
     p = _entry(tmp_path, {"STAGE": "dry", "DRY_LIVE": "1", "SCENES": f"{'a' * 64},{'b' * 64}", "FRAMES": "60,120"}, stubs=None)
     assert p.returncode == 0, p.stderr
     assert list(_steps(tmp_path)) == ["env", "unpack", "base", "torch_smoke", "fetch_aaaaaaaa", "convert_aaaaaaaa", "guard_aaaaaaaa",
-                                      "bootstrap", "live_weights", "live_probe", "live_aaaaaaaa_main", "live_aaaaaaaa_alignpts",
-                                      "live_aaaaaaaa_preview", "live_aaaaaaaa_precise", "fetch_bbbbbbbb", "convert_bbbbbbbb", "guard_bbbbbbbb",
-                                      "live_bbbbbbbb_main", "live_bbbbbbbb_alignpts", "live_grid", "live_summary"]
+                                      "bootstrap", "live_weights", "live_probe", "live_aaaaaaaa_main", "live_aaaaaaaa_preview",
+                                      "live_aaaaaaaa_prevauto", "live_aaaaaaaa_t2", "refine_aaaaaaaa", "live_aaaaaaaa_dense15", "live_aaaaaaaa_precise",
+                                      "fetch_bbbbbbbb", "convert_bbbbbbbb", "guard_bbbbbbbb", "live_bbbbbbbb_main", "live_bbbbbbbb_preview",
+                                      "live_bbbbbbbb_prevauto", "live_bbbbbbbb_t2", "refine_bbbbbbbb", "live_grid", "live_summary"]
     plan = (tmp_path / "home" / "run" / "plan.txt").read_text()
     assert "frames=60 " in plan and "sampling=contig" in plan and "selftest=none" in plan and "deadline_min=40" in plan
-    assert "boot_envs=ff boot_args=--no-selftest --no-weights" in plan and "live: runs=main,alignpts,preview,precise runs_more=main,alignpts" in plan
+    assert "boot_envs=ff boot_args=--no-selftest --no-weights" in plan and "live: runs=main,preview,prevauto,t2,dense15,precise runs_more=main,preview,prevauto,t2" in plan
+    assert "t2_steps=300,1000/300" in plan
     q = _entry(tmp_path / "s", {"STAGE": "dry", "DRY_LIVE": "1", "SCENES": "a" * 64, "LIVE_RUNS": "main,drop30", "SAMPLING": "uniform",
                                 "LIVE_GRID": "", "LIVE_RUNS_MORE": ""}, stubs=None)
     assert q.returncode == 0 and "sampling=uniform" in q.stdout
@@ -86,6 +95,9 @@ def test_live_dry_plan(tmp_path):
     ({"LIVE_RUNS": "main,turbo"}, "LIVE_RUNS must be"),
     ({"LIVE_RUNS_MORE": "main,"}, "LIVE_RUNS_MORE must be"),
     ({"LIVE_GRID": "10:5"}, "LIVE_GRID must be"),
+    ({"LIVE_T2_STEPS": "300,"}, "LIVE_T2_STEPS must be"),
+    ({"LIVE_T2_STEPS_MORE": "0"}, "LIVE_T2_STEPS_MORE must be"),
+    ({"LIVE_T2_TIMEOUT_S": "x"}, "LIVE_T2_TIMEOUT_S must be"),
     ({"LIVE_WARM": "1"}, "LIVE_WARM must be"),
     ({"LIVE_DROP": "30"}, "LIVE_DROP must be"),
     ({"LIVE_WINDOW": "8x"}, "LIVE_WINDOW must be"),
@@ -102,7 +114,7 @@ def test_live_settings_are_checked(tmp_path, env, msg):
 def test_live_stage_end_to_end_on_cpu(tmp_path):
     """Two scenes, all kinds of runs, the grid, the summary and the upload staging (SYN-PTS stand-in, cpu)."""
     p = _entry(tmp_path, {"STAGE": "live", "SCENES": f"{SYN_HASH},{SYN_HASH2}", "LIVE_RUNS": "main,alignpts,preview,precise,nowarm,drop30",
-                          "LIVE_GRID": "10:5:518,8:4:420"})
+                          "LIVE_RUNS_MORE": "main,alignpts", "LIVE_GRID": "10:5:518,8:4:420"})
     assert p.returncode == 0, (p.stdout[-4000:], p.stderr[-2000:])
     st = _steps(tmp_path)
     assert all(v == "ok" for v in st.values()), st
@@ -123,19 +135,19 @@ def test_live_stage_end_to_end_on_cpu(tmp_path):
     assert {n: res[n]["settings"]["preset"] for n in ("main", "preview", "precise")} == {"main": "balanced", "preview": "preview", "precise": "precise"}
     assert res["drop30"]["session"]["drop"] == 0.3 and res["alignpts"]["settings"]["map"]["align"] == "points"
     # the resolution setting reaches the wrapper on every call
-    assert [res[n]["windows"][0]["model_input"]["input_long_side"] for n in ("preview", "main", "precise")] == [350, 420, 504]
-    assert res["main"]["windows"][0]["model_input"]["model_hw"] == [73, 97]
+    assert [res[n]["windows"][0]["model_input"]["input_long_side"] for n in ("preview", "main", "precise")] == [0, 0, 0]
     assert res["main"]["telemetry"]["first_map_s"]["virtual"] < res["nowarm"]["telemetry"]["first_map_s"]["virtual"]
     assert res["main"]["metrics"]["trajectory"]["reference_poses"].startswith("sfm_dl3dv")  # DL3DV-provided poses
     d = res["main"]["diagnosis"]
     assert d["harness_equivalent"]["trajectory"]["ate_pct"] > 0 and {"centres", "centres+depth", "points"} <= set(d["align_replay"])
-    assert "diagnosis" not in res["alignpts"]
+    assert "diagnosis" not in res["alignpts"] and {"pose", "auto"} <= set(res["preview"]["diagnosis"]["align_replay"])
     # one timeline per scene, small
     pages = sorted(q.relative_to(live).as_posix() for q in live.rglob("timeline.html"))
     assert pages == ["aaaaaaaa/main/timeline.html", "ffffffff/main/timeline.html"]
     assert all((live / q).stat().st_size <= 2 ** 20 for q in pages)
     grid = json.loads((live / "grid" / "grid.json").read_text())
     assert [(r["window"], r["stride"], r["input_long_side"], r["failures"]) for r in grid["rows"]] == [(10, 5, 518, 0), (8, 4, 420, 0)]
+    assert grid["rows"][1]["model_hw"] == [73, 97]  # an explicit resolution reaches the wrapper
     assert json.loads((live / "aaaaaaaa" / "scene.json").read_text())["runs"] == ["main", "alignpts"]
     assert not list(live.rglob("*.pid")) and not list(live.rglob("_calls"))
     page = (live / "live_compare.html").read_text(encoding="utf-8")
@@ -242,4 +254,4 @@ s_fetch() { case "$1" in aaaaaaaa*) echo "no such scene"; return 1 ;; esac; real
     assert (tmp_path / "home" / "uploads.txt").read_text().split() == [
         "running:after_live_ffffffff_main", "running:after_live_ffffffff_preview", "running:after_live_grid", "partial:fetch_aaaaaaaa"]
     page = (tmp_path / "home" / "run" / "reports" / "live" / "live_compare.html").read_text(encoding="utf-8")
-    assert "main, alignpts" in page  # the scene without results is listed
+    assert "main, preview, prevauto, t2" in page  # the scene without results is listed

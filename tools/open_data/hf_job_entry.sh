@@ -23,11 +23,16 @@
 #            With DRY_LIVE=1 and STAGE=dry the live step plan is printed.
 #
 # L-002 settings (STAGE=live):
-#   LIVE_RUNS=main,alignpts,preview,precise   runs of the first scene, any subset of
-#       main = balanced + warm start + --diag (oracle, per-window errors, alignment replay, harness-equivalent call) + timeline page
-#       alignpts = main with --align points, preview / precise = presets + warm start, nowarm = balanced without warm start,
-#       drop30 = main with LIVE_DROP frame loss, native = main at the model's own input size (518)
-#   LIVE_RUNS_MORE=main,alignpts   runs of every further scene (empty string = none)
+#   LIVE_RUNS=main,preview,prevauto,t2,dense15,precise   runs of the first scene, any subset of (L-004 presets, all at the
+#       wrapper's own input size)
+#       main = balanced (15/7) + warm start + --diag (oracle, per-window errors, alignment replay, harness-equivalent call) + timeline
+#       preview = preview (10/5) + --diag, prevauto = preview with --align auto, prevpose = preview with --align pose,
+#       dense15 = main with sensitivity 0.5 (keyframes twice as often), precise = precise preset (20/9),
+#       t2 = preview without the harness's held-out frames, then live.refine (short gsplat optimisation AFTER the stream, soft),
+#       alignpts = main with --align points, nowarm = balanced without warm start, drop30 = main with LIVE_DROP frame loss,
+#       native = main with --input-long-side 0 (the same as main since L-004)
+#   LIVE_RUNS_MORE=main,preview,prevauto,t2   runs of every further scene (empty string = none)
+#   LIVE_T2_STEPS=300,1000  LIVE_T2_STEPS_MORE=300 (further scenes)  LIVE_T2_TIMEOUT_S=600
 #   LIVE_GRID=window:stride:long_side,...   settings grid on the first scene (empty string = none)
 #   LIVE_METHOD=FF-MA  LIVE_DEVICE=cuda  LIVE_WARM=3 (first map from 3 keyframes)  LIVE_DROP=0.3  LIVE_WINDOW= LIVE_STRIDE= (preset)
 #   LIVE_WEIGHTS=      (empty = the wrapper default, facebook/map-anything; e.g. facebook/map-anything-apache)
@@ -132,9 +137,12 @@ SAMPLING="${SAMPLING:-uniform}"
 SEGMENT_START="${SEGMENT_START:-0.25}"
 HELDOUT_PRIMARY="${HELDOUT_PRIMARY:-ref_sim3}"
 COMPARE_FF="${COMPARE_FF:-FF-MA}"
-LIVE_RUNS="${LIVE_RUNS:-main,alignpts,preview,precise}"
-LIVE_RUNS_MORE="${LIVE_RUNS_MORE-main,alignpts}"
-LIVE_GRID="${LIVE_GRID-10:5:518,10:5:420,10:5:336,10:7:518,10:7:420,6:3:420,8:4:420,14:7:420}"
+LIVE_RUNS="${LIVE_RUNS:-main,preview,prevauto,t2,dense15,precise}"
+LIVE_RUNS_MORE="${LIVE_RUNS_MORE-main,preview,prevauto,t2}"
+LIVE_T2_STEPS="${LIVE_T2_STEPS:-300,1000}"
+LIVE_T2_STEPS_MORE="${LIVE_T2_STEPS_MORE:-300}"
+LIVE_T2_TIMEOUT_S="${LIVE_T2_TIMEOUT_S:-600}"
+LIVE_GRID="${LIVE_GRID-10:5:518,15:7:518,20:9:518}"
 LIVE_METHOD="${LIVE_METHOD:-FF-MA}"
 LIVE_DEVICE="${LIVE_DEVICE:-cuda}"
 LIVE_WARM="${LIVE_WARM:-3}"
@@ -180,11 +188,14 @@ case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY m
 [[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
 if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
 if [ "$LIVE_PLAN" = 1 ]; then
-  _names='(main|alignpts|preview|precise|nowarm|drop30|native)'
+  _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native)'
   [[ "$LIVE_RUNS" =~ ^$_names(,$_names)*$ ]] \
-    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|precise|nowarm|drop30|native (got '$LIVE_RUNS')" >&2; exit 2; }
+    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native (got '$LIVE_RUNS')" >&2; exit 2; }
   [ -z "$LIVE_RUNS_MORE" ] || [[ "$LIVE_RUNS_MORE" =~ ^$_names(,$_names)*$ ]] \
     || { echo "ERROR: LIVE_RUNS_MORE must be empty or a comma list like LIVE_RUNS (got '$LIVE_RUNS_MORE')" >&2; exit 2; }
+  for _v in LIVE_T2_STEPS LIVE_T2_STEPS_MORE; do
+    [[ "${!_v}" =~ ^[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*$ ]] || { echo "ERROR: $_v must be steps 1..9999 like 300,1000 (got '${!_v}')" >&2; exit 2; }
+  done
   [ -z "$LIVE_GRID" ] || [[ "$LIVE_GRID" =~ ^[0-9]+:[0-9]+:[0-9]+(,[0-9]+:[0-9]+:[0-9]+)*$ ]] \
     || { echo "ERROR: LIVE_GRID must be empty or window:stride:long_side,... (got '$LIVE_GRID')" >&2; exit 2; }
   [[ "$LIVE_METHOD" =~ ^[A-Z0-9-]+$ ]] || { echo "ERROR: LIVE_METHOD must be one method code (got '$LIVE_METHOD')" >&2; exit 2; }
@@ -194,7 +205,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   for _v in LIVE_WINDOW LIVE_STRIDE; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
-  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S UPLOAD_TIMEOUT_S; do
+  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S LIVE_T2_TIMEOUT_S UPLOAD_TIMEOUT_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] && [ "${!_v}" -ge 10 ] || { echo "ERROR: $_v must be whole seconds >= 10 (got '${!_v}')" >&2; exit 2; }
   done
   FRAMES="${FRAMES%%,*}"
@@ -295,7 +306,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
   echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
-  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
+  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -546,9 +557,13 @@ live_args() {  # $1 = run name -> LIVE_ARGS[]
   local warm=(--warm-start "$LIVE_WARM")
   [ "$LIVE_WARM" = 0 ] && warm=()
   case "$1" in
-    main) LIVE_ARGS=(--preset balanced "${warm[@]}" --diag) ;;   # the only run with a timeline page and the diagnosis
+    main) LIVE_ARGS=(--preset balanced "${warm[@]}" --diag) ;;   # the only run with a timeline page
     alignpts) LIVE_ARGS=(--preset balanced "${warm[@]}" --align points --no-page) ;;
-    preview) LIVE_ARGS=(--preset preview "${warm[@]}" --no-page) ;;
+    preview) LIVE_ARGS=(--preset preview "${warm[@]}" --diag --no-page) ;;   # --diag: every alignment rule on the same 10/5 windows
+    prevauto) LIVE_ARGS=(--preset preview "${warm[@]}" --align auto --no-page) ;;
+    prevpose) LIVE_ARGS=(--preset preview "${warm[@]}" --align pose --no-page) ;;
+    t2) LIVE_ARGS=(--preset preview "${warm[@]}" --t2 --no-page) ;;
+    dense15) LIVE_ARGS=(--preset balanced --sensitivity 0.5 "${warm[@]}" --no-page) ;;
     precise) LIVE_ARGS=(--preset precise "${warm[@]}" --no-page) ;;
     nowarm) LIVE_ARGS=(--preset balanced --no-page) ;;
     drop30) LIVE_ARGS=(--preset balanced "${warm[@]}" --drop "$LIVE_DROP" --seed 0 --no-page) ;;
@@ -569,6 +584,13 @@ s_live_run() {  # $1 = scene folder name, $2 = run name: python -m live.run (res
     --runner resident --out "$out" --label "$1/$2" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
     "${LIVE_ARGS[@]}" || rc=$?
   live_cleanup "$out/_work" "$rc" "live.run" "$LIVE_RUN_TIMEOUT_S"
+  return $rc
+}
+s_live_refine() {  # $1 = scene folder name, $2 = steps: T2, short gsplat optimisation of the finished t2 run -> .../t2/t2.json, t2_compare.png
+  live_env
+  local rc=0 out="$PW_REPORTS/live/$1/t2"
+  timeout --kill-after=30 "$LIVE_T2_TIMEOUT_S" "$FFPY" -m live.refine --run "$out" --steps "$2" --device "$LIVE_DEVICE" || rc=$?
+  live_cleanup "$out/_work" "$rc" "live.refine" "$LIVE_T2_TIMEOUT_S"
   return $rc
 }
 s_live_grid() {  # LIVE_GRID on the current LIVE_SESSION, one model load -> reports/live/grid/grid.json
@@ -687,12 +709,16 @@ live_stop() {  # $1 = step name: 0 = do not start it (budget / deadline)
   over_budget_or_time "$LIVE_RUN_EST_USD" || return 1
   STOPPED="${STOPPED:-budget_or_deadline_before_$1}"; skip_step "$1" "budget / deadline"; return 0
 }
-live_scene_runs() {  # $1 = hash8, $2 = runs: every run is a soft step and is uploaded as soon as it ends
+live_scene_runs() {  # $1 = hash8, $2 = runs, $3 = T2 steps: every run is a soft step and is uploaded as soon as it ends
   local r names
   IFS=',' read -r -a names <<< "$2"
   for r in "${names[@]}"; do
     live_stop "live_$1_$r" && continue
-    soft_step "live_$1_$r" s_live_run "$1" "$r"
+    if soft_step "live_$1_$r" s_live_run "$1" "$r"; then
+      if [ "$r" = t2 ] && ! live_stop "refine_$1"; then soft_step "refine_$1" s_live_refine "$1" "$3"; fi
+    elif [ "$r" = t2 ]; then
+      skip_step "refine_$1" "live_$1_t2 failed"
+    fi
     [ "$STAGE" != dry ] && do_upload "running:after_live_$1_$r"
   done
 }
@@ -710,7 +736,7 @@ if [ "$LIVE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; 
     IFS=',' read -r -a _live_runs <<< "$LIVE_RUNS"
     for _r in "${_live_runs[@]}"; do skip_step "live_${_h0:0:8}_$_r" "live_probe failed (see logs/live_probe.log, reports/live/probe.json)"; done
   else
-    live_scene_runs "${_h0:0:8}" "$LIVE_RUNS"
+    live_scene_runs "${_h0:0:8}" "$LIVE_RUNS" "$LIVE_T2_STEPS"
     for _i in "${!SCENE_LIST[@]}"; do
       { [ "$_i" = 0 ] || [ -z "$LIVE_RUNS_MORE" ]; } && continue
       _h="${SCENE_LIST[$_i]}"; _s="${_h:0:8}"; _q=$(( _i + 1 ))
@@ -719,7 +745,7 @@ if [ "$LIVE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; 
       if soft_step "fetch_$_s" s_fetch "$_h" && soft_step "convert_$_s" s_convert "$_h" "$_q" && soft_step "guard_$_s" s_guard; then
         scene_sessions "$_q"; LIVE_SESSION="${SESSIONS[0]}"
         [ -n "$_truth0" ] && LIVE_TRUTH="$(dirname "$_truth0")/$(basename "$LIVE_SESSION").npz"
-        live_scene_runs "$_s" "$LIVE_RUNS_MORE"
+        live_scene_runs "$_s" "$LIVE_RUNS_MORE" "$LIVE_T2_STEPS_MORE"
       else
         say "scene $_s could not be prepared: its runs are skipped"
       fi

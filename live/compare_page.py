@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 COLUMNS = [  # key, Korean header, formatter
-    ("scene", "장면", "s"), ("run", "실행", "s"), ("window", "창/보폭", "s"), ("input_px", "입력 긴 변 (px)", "s"), ("align", "정렬", "s"), ("preset", "프리셋", "s"), ("warm_start", "첫 창(키프레임)", "s"), ("drop", "프레임 탈락", "pct0"),
+    ("scene", "장면", "s"), ("run", "실행", "s"), ("window", "창/보폭", "s"), ("kf_interval_s", "키프레임 간격 (s)", "f2"), ("update_wait_s", "점이 붙기까지 최대 (s)", "f1"), ("input_px", "입력 긴 변 (px)", "s"), ("align", "정렬", "s"), ("preset", "프리셋", "s"), ("warm_start", "첫 창(키프레임)", "s"), ("drop", "프레임 탈락", "pct0"),
     ("late_policy", "늦은 프레임", "s"), ("status", "창 성공/전체", "s"), ("keyframes", "키프레임", "d"), ("updates", "지도 갱신", "d"),
     ("first_map_s", "첫 지도 (s)", "f2"), ("latency_median_s", "지연 중앙 (s)", "f2"), ("latency_p90_s", "지연 p90 (s)", "f2"),
     ("infer_first_s", "첫 창 추론 (s)", "f2"), ("infer_median_s", "이후 창 추론 중앙 (s)", "f2"), ("budget_ratio", "부하율", "f2"),
@@ -33,7 +33,7 @@ COLUMNS = [  # key, Korean header, formatter
     ("gpu_mem_gib", "GPU 메모리 (GiB)", "f1"), ("load_s", "모델 적재 (s)", "f1"), ("warmup_s", "워밍업 (s)", "f2"),
     ("kf_dropped", "버린 키프레임", "d"), ("frames_dropped_late", "버린 늦은 프레임", "d"),
 ]
-CORE = ("run", "window", "input_px", "first_map_s", "latency_median_s", "budget_ratio", "keep_up_state", "ate_live_pct", "ate_batch_pct",
+CORE = ("run", "window", "input_px", "kf_interval_s", "update_wait_s", "first_map_s", "latency_median_s", "budget_ratio", "keep_up_state", "ate_live_pct", "ate_batch_pct",
         "ate_ratio", "are_live_deg", "map_p90_pct", "n_points")
 KEEP_UP_KO = {"yes": "예", "marginal": "한계", "behind": "아니오"}
 
@@ -56,7 +56,9 @@ def row_of(name: str, r: dict, scene: str = "") -> dict:
     w = _g(r, "settings", "window") or {}
     hw = next((x["model_input"].get("model_hw") for x in r.get("windows", []) if x.get("model_input")), None)
     side = w.get("input_long_side")
+    need, lat = tm.get("time_budget_per_update_s"), tm.get("latency_median_s")
     return {
+        "kf_interval_s": tm.get("keyframe_interval_median_s"), "update_wait_s": need + lat if need and lat else None,
         "scene": scene, "run": name, "window": f"{w.get('window')}/{w.get('stride')}", "align": _g(r, "settings", "map", "align"),
         "input_px": str(max(hw)) if hw else (f"{side} (요청)" if side else "기본"), "diagnosis": r.get("diagnosis"), "method": _g(r, "method", "code"), "runner": _g(r, "method", "runner"), "preset": _g(r, "settings", "preset"),
         "warm_start": _g(r, "settings", "window", "warm_start") or "끔", "drop": _g(r, "session", "drop"),
@@ -100,6 +102,9 @@ def collect(runs: Path, order: Optional[list] = None, scene: str = "") -> tuple[
     for n in names:
         try:
             rows.append(row_of(n, json.loads(found[n].read_text(encoding="utf-8")), scene))
+            tj = found[n].with_name("t2.json")
+            rows[-1]["t2"] = json.loads(tj.read_text(encoding="utf-8")) if tj.is_file() else None
+            rows[-1]["t2_picture"] = str(tj.with_name("t2_compare.png")) if tj.with_name("t2_compare.png").is_file() else None
             rows[-1]["has_timeline"] = found[n].with_name("timeline.html").is_file()
         except Exception as exc:  # noqa: BLE001 - one broken JSON must not hide the others
             rows.append({"scene": scene, "run": n, "status": f"읽기 실패: {exc}"})
@@ -180,7 +185,7 @@ def _table(cols: list, rows: list, link: bool = False) -> str:
     return "".join(out) + "</tbody></table></div>"
 
 
-ALIGN_KO = {"centres": "카메라 중심만", "centres+depth": "중심 + 깊이 비", "points": "같은 화소의 점",
+ALIGN_KO = {"centres": "카메라 중심만", "centres+depth": "중심 + 깊이 비", "points": "같은 화소의 점", "pose": "중심 축척과 깊이 비의 평균", "auto": "오차가 작은 축척 자동 선택",
             "ref_scale": "이 실행의 방식, 축척만 기준값", "ref_rotation": "이 실행의 방식, 회전만 기준값"}
 
 
@@ -210,6 +215,52 @@ def _diagnosis_html(d: dict) -> str:
                           ("own_are_deg", "창 자체 ARE (°)", "f2"), ("map_scale_vs_ref", "지도 축척/기준", "f3"), ("scale_ratio_to_prev", "축척 비(이전 창)", "f3"),
                           ("rotation_change_deg", "회전 변화 (°)", "f2"), ("align_rmse_centres_pct_scene", "정렬 잔차 (장면 %)", "f2"),
                           ("new_frames_error_pct_session_path", "새 프레임 오차 (길이 %)", "f3")], d["windows"]), "</details>"]
+    return "".join(parts)
+
+
+T2_COLS = [("name", "경우", "s"), ("lat", "T2 지연 (s)", "f1"), ("opt", "그중 최적화 (s)", "f1"), ("n", "가우시안", "d"), ("hp", "보류 PSNR (dB)", "f2"),
+           ("hs", "보류 SSIM", "f3"), ("hl", "보류 LPIPS", "f3"), ("ip", "입력 PSNR (dB)", "f2"), ("is", "입력 SSIM", "f3"), ("il", "입력 LPIPS", "f3"),
+           ("mem", "GPU 메모리 (GiB)", "f1"), ("error", "오류", "s")]
+
+
+def _picture_uri(path: Optional[str], max_w: int = 1500) -> Optional[str]:
+    """The picture as an embedded JPEG: the page is passed around as one file."""
+    if not path:
+        return None
+    import base64
+    import io
+
+    from PIL import Image
+
+    im = Image.open(path).convert("RGB")
+    if im.width > max_w:
+        im = im.resize((max_w, round(im.height * max_w / im.width)))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=82)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _t2_html(d: dict, picture: Optional[str]) -> str:
+    e = html.escape
+    src = {"live": "라이브", "offline": "오프라인"}
+    rows = []
+    for r in d.get("rows", []):
+        n = int(r.get("steps") or 0)
+        rows.append({"name": f"{src.get(r.get('source'), r.get('source'))} " + (f"정제 {n}스텝" if n else "점 지도(정제 전)"), "lat": r.get("t2_latency_s"),
+                     "opt": r.get("optimise_s"), "n": r.get("n_gaussians"), "mem": r.get("gpu_mem_peak_gib"), "error": r.get("error"),
+                     **{a + b: _g(r, k, m) for a, k in (("h", "heldout"), ("i", "input")) for b, m in (("p", "psnr_db"), ("s", "ssim"), ("l", "lpips_alex"))}})
+    parts = ["<h3>T2: 스트림이 끝난 뒤 짧은 스플랫 정제</h3>"]
+    if d.get("stub"):
+        parts.append("<p class='warn'><b>스텁</b>: 정제를 하지 않았다(CPU). 처음 점을 그대로 그린 값이라 화질도 시간도 의미가 없다. 표와 그림의 모양만 보인다.</p>")
+    parts += [_table(T2_COLS, rows),
+              f"<p class='note'>T2 지연 = 스트림 끝 → 마지막 지도 갱신 → 점 넘겨주기 → 최적화 → 정제본. 정제기를 처음 켜는 시간({fmt(d.get('prewarm_s'), 'f1')} s)과 "
+              "프로세스 시작은 뺐다. 오프라인은 같은 프레임을 한 번에 추론하고 같은 스텝을 돌린 값이다. 정제는 스트림과 동시에 돌리지 않았다(같은 GPU). "
+              f"보류 = 스트림에 넣지 않은 프레임 {len(d.get('held_out') or [])}장, 입력 = 학습에 쓴 키프레임 중 {len(d.get('input_views_scored') or [])}장.</p>"]
+    uri = _picture_uri(picture)
+    if uri:
+        kind = "스트림에 넣지 않은 프레임" if _g(d, "picture", "kind") == "held-out" else "입력 프레임"
+        parts.append(f"<p>왼쪽부터 실제 사진, 라이브 점(T1), T2 정제. {kind} {e(', '.join(map(str, _g(d, 'picture', 'frames') or [])))}번.</p>"
+                     f"<div class='wrap'><img src='{uri}' alt='실제 사진, 라이브 점, T2 정제 비교' style='width:100%;min-width:700px;display:block'></div>")
     return "".join(parts)
 
 
@@ -248,13 +299,16 @@ def build_html(scenes: list, main: str, title: str, probe: Optional[dict] = None
                      "<div class='cards'>" + "".join(f"<div class='card'>{e(k)}<b>{e(v)}</b></div>" for k, v in cards) + f"</div>{link}")
         parts += ["<h3>실행별 핵심 수치</h3>", _table(core, rows, link=True), "<details><summary>전체 수치</summary>",
                   _table([c for c in COLUMNS if c[0] != "scene"], rows, link=True), "</details>"]
-        parts += [_diagnosis_html(r["diagnosis"]) for r in rows if r.get("diagnosis")]
+        parts += [_t2_html(r["t2"], r.get("t2_picture")) for r in rows if r.get("t2")]
+        parts += [f"<h3>진단: {e(str(r['run']))} (창 {e(str(r['window']))})</h3>" + _diagnosis_html(r["diagnosis"]) for r in rows if r.get("diagnosis")]
     if grid and grid.get("rows"):
         parts += [f"<h2>설정 격자 (장면 {e(str(grid.get('session_id')))}, {e(str(grid.get('preset')))})</h2>",
                   "<p class='note'>창 길이 × 보폭 × 입력 해상도. 모델은 한 번만 적재하고 같은 키프레임을 다시 흘렸다.</p>", _table(GRID_COLS, grid["rows"])]
     parts.append("""<h2>읽는 법</h2><ul class='note'>
 <li><b>첫 지도</b>: 첫 프레임을 받은 때부터 첫 지도가 나올 때까지(가상 시계 = 재생 일정 + 이 기계에서 잰 계산 시간, 처리기 1개). 모델 적재·워밍업은 넣지 않았다(별도 열).</li>
 <li><b>지연</b>: 창의 마지막 키프레임이 도착한 때부터 지도 갱신이 끝날 때까지.</li>
+<li><b>점이 붙기까지 최대</b>: 보폭 × 키프레임 간격 + 지연 중앙. 갱신 직후에 찍힌 프레임이 다음 갱신에 실릴 때까지의 시간이다(줄 서지 않을 때). 지연은 가장 새로운 프레임만 본 값이라 이보다 짧다.</li>
+<li>t2 실행은 평가용 프레임을 스트림에서 뺐으므로 다른 실행과 키프레임이 다르다.</li>
 <li><b>부하율</b>: 갱신 1회 계산 시간 중앙값 ÷ (보폭 × 키프레임 촬영 간격). <b>입력 따라감</b>: 0.9 미만이고 한 번도 갱신 예산보다 오래 줄 서지 않으면 예, 0.9~1.0이거나 줄이 길었으면 한계, 1.0 초과면 아니오. 스트림 끝의 자투리 창은 판정에서 뺀다.</li>
 <li><b>ATE</b>: 키프레임 자세를 기준 자세(DL3DV 제공)에 Sim3로 맞춘 뒤 위치 오차 RMSE ÷ <b>기준 궤적 길이</b>. P0 하네스와 같은 함수다. L-002의 수치는 분포 폭으로 나눈 값이라 여기 값보다 크다("폭 %" 열이 예전 정의).</li>
 <li><b>ARE</b>: 회전 오차. 배치 = 라이브와 같은 키프레임을 한 번에 넣은 것.</li>
@@ -268,7 +322,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m live.compare_page")
     ap.add_argument("--runs", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--order", default="main,preview,precise,nowarm,drop30")
+    ap.add_argument("--order", default="main,preview,prevauto,t2,dense15,precise")
     ap.add_argument("--main", default="main")
     ap.add_argument("--title", default="PATCHWORK-LIVE 실행 비교")
     ap.add_argument("--synthetic-note", help="banner text (example pages made with stand-ins)")

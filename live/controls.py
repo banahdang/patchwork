@@ -4,7 +4,7 @@
   Higher = more permissive (more keyframes, lower point-confidence threshold, wider
   multi-view tolerance, fewer required observations) -> more points pass.
 * **degree** (정도, 0..1): how much work / detail the reconstruction gets.
-  Higher = longer windows, finer voxels, larger map budget, higher model input resolution (L-003),
+  Higher = longer windows, finer voxels, larger map budget (model input resolution: only 504 -> 518 px, L-004),
   (placeholders) richer representation, more refinement steps.
 
 Everything a run used is written to the result JSON (``Settings.as_dict``).
@@ -44,7 +44,7 @@ class MapSettings:
     voxel_frac: float  # voxel = voxel_frac x median camera-point distance of the first window
     max_points: int  # memory cap (voxels)
     overflow: str = "coarsen"  # coarsen | evict_low_conf
-    align: str = "centres+depth"  # window -> global Sim3: centres | centres+depth | points (live.map.align_window)
+    align: str = "centres+depth"  # window -> global Sim3: one of live.map.ALIGN_MODES (live.map.align_window)
 
 
 @dataclass(frozen=True)
@@ -72,10 +72,16 @@ class Settings:
         return asdict(self)
 
 
+# L-004, from the L-003 GPU measurements (MapAnything, L40S, one outdoor scene; README section 3). Every preset runs the model at
+# the wrapper's own input size (0 = 518 px for FF-MA): 420 px doubled the trajectory error and 336 px was worse.
+#   preview   = the measured grid point 10/5 at 518 px (latency 1.99 s, load 0.79, live/batch error 0.37 / 0.17 %)
+#   balanced  = 15/7 with the keyframe spacing it was measured at (sensitivity 0.3 -> about 1 s between keyframes; at 0.5 the
+#               keyframes come twice as fast and the load would be about 0.9: estimate). Measured at 504 px, not at 518 px.
+#   precise   = 20/9, not measured
 PRESETS = {
-    "preview": {"sensitivity": 0.7, "degree": 0.1},
-    "balanced": {"sensitivity": 0.5, "degree": 0.5},
-    "precise": {"sensitivity": 0.3, "degree": 0.9},
+    "preview": {"sensitivity": 0.5, "degree": 0.5, "window": 10, "stride": 5, "input_long_side": 0},
+    "balanced": {"sensitivity": 0.3, "degree": 0.5, "window": 15, "stride": 7, "input_long_side": 0},
+    "precise": {"sensitivity": 0.3, "degree": 0.9, "window": 20, "stride": 9, "input_long_side": 0},
 }
 
 
@@ -113,9 +119,9 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
         raise ValueError(f"late_policy must be wait or drop, got {late_policy}")
     if late_frame_s <= 0:
         raise ValueError("late_frame_s must be > 0")
-    # L-003: 336..518 px (a hypothesis until the GPU grid measures it): 518 is the size MapAnything was trained at, so the
-    # low end stays at 65 % of it instead of the 252 px of the L0 placeholder
-    side = int(round(lerp(336, 518, d) / 14)) * 14 if input_long_side is None else int(input_long_side)
+    # L-004: 504..518 px only. Measured on the GPU (L-003, plaza, window 10/5): 518 px ATE 0.37 % / ARE 0.9 deg, 420 px 0.75 % / 5.5 deg,
+    # 336 px 1.06 % / 10 deg, so the control never goes lower by itself; an explicit --input-long-side still can
+    side = int(round(lerp(504, 518, d) / 14)) * 14 if input_long_side is None else int(input_long_side)
     if side and (side % 14 or not 112 <= side <= 1036):
         raise ValueError(f"input_long_side must be 0 (wrapper default) or a multiple of 14 in 112..1036, got {side}")
     ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
@@ -134,4 +140,9 @@ def from_preset(name: str, **kw) -> Settings:
     p = dict(PRESETS[name])
     p.update({k: v for k, v in kw.items() if k in ("sensitivity", "degree") and v is not None})
     rest = {k: v for k, v in kw.items() if k not in ("sensitivity", "degree")}
+    # the preset's window / stride apply unless the caller sets one of them or another degree (then: the degree rule)
+    if kw.get("degree") is None and not kw.get("window") and not kw.get("stride"):
+        rest.update(window=p["window"], stride=p["stride"])
+    if rest.get("input_long_side") is None:
+        rest["input_long_side"] = p["input_long_side"]
     return settings(p["sensitivity"], p["degree"], preset=name, **rest)

@@ -26,8 +26,10 @@ from live.diagnose import diagnose
 from live.evaluate import compare, map_agreement, reference_poses, run_batch, timing_metrics
 from live.map import ALIGN_MODES
 from live.pipeline import LiveState, run_live
+from live.refine import held_out_ids, write_t2_input
 from live.source import ReplaySource
 from live.window import WindowCaller
+from recon.eval.session import load_session
 
 
 def _clean(o):
@@ -87,8 +89,10 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0, prewarm: bool = True, weights: Optional[str] = None,
         call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None,
         input_long_side: Optional[int] = None, diag: bool = False, caller: Optional[WindowCaller] = None,
-        batch_state: Optional[LiveState] = None) -> dict:
-    """``caller``: an already open caller to reuse (``live.grid``: one model load for many settings); it stays open.
+        batch_state: Optional[LiveState] = None, t2: bool = False) -> dict:
+    """``t2`` (L-004): the harness's held-out frames never enter the stream, and the inputs of the refinement after the stream
+    (``live.refine``) are written to ``<out>/t2_input``.
+    ``caller``: an already open caller to reuse (``live.grid``: one model load for many settings); it stays open.
     ``batch_state``: a batch result of the same keyframes and resolution to compare with instead of a new batch call."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -98,7 +102,10 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:
         cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride, **extra)
-    src = ReplaySource(Path(session), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
+    if t2 and not batch:
+        raise ValueError("t2 needs the batch call (the offline path it is compared with)")
+    sess = load_session(Path(session))
+    src = ReplaySource(sess, hold_out=held_out_ids(sess) if t2 else (), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
     grid_max = GRID_POINTS_PER_FRAME if (diag or align == "points") else 0
     own = caller is None
     if own:
@@ -113,7 +120,7 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
                     dict(window=window, stride=stride, preset=preset, drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed,
                          realtime=realtime, truth=Path(truth).name if truth else None, max_frames=max_frames, warm_start=warm_start,
                          late_policy=late_policy, runner=runner, prewarm=prewarm, label=label, align=align, diag=diag,
-                         input_long_side=input_long_side), diag, batch_state, own)
+                         input_long_side=input_long_side, t2=t2), diag, batch_state, own, t2)
     finally:
         if own:
             caller.close()
@@ -124,10 +131,10 @@ GRID_POINTS_PER_FRAME = 1200  # L-003: pixel-lattice points per frame (align mod
 
 def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, runner: str, device: str, batch: bool, page: bool,
          truth: Optional[Path], prewarm: bool, label: Optional[str], args: dict, diag: bool = False,
-         batch_state: Optional[LiveState] = None, own_caller: bool = True) -> dict:
+         batch_state: Optional[LiveState] = None, own_caller: bool = True, t2: bool = False) -> dict:
     if runner == "resident" and own_caller:
         caller.open(warmup_size=src.session.image_size() if prewarm else None)
-    st = run_live(src, cfg, caller)
+    st = run_live(src, cfg, caller, keep_points=t2)
     tel = st.telemetry.summary(st.stream_end)
     res = {
         "schema": SCHEMA,
@@ -177,6 +184,8 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
         ex = st.gmap.export()
         np.savez_compressed(out / "map_final.npz", points=ex["points"].astype(np.float32), colors=ex["colors"], conf=ex["conf"].astype(np.float32),
                             n_views=ex["n_views"])
+    if t2 and st.gmap is not None and b is not None and b.gmap is not None:
+        res["t2_input"] = write_t2_input(out / "t2_input", st, b, sess, tel)
     res = _clean(res)
     (out / "live_run.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     if page and st.snapshots:
@@ -232,6 +241,7 @@ def parse_args(argv=None):
     ap.add_argument("--syn-warp", help="SYN-PTS: PW_SYN_WARP=a,b (per-window depth scale sd, tilt sd: a non-Sim3 window error)")
     ap.add_argument("--input-long-side", type=int, help="model input long side, px, multiple of 14 (default from degree; 0 = wrapper default)")
     ap.add_argument("--diag", action="store_true", help="evaluation only: oracle stitching, per-window errors, alignment replay, harness call")
+    ap.add_argument("--t2", action="store_true", help="hold the harness's evaluation frames out of the stream and write <out>/t2_input for live.refine")
     ap.add_argument("--no-page", action="store_true", help="no timeline.html")
     ap.add_argument("--label", help="free label stored in the result (GPU stage: run name)")
     return ap.parse_args(argv)
@@ -246,7 +256,7 @@ def main(argv=None) -> int:
     r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
             a.seed, a.realtime, a.runner, a.device, not a.no_batch, not a.no_page, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
             a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label,
-            a.input_long_side, a.diag)["result"]
+            a.input_long_side, a.diag, t2=a.t2)["result"]
     t = r["telemetry"]
     print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
     if t.get("n_updates"):

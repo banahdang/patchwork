@@ -1,8 +1,7 @@
 """Incremental point map in one global frame.
 
-* **Alignment** of a window to the global frame: Sim3 from the camera centres of the
-  keyframes the window shares with the map (``recon.eval.metrics.pose.align`` = Umeyama,
-  chordal-rotation fallback when the overlap is degenerate). Pose matrices stay in the
+* **Alignment** of a window to the global frame: Sim3 from the keyframes the window shares
+  with the map; rules in ``align_window`` (``ALIGN_MODES``). Pose matrices stay in the
   canonical convention of ``contracts.conventions``; only that module converts axes.
 * **Multi-view agreement** (per call, before integration): a point of frame f is supported
   by another frame g of the same call when g has a point within ``tol_pct`` % of the
@@ -197,7 +196,7 @@ def frame_ranges(points: np.ndarray, frame: np.ndarray, c2w: dict) -> dict:
     return out
 
 
-ALIGN_MODES = ("centres", "centres+depth", "points")
+ALIGN_MODES = ("centres", "centres+depth", "points", "pose", "auto")
 POINTS_MIN = 100  # fewer matched pixels than this -> fall back to centres+depth
 
 
@@ -263,6 +262,32 @@ def robust_points_sim3(X: np.ndarray, Y: np.ndarray, rng_y: np.ndarray, iters: i
                                                       "residual_median_pct_range": 100.0 * float(np.median(r))}
 
 
+def scale_cues(Te: np.ndarray, Tg: np.ndarray, R: np.ndarray, ratios: Sequence[float]) -> dict:
+    """The two scale measurements of an overlap and their standard errors (relative), rotation fixed (L-004).
+
+    * depth: median of the per-frame point-range ratios map / window; error = sd of the log ratios / sqrt(n).
+    * centre: least-squares scale of the shared camera centres; error from the centre residuals over the overlap's baseline.
+    A cue without redundancy (fewer than 3 frames, or no baseline) has an infinite error."""
+    from recon.eval.metrics.pose import align_given_rotation
+
+    Ce, Cg = Te[:, :3, 3], Tg[:, :3, 3]
+    n = len(Ce)
+    out = {"s_depth": None, "se_depth": np.inf, "s_centre": None, "se_centre": np.inf}
+    if len(ratios):
+        out["s_depth"] = float(np.median(ratios))
+        if len(ratios) >= 3:
+            out["se_depth"] = float(np.std(np.log(ratios), ddof=1) / np.sqrt(len(ratios)))
+    var = float(((Ce - Ce.mean(0)) ** 2).sum())
+    if n >= 2 and var > 0:
+        s, t = align_given_rotation(Ce, Cg, R, True)
+        if np.isfinite(s) and s > 0:
+            out["s_centre"] = float(s)
+            if n >= 3:  # 3 n equations, 4 unknowns (scale, translation)
+                res = float(((s * Ce @ R.T + t - Cg) ** 2).sum())
+                out["se_centre"] = float(np.sqrt(res / (3 * n - 4) / (var * s * s)))
+    return out
+
+
 def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: str = "centres+depth",
                  win_range: Optional[dict] = None, glob_range: Optional[dict] = None, win_grid: Optional[dict] = None,
                  glob_grid: Optional[dict] = None) -> tuple[Alignment, dict]:
@@ -275,6 +300,9 @@ def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: s
       depth ratio uses every point of the shared frames. Falls back to ``centres`` without ranges.
     * ``points`` (L-003): robust Sim3 of the shared frames' own 3D points at the same pixels in both calls
       (``grid_by_frame`` / ``match_grid`` / ``robust_points_sim3``). Falls back to ``centres+depth`` below POINTS_MIN pairs.
+    * ``pose`` (L-004): as ``centres+depth`` (the rotation there already is the mean over the shared cameras), but the scale is the
+      geometric mean of the depth ratio and the centre scale; only one of them when the other cannot be measured.
+    * ``auto`` (L-004): as ``pose``, but takes the ONE scale cue with the smaller standard error in this overlap (``scale_cues``).
     """
     from recon.eval.metrics.pose import chordal_rotation
 
@@ -297,6 +325,20 @@ def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: s
             pinfo = {"n_pairs": int(len(X)), "fallback": f"fewer than {POINTS_MIN} same-pixel pairs"}
     if a is not None:
         pass
+    elif mode in ("pose", "auto"):
+        R = chordal_rotation(Te[:, :3, :3], Tg[:, :3, :3])
+        q = scale_cues(Te, Tg, R, ratios)
+        sd, sc = q["s_depth"], q["s_centre"]
+        if sd is None or sc is None:
+            s, pick = (sd, "depth") if sd is not None else ((sc, "centre") if sc is not None else (1.0, "none"))
+        elif mode == "pose":
+            s, pick = float(np.sqrt(sd * sc)), "both"
+        else:  # equal errors (also: both unknown) -> the default rule's cue
+            s, pick = (sc, "centre") if q["se_centre"] < q["se_depth"] else (sd, "depth")
+        t = (Tg[:, :3, 3] - s * Te[:, :3, 3] @ R.T).mean(0)
+        a = Alignment(s, R, t, f"sim3-{mode}", False)
+        cues = {k: (None if v is None or not np.isfinite(v) else float(v)) for k, v in q.items()}
+        pinfo = {**cues, "picked": pick}
     elif used == "centres+depth" and ratios:
         R = chordal_rotation(Te[:, :3, :3], Tg[:, :3, :3])
         s = float(np.median(ratios))
@@ -309,7 +351,7 @@ def align_window(win_c2w: dict, glob_c2w: dict, min_spread: float = 0.0, mode: s
     return a, {"mode": used, "n_shared": len(shared), "scale": float(a.s), "degenerate": bool(a.degenerate),
                "rmse_centres": float(np.sqrt((d ** 2).sum(1).mean())),
                "depth_ratio_spread": float(np.ptp(ratios) / np.median(ratios)) if len(ratios) > 1 else None,
-               **({"points": pinfo} if pinfo else {})}
+               **({"scale_cues" if mode in ("pose", "auto") else "points": pinfo} if pinfo else {})}
 
 
 def window_new_frames(frame_ids: Sequence[int], glob_c2w: dict) -> list[int]:

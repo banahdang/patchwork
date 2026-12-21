@@ -2,7 +2,7 @@
 
     python -m live.grid --session <folder> --method FF-MA --device cuda --out <folder> --points 10:5:518,10:5:420,... [--warm-start 3]
 
-Every point is a full ``live.run`` replay (balanced preset, same keyframes) through the same resident worker; no timeline
+Every point is a full ``live.run`` replay (preset ``preview`` = the sensitivity / degree of the L-003 grid, same keyframes) through the same resident worker; no timeline
 pages. The one-call batch depends on the keyframes and the resolution only, so it is computed once per resolution.
 ``<out>/grid.json`` is rewritten after every point: an interrupted grid keeps what it has. Exit 0 if every point ran.
 """
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from live.controls import PRESETS
+from live.map import ALIGN_MODES
 
 
 def parse_points(text: str) -> list[tuple[int, int, int]]:
@@ -53,9 +54,9 @@ def main(argv=None) -> int:
     ap.add_argument("--method", required=True)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--points", required=True, help="window:stride:input_long_side, comma separated")
-    ap.add_argument("--preset", default="balanced", choices=sorted(PRESETS))
+    ap.add_argument("--preset", default="preview", choices=sorted(PRESETS))
     ap.add_argument("--warm-start", type=int, default=3)
-    ap.add_argument("--align", default="centres+depth")
+    ap.add_argument("--align", default="centres+depth", choices=ALIGN_MODES)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--runner", default="resident", choices=("resident", "inproc"))
     ap.add_argument("--truth", type=Path)

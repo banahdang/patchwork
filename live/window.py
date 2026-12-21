@@ -56,6 +56,7 @@ class WindowResult:
     error: Optional[str] = None
     grid: Optional[dict] = None  # L-003: pixel-lattice points {points, frame, pix, conf} (align mode "points")
     model_input: dict = field(default_factory=dict)  # L-003: {"input_long_side" asked, "model_hw" the wrapper reported}
+    radius: Optional[np.ndarray] = None  # L-004: (M,) pixel footprint (depth / focal, window world) x sqrt(point stride)
     info: dict = field(default_factory=dict)  # resident: gpu memory, call index, worker-side timing
 
 
@@ -266,7 +267,7 @@ class WindowCaller:
             with np.load(fp) as z2:
                 f = {k: z2[k] for k in z2.files}
             return WindowResult(index, ids, c2w, K, f["points"].astype(np.float64), f["colors"].astype(np.uint8),
-                                f["frame"].astype(np.int64), "OK", timing, "frame_points", grid=_grid(f))
+                                f["frame"].astype(np.int64), "OK", timing, "frame_points", grid=_grid(f), radius=_radius(f))
         from recon.eval.gaussians import SH_C0, read_ply
 
         g = read_ply(out / "gaussians.ply")
@@ -280,13 +281,21 @@ class WindowCaller:
         if mo.frame_points:
             f = mo.frame_points
             return WindowResult(index, ids, c2w, K, np.asarray(f["points"], np.float64), np.asarray(f["colors"], np.uint8),
-                                np.asarray(f["frame"], np.int64), "OK", timing, "frame_points", grid=_grid(f),
+                                np.asarray(f["frame"], np.int64), "OK", timing, "frame_points", grid=_grid(f), radius=_radius(f),
                                 model_input={"input_long_side": self.input_long_side, "model_hw": mo.extra.get("model_hw")})
         from recon.eval.gaussians import SH_C0
 
         g = mo.gaussians
         col = (np.clip(g.sh0 * SH_C0 + 0.5, 0, 1) * 255).round().astype(np.uint8)
         return WindowResult(index, ids, c2w, K, g.means.astype(np.float64), col, np.full(len(g), -1, np.int64), "OK", timing, "gaussians")
+
+
+def _radius(f: dict) -> Optional[np.ndarray]:
+    """Footprint of a kept point: one model pixel, widened by sqrt(k) because only every k-th pixel was kept."""
+    if "radius" not in f:
+        return None
+    k = float(np.max(f["stride"])) if "stride" in f else 1.0
+    return np.asarray(f["radius"], np.float64) * np.sqrt(k)
 
 
 def _grid(f: dict) -> Optional[dict]:

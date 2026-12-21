@@ -47,6 +47,9 @@ class LiveState:
     frame_range: dict = field(default_factory=dict)  # frame_id -> median point range in global units (alignment scale cue)
     late: dict = field(default_factory=dict)  # late policy counters (L-002)
     frame_grid: dict = field(default_factory=dict)  # frame_id -> pixel-lattice points in the global frame (align mode "points")
+    intrinsics: dict = field(default_factory=dict)  # frame_id -> K of the window that integrated it (full-frame pixels)
+    keep_points: bool = False  # L-004: keep the integrated per-frame points (global frame) for the T2 refinement
+    kept: list = field(default_factory=list)  # {points, colors, frame, radius} per window
     raw: list = field(default_factory=list)  # L-003: per window {ids, new, c2w, ranges, grid, align}: evaluation only (live.diagnose)
 
 
@@ -96,10 +99,18 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
     rng_g = frame_ranges(P, res.frame, {f: c2w_g[f] for f in new})
     for f in new:
         state.glob_c2w[f] = c2w_g[f]
+        state.intrinsics[f] = res.intrinsics.get(f)
         if f in rng_g:
             state.frame_range[f] = rng_g[f]
     if s.map.align == "points":
         state.frame_grid.update(grid_by_frame(res.grid, new, a))
+    if state.keep_points:
+        k = m & (score > 0) & (res.frame >= 0)
+        if k.any() and res.radius is None:
+            raise ValueError("T2 needs per-frame points with a pixel footprint (frame_points.npz); this wrapper gives none")
+        if k.any():
+            state.kept.append({"points": P[k].astype(np.float32), "colors": res.colors[k], "frame": res.frame[k],
+                               "radius": (a.s * res.radius[k]).astype(np.float32)})
     t_map = time.perf_counter() - t1
     state.raw.append({"ids": ids, "new": [int(f) for f in new], "c2w": res.c2w, "ranges": win_range if win_range is not None else rng_g,
                       "grid": res.grid, "align": a})  # references only, read after the stream by live.diagnose
@@ -116,8 +127,9 @@ def snapshot(state: LiveState, update: int, cap: int = SNAPSHOT_POINTS) -> dict:
             "cam_ids": ids, "cam_c2w": np.stack([state.glob_c2w[f] for f in ids]).astype(np.float32)}
 
 
-def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS) -> LiveState:
-    st = LiveState(settings)
+def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS,
+             keep_points: bool = False) -> LiveState:
+    st = LiveState(settings, keep_points=keep_points)
     sel = KeyframeSelector(settings.keyframes)
     ws = settings.window
     N, S = ws.window, ws.stride

@@ -21,7 +21,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Sequence
 
 import numpy as np
 
@@ -49,8 +49,9 @@ class StreamSource:
 
 class ReplaySource(StreamSource):
     def __init__(self, session, drop: float = 0.0, spike_prob: float = 0.0, spike_s: float = 0.0, seed: int = 0,
-                 realtime: bool = False, speed: float = 1.0, max_frames: Optional[int] = None):
-        """``session``: a loaded ``recon.eval.session.Session`` or a session folder path."""
+                 realtime: bool = False, speed: float = 1.0, max_frames: Optional[int] = None, hold_out: Sequence[int] = ()):
+        """``session``: a loaded ``recon.eval.session.Session`` or a session folder path. ``hold_out`` (L-004): frame ids the
+        stream never emits (evaluation views of the T2 comparison)."""
         if not isinstance(session, (str, Path)):
             self.session = session
         else:
@@ -61,6 +62,7 @@ class ReplaySource(StreamSource):
             raise ValueError("drop in [0,1), spike_prob in [0,1], spike_s >= 0")
         self.drop, self.spike_prob, self.spike_s, self.seed = float(drop), float(spike_prob), float(spike_s), int(seed)
         self.realtime, self.speed, self.max_frames = bool(realtime), float(speed), max_frames
+        self.hold_out = frozenset(int(f) for f in hold_out)
         self._plan = self._make_plan()
 
     def _make_plan(self) -> list[FramePacket]:
@@ -75,6 +77,8 @@ class ReplaySource(StreamSource):
         u_spike = rng.uniform(size=len(ids))
         kept, arrival, last = [], [], -np.inf
         for k, (fid, tk) in enumerate(zip(ids, t)):
+            if int(fid) in self.hold_out:
+                continue
             if u_drop[k] < self.drop and k > 0:  # never drop the very first frame
                 continue
             a = tk + (self.spike_s if u_spike[k] < self.spike_prob else 0.0)
@@ -107,6 +111,6 @@ class ReplaySource(StreamSource):
         n_all = len(s.frame_ids) if not self.max_frames else min(len(s.frame_ids), self.max_frames)
         return {"kind": "ReplaySource", "session_id": s.session_id, "session_path": s.path.name, "pose_source": s.pose_source,
                 "has_device_poses": s.device_T is not None, "n_frames_session": n_all, "n_frames_emitted": len(self._plan),
-                "n_dropped": n_all - len(self._plan), "drop": self.drop, "spike_prob": self.spike_prob, "spike_s": self.spike_s,
+                "n_dropped": n_all - len(self._plan) - len(self.hold_out.intersection(s.frame_ids)), "held_out_frames": sorted(self.hold_out), "drop": self.drop, "spike_prob": self.spike_prob, "spike_s": self.spike_s,
                 "n_spiked": int(sum(1 for p in self._plan if p.arrival > p.t + 1e-9)), "seed": self.seed,
                 "clock": "realtime" if self.realtime else "virtual", "speed": self.speed}

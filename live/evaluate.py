@@ -58,7 +58,7 @@ def session_path_length(session, ref: dict) -> Optional[float]:
 
 
 def run_batch(live: LiveState, caller: WindowCaller) -> LiveState:
-    b = LiveState(live.settings)
+    b = LiveState(live.settings, keep_points=live.keep_points)
     b.keyframes = list(live.keyframes)
     n_win = live.settings.window.window
     fp0 = caller.frame_points_max

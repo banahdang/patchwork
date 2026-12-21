@@ -12,6 +12,7 @@ from live.window import plan_windows
 def _run(synth, out, **kw):
     kw.setdefault("window", 6)
     kw.setdefault("stride", 3)
+    kw.setdefault("sensitivity", 0.5)  # the keyframes these tests were written for (balanced is 0.3 since L-004)
     return run(synth["session"], "SYN-PTS", out, truth=synth["truth"], **kw)
 
 

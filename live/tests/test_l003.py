@@ -151,7 +151,8 @@ def test_syn_warp_separates_alignment_rules(synth, tmp_path, monkeypatch):
 def test_input_long_side(tmp_path, monkeypatch):
     from recon.eval.methods.base import input_long_side
 
-    assert [from_preset(p).window.input_long_side for p in ("preview", "balanced", "precise")] == [350, 420, 504]
+    assert [from_preset(p).window.input_long_side for p in ("preview", "balanced", "precise")] == [0, 0, 0]  # L-004: wrapper default
+    assert {settings(degree=d).window.input_long_side for d in np.linspace(0, 1, 11)} == {504, 518}
     assert settings(input_long_side=0).window.input_long_side == 0
     with pytest.raises(ValueError):
         settings(input_long_side=400)
@@ -259,7 +260,7 @@ def test_grid_one_load_many_points(synth, tmp_path):
     assert g["rows"][1]["model_hw"] == [73, 97] and g["rows"][0]["ate_live_pct"] > 0 and g["rows"][0]["budget_ratio"] > 0
     assert (tmp_path / "g" / "_work" / "resident_worker.log").read_text().count("=== start") == 1
     assert not list((tmp_path / "g").rglob("*.html")) and not list((tmp_path / "g").rglob("*.npz"))
-    one = _run(synth, tmp_path / "one", input_long_side=0, warm_start=3, preset="balanced")["result"]
+    one = _run(synth, tmp_path / "one", input_long_side=0, warm_start=3, preset="preview")["result"]
     same = json.loads((tmp_path / "g" / "n6_s3_r0" / "live_run.json").read_text())
     assert same["determinism"]["digest"] == one["determinism"]["digest"]
 
