@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ import numpy as np
 
 from live import SCHEMA
 from live.controls import PRESETS, from_preset, settings as make_settings
-from live.evaluate import compare, run_batch
+from live.evaluate import compare, map_agreement, run_batch, timing_metrics
 from live.pipeline import LiveState, run_live
 from live.source import ReplaySource
 from live.window import WindowCaller
@@ -45,6 +46,27 @@ def _clean(o):
     return o
 
 
+CALL_PATHS = {"worker": "staging folder -> python -m recon.eval.worker (new process per call) -> method_out",
+              "resident": "staging folder -> python -m live.resident (one process, model loaded once, JSON lines) -> method_out",
+              "inproc": "staging folder -> wrapper loaded once in this process -> method output"}
+
+
+def _resident_summary(caller: WindowCaller, st: LiveState) -> dict:
+    """Load / warm-up / first and later inference times of the resident worker, kept apart."""
+    ok = [w for w in st.windows if w.get("status") == "OK"]
+    inf = [w["timing_s"].get("infer", 0.0) for w in ok]
+    gm = [((w.get("worker") or {}).get("gpu_mem_peak_gib") or {}) for w in st.windows]
+    peak = [g.get(k) for g in gm for k in ("torch", "nvml") if isinstance(g.get(k), (int, float))]
+    return {**caller.startup, "restarts": caller.restarts,
+            "first_call_infer_s": inf[0] if inf else None,
+            "later_infer_median_s": float(np.median(inf[1:])) if len(inf) > 1 else None,
+            "later_infer_max_s": float(np.max(inf[1:])) if len(inf) > 1 else None,
+            "gpu_mem_peak_gib": max(peak) if peak else None,
+            "log": "_work/resident_worker.log",
+            "note": "spawn/import/load (+warm-up on grey frames of the camera size) happen BEFORE the stream and are not in the "
+                    "virtual-clock latency; a restart during the stream puts its load on that call"}
+
+
 def run_digest(st: LiveState) -> str:
     """Deterministic content of a run: keyframes, global poses (1e-6), map (see GlobalMap.digest)."""
     h = hashlib.sha256()
@@ -59,26 +81,41 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         degree: Optional[float] = None, window: Optional[int] = None, stride: Optional[int] = None, truth: Optional[Path] = None,
         drop: float = 0.0, spike_prob: float = 0.0, spike_s: float = 0.0, seed: int = 0, realtime: bool = False,
         runner: str = "worker", device: str = "cpu", batch: bool = True, page: bool = True, max_frames: Optional[int] = None,
-        overflow: str = "coarsen", max_points: Optional[int] = None, keep_outputs: bool = False, align: str = "centres+depth") -> dict:
+        overflow: str = "coarsen", max_points: Optional[int] = None, keep_outputs: bool = False, align: str = "centres+depth",
+        warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0, prewarm: bool = True, weights: Optional[str] = None,
+        call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None) -> dict:
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s)
     if preset in PRESETS:
-        cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, overflow=overflow, max_points=max_points,
-                          align=align)
+        cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:
-        cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride,
-                            overflow, max_points, align)
+        cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride, **extra)
     src = ReplaySource(Path(session), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
-    caller = WindowCaller(method, out / "_work", truth=truth, runner=runner, device=device,
-                          frame_points_max=cfg.window.frame_points_max, keep_outputs=keep_outputs)
+    caller = WindowCaller(method, out / "_work", truth=truth, runner=runner, device=device, frame_points_max=cfg.window.frame_points_max,
+                          keep_outputs=keep_outputs, timeout_s=call_timeout_s, weights=weights, load_timeout_s=load_timeout_s)
+    try:
+        return _run(out, method, src, cfg, caller, runner, device, batch, page, truth, prewarm, label,
+                    dict(window=window, stride=stride, preset=preset, drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed,
+                         realtime=realtime, truth=Path(truth).name if truth else None, max_frames=max_frames, warm_start=warm_start,
+                         late_policy=late_policy, runner=runner, prewarm=prewarm, label=label))
+    finally:
+        caller.close()
+
+
+def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, runner: str, device: str, batch: bool, page: bool,
+         truth: Optional[Path], prewarm: bool, label: Optional[str], args: dict) -> dict:
+    if runner == "resident":
+        caller.open(warmup_size=src.session.image_size() if prewarm else None)
     st = run_live(src, cfg, caller)
     tel = st.telemetry.summary(st.stream_end)
     res = {
         "schema": SCHEMA,
         "session": src.describe(),
-        "method": {"code": method, "kind": caller.spec.kind, "runner": runner, "device": device,
-                   "call_path": "staging folder -> python -m recon.eval.worker -> method_out" if runner == "worker"
-                   else "staging folder -> wrapper loaded once in-process (resident preview)"},
+        "label": label,
+        "method": {"code": method, "kind": caller.spec.kind, "runner": runner, "device": device, "call_path": CALL_PATHS[runner]},
+        "resident": _resident_summary(caller, st) if runner == "resident" else None,
+        "late": st.late,
         "settings": cfg.as_dict(),
         "keyframes": {**st.keyframe_summary, "ids": [int(p.frame_id) for p in st.keyframes]},
         "windows": st.windows,
@@ -91,13 +128,24 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         "failures": st.failures,
         "determinism": {"digest": run_digest(st), "covers": "keyframe ids, global poses (1e-6), map voxels / points / colours / views / confidence"},
         "environment": {"python": platform.python_version(), "platform": platform.platform(), "numpy": np.__version__},
-        "args": {"window": window, "stride": stride, "preset": preset, "drop": drop, "spike_prob": spike_prob, "spike_s": spike_s,
-                 "seed": seed, "realtime": realtime, "truth": Path(truth).name if truth else None, "max_frames": max_frames},
+        "args": args,
     }
+    sess = src.session
+    dur = float(np.ptp(np.asarray(sess.t, float))) if len(sess.t) > 1 else 0.0
+    input_fps = (len(sess.t) - 1) / dur if dur > 0 else None
+    res["metrics"] = {"timing": timing_metrics(st, tel, input_fps), "trajectory": None, "map_agreement": None,
+                      "limits": "DL3DV / phone sessions have no geometric ground truth: trajectory = keyframe poses vs the session's "
+                                "reference poses (DL3DV-provided / SfM), map = agreement with the one-call batch map, not accuracy"}
     if batch and st.gmap is not None:
         b = run_batch(st, caller)
         res["offline_comparison"] = compare(st, b, src.session, truth)
         res["realtime_loss"] = res["offline_comparison"]["loss"]
+        res["metrics"]["trajectory"] = {"reference_poses": res["offline_comparison"]["reference_poses"],
+                                        **res["offline_comparison"]["trajectory"]}
+        mp = cfg.map
+        res["metrics"]["map_agreement"] = map_agreement(st, b, mp.conf_min, mp.min_views)
+        bt = res["offline_comparison"].get("batch_timing_s") or {}
+        res["metrics"]["timing"]["batch_infer_s"] = bt.get("infer")
     if st.gmap is not None:
         ex = st.gmap.export()
         np.savez_compressed(out / "map_final.npz", points=ex["points"].astype(np.float32), colors=ex["colors"], conf=ex["conf"].astype(np.float32),
@@ -127,7 +175,8 @@ def parse_args(argv=None):
     ap.add_argument("--spike-s", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--realtime", action="store_true", help="sleep to release frames at wall-clock pace (default: virtual clock)")
-    ap.add_argument("--runner", default="worker", choices=("worker", "inproc"))
+    ap.add_argument("--runner", default="worker", choices=("worker", "resident", "inproc"),
+                    help="worker = new process per call (P0 path); resident = one server process, model loaded once; inproc = this process")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--no-batch", action="store_true", help="skip the offline (one-call) comparison")
     ap.add_argument("--max-frames", type=int)
@@ -135,17 +184,35 @@ def parse_args(argv=None):
     ap.add_argument("--max-points", type=int)
     ap.add_argument("--align", default="centres+depth", choices=("centres", "centres+depth"), help="window -> map Sim3 rule")
     ap.add_argument("--keep-outputs", action="store_true", help="keep each call's staging folder and method_out")
+    ap.add_argument("--warm-start", type=int, default=0, metavar="K", help="first map from K keyframes (2..N), window grows to N; 0 = off")
+    ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"), help="when processing falls behind: queue (wait) or drop stale")
+    ap.add_argument("--late-frame-s", type=float, default=1.0, help="drop: discard frames delayed more than this (s)")
+    ap.add_argument("--no-prewarm", action="store_true", help="resident: no warm-up inference before the stream")
+    ap.add_argument("--weights", help="alternative weights for the wrapper (e.g. facebook/map-anything-apache)")
+    ap.add_argument("--call-timeout", type=float, default=900.0, help="seconds per window call")
+    ap.add_argument("--load-timeout", type=float, default=1800.0, help="resident: seconds for start + model load (+ weight download)")
+    ap.add_argument("--syn-world", choices=("fixed", "per_call"), help="SYN-* methods: PW_SYN_WORLD (per_call = a different world per call)")
+    ap.add_argument("--label", help="free label stored in the result (GPU stage: run name)")
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> int:
     a = parse_args(argv)
+    if a.syn_world:
+        os.environ["PW_SYN_WORLD"] = a.syn_world
     r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
-            a.seed, a.realtime, a.runner, a.device, not a.no_batch, True, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align)["result"]
+            a.seed, a.realtime, a.runner, a.device, not a.no_batch, True, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
+            a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label)["result"]
     t = r["telemetry"]
     print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
     if t.get("n_updates"):
         print(f"[live] first map {t['first_map_s']['virtual']:.2f} s (virtual), latency median {t['latency_s']['median']:.2f} s")
+    if r.get("resident"):
+        rs = r["resident"]
+        print(f"[live] resident: load {rs.get('load_s')} s, warm-up {rs.get('warmup_s')} s, first infer {rs.get('first_call_infer_s')} s, "
+              f"later infer median {rs.get('later_infer_median_s')} s, restarts {rs.get('restarts')}")
+    if r["late"].get("policy") == "drop":
+        print(f"[live] late policy drop: {r['late']['n_frames_dropped_late']} frames, {r['late']['n_keyframes_dropped']} keyframes dropped")
     if r.get("realtime_loss"):
         print("[live] realtime loss: " + json.dumps({k: v for k, v in r["realtime_loss"].items() if k != "note"}))
     print(f"[live] -> {a.out / 'live_run.json'}")

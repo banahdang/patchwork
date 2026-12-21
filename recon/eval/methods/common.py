@@ -8,7 +8,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from contracts import conventions as cv
-from recon.eval.gaussians import points_to_gaussians
+from recon.eval.gaussians import Gaussians, points_to_gaussians
 from recon.eval.methods.base import MethodOutput, Prepped
 
 
@@ -271,6 +271,19 @@ def output_from_pointmaps(
     P = np.concatenate(pts)
     keep = np.concatenate(depth) > 0
     args = (P[keep], np.concatenate(cols)[keep], np.concatenate(depth)[keep], np.concatenate(focal)[keep], np.concatenate(dist)[keep])
+    if wrapper_output() == "frame_points":
+        # L-002 (live resident worker): per-frame points only, inside the timed postprocess; no point -> Gaussian rule and
+        # no diagnostics (both are per-call costs the live map does not use). Default "full" is unchanged.
+        fp_max = frame_points_max()
+        if fp_max <= 0:
+            raise ValueError("PW_WRAPPER_OUTPUT=frame_points needs PW_FRAME_POINTS_MAX > 0")
+        z3 = np.zeros((0, 3))
+        g = Gaussians(z3, z3.copy(), np.zeros((0, 4)), np.zeros(0), z3.copy())
+        ex = dict(extra or {})
+        ex["point_to_gaussian"] = {"skipped": "PW_WRAPPER_OUTPUT=frame_points (live)"}
+        out = MethodOutput([p.frame_id for p in prepped], c2w_gl, [p.to_full(k) for p, k in zip(prepped, k_model)], g, ex)
+        out.frame_points = frame_points(args, np.concatenate(fidx)[keep], [int(q.frame_id) for q in prepped], fp_max)
+        return out
     rule, alt = p2g_rules()
     g, info = points_to_gaussians(*args, rule=rule)
     ex = dict(extra or {})
@@ -312,6 +325,14 @@ def output_from_pointmaps(
 
     out.deferred.append(later)
     return out
+
+
+def wrapper_output() -> str:
+    """L-002: PW_WRAPPER_OUTPUT = full (default: Gaussians + diagnostics + optional frame points) | frame_points (live)."""
+    v = os.environ.get("PW_WRAPPER_OUTPUT", "full").strip() or "full"
+    if v not in ("full", "frame_points"):
+        raise ValueError(f"PW_WRAPPER_OUTPUT must be full or frame_points, got {v!r}")
+    return v
 
 
 def frame_points_max() -> int:

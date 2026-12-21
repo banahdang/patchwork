@@ -1,9 +1,16 @@
 """L0 live loop: source -> keyframes -> window call -> alignment -> map update (+ telemetry, snapshots).
 
-Window schedule (same as ``live.window.plan_windows``): the first call fires when N keyframes
-exist, then every S new keyframes on the last N; at the end of the stream one more call
-covers the keyframes not yet integrated. With fewer than N keyframes in total there is a
-single call at the end.
+Window schedule (late policy ``wait``, same as ``live.window.plan_windows``): the first call fires when N keyframes
+exist (warm start: ``first`` keyframes, the window then grows by S to N), then every S new keyframes on the last N;
+at the end of the stream one more call covers the keyframes not yet integrated. With fewer than N (``first``)
+keyframes in total there is a single call at the end.
+
+Late policy ``drop`` (L-002): the single processing lane of the virtual clock (``Telemetry.lane_free``) decides.
+A frame whose transport delay (arrival - capture) exceeds ``late_frame_s`` is discarded before keyframe selection.
+When S new keyframes are pending and the lane is free, the call runs on the anchor (last N-S integrated keyframes)
++ the newest S; if the lane was busy and more than S piled up, the older pending keyframes are dropped (never
+integrated) instead of queued. Because the lane time is the measured compute time, ``drop`` decisions depend on
+the machine's timing: a drop run is not bit-reproducible across machines (``wait`` is).
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ class LiveState:
     telemetry: Telemetry = field(default_factory=Telemetry)
     failures: int = 0
     frame_range: dict = field(default_factory=dict)  # frame_id -> median point range in global units (alignment scale cue)
+    late: dict = field(default_factory=dict)  # late policy counters (L-002)
 
 
 def scene_scale_of(res: WindowResult) -> float:
@@ -102,18 +110,35 @@ def snapshot(state: LiveState, update: int, cap: int = SNAPSHOT_POINTS) -> dict:
 def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS) -> LiveState:
     st = LiveState(settings)
     sel = KeyframeSelector(settings.keyframes)
-    N, S = settings.window.window, settings.window.stride
-    next_end, last_end = N, 0
+    ws = settings.window
+    N, S = ws.window, ws.stride
+    first = ws.warm_start or N
+    drop = ws.late_policy == "drop"
+    next_end, last_end = first, 0
     last_arrival = None
+    st.late = {"policy": ws.late_policy, "late_frame_s": ws.late_frame_s if drop else None, "n_frames_dropped_late": 0,
+               "n_keyframes_dropped": 0, "dropped_keyframe_ids": [], "n_deferred_triggers": 0}
 
-    def do_update(end: int, trigger: FramePacket) -> None:
+    def call_budget(n_frames: int) -> int:
+        fp = ws.frame_points_max
+        if ws.warm_start and n_frames < N:  # warm start: the same per-frame point budget as a full window
+            return int(np.ceil(fp / N)) * n_frames
+        return fp
+
+    def do_update(frames: list, trigger_arrival: float) -> None:
         nonlocal last_end
-        frames = st.keyframes[max(0, end - N): end]
         idx = len(st.windows)
-        res = caller.call(frames, idx)
+        fp0 = caller.frame_points_max
+        caller.frame_points_max = call_budget(len(frames))
+        try:
+            res = caller.call(frames, idx)
+        finally:
+            caller.frame_points_max = fp0
         stages = dict(res.timing)
         rec = {"index": idx, "frame_ids": [int(p.frame_id) for p in frames], "status": res.status, "points_source": res.points_source,
-               "timing_s": res.timing}
+               "timing_s": res.timing, "n_frames": len(frames)}
+        if res.info:
+            rec["worker"] = res.info
         if res.status == "OK":
             info = apply_window(st, res, frames, idx)
             stages.update(align=info.pop("align"), map=info.pop("map"))
@@ -121,29 +146,78 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         else:
             st.failures += 1
             rec["error"] = res.error
-        last_end = end
+        last_end = len(st.keyframes)
         gm = st.gmap
         npts = len(gm) if gm else 0
         cov = coverage_cells(gm.points(), st.cell) if gm and npts else 0
-        rec["telemetry"] = st.telemetry.update(idx, trigger.arrival, stages, npts, cov, gm.nbytes if gm else 0,
+        rec["telemetry"] = st.telemetry.update(idx, trigger_arrival, stages, npts, cov, gm.nbytes if gm else 0,
                                                {"map_peak_mib": (gm.peak_bytes if gm else 0) / 2 ** 20})
         st.windows.append(rec)
         if gm is not None and npts:
             st.snapshots.append(snapshot(st, idx, snapshot_cap))
 
+    def fire_wait(end: int, trigger: FramePacket) -> None:
+        do_update(st.keyframes[max(0, end - N): end], trigger.arrival)
+
+    def fire_drop(trigger_arrival: Optional[float] = None) -> None:
+        """drop policy: anchor = the last N-S integrated keyframes, new = the newest S pending ones; older pending
+        keyframes are dropped (never integrated). Before the first map: the newest ``first`` keyframes."""
+        nonlocal last_end
+        pend = st.keyframes[last_end:]
+        if last_end == 0:
+            keep_new = pend[-first:]
+        else:
+            keep_new = pend[-S:]
+        gone = pend[: len(pend) - len(keep_new)]
+        if gone:
+            st.late["n_keyframes_dropped"] += len(gone)
+            st.late["dropped_keyframe_ids"] += [int(p.frame_id) for p in gone]
+            st.keyframes = st.keyframes[:last_end] + keep_new
+        n = len(st.keyframes)
+        frames = keep_new if last_end == 0 else st.keyframes[max(0, n - N): n]
+        do_update(frames, keep_new[-1].arrival if trigger_arrival is None else trigger_arrival)
+
+    def lane_busy_at(t: float) -> bool:
+        return st.telemetry.lane_free > t + 1e-9
+
+    def pending() -> int:
+        return len(st.keyframes) - last_end
+
+    def need() -> int:
+        return first if last_end == 0 else S
+
     for p in source:
+        if drop and pending() >= need() and not lane_busy_at(p.arrival):
+            fire_drop()  # the lane freed up before this packet: process the newest keyframes that were waiting
         t = time.perf_counter()
+        if drop and p.arrival - p.t > ws.late_frame_s:
+            st.late["n_frames_dropped_late"] += 1
+            st.telemetry.packet(p.t, time.perf_counter() - t)
+            last_arrival = p.arrival
+            continue
         d = sel.decide(p)
         st.telemetry.packet(p.t, time.perf_counter() - t)
         last_arrival = p.arrival
         if d.keep:
             st.keyframes.append(p)
-            if len(st.keyframes) == next_end:
-                do_update(next_end, p)
-                next_end += S
+            if not drop:
+                if len(st.keyframes) == next_end:
+                    fire_wait(next_end, p)
+                    next_end += S
+            elif pending() >= need():
+                if lane_busy_at(p.arrival):
+                    st.late["n_deferred_triggers"] += 1
+                else:
+                    fire_drop()
     n = len(st.keyframes)
     if n and n > last_end and (n >= 2 or last_end == 0):
-        do_update(n, st.keyframes[-1] if last_arrival is None else _end_packet(st.keyframes[-1], last_arrival))
+        end_pkt = st.keyframes[-1] if last_arrival is None else _end_packet(st.keyframes[-1], last_arrival)
+        if not drop:
+            fire_wait(n, end_pkt)
+        elif last_end == 0 or pending() > S:
+            fire_drop(end_pkt.arrival)  # backlog at the end: the newest keyframes, the stale ones dropped
+        else:
+            do_update(st.keyframes[max(0, n - N):], end_pkt.arrival)
     st.keyframe_summary = sel.summary()
     st.stream_end = last_arrival if last_arrival is not None else 0.0
     return st

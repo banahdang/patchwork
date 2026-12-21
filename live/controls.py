@@ -52,6 +52,9 @@ class WindowSettings:
     window: int  # keyframes per call (N)
     stride: int  # new keyframes between calls (S)
     frame_points_max: int  # PW_FRAME_POINTS_MAX handed to the wrapper per call (= per-frame budget x window)
+    warm_start: int = 0  # L-002: first call at this many keyframes (2..window), then grow by stride to window; 0 = off
+    late_policy: str = "wait"  # L-002: wait (queue every window) | drop (skip stale frames / keyframes when behind)
+    late_frame_s: float = 1.0  # drop: a frame that arrives more than this after its capture time is discarded
 
 
 @dataclass(frozen=True)
@@ -77,7 +80,7 @@ PRESETS = {
 
 def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custom", window: int | None = None,
              stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
-             align: str = "centres+depth") -> Settings:
+             align: str = "centres+depth", warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0) -> Settings:
     s, d = _clip01(sensitivity), _clip01(degree)
     kf = KeyframeSettings(
         min_dt_s=lerp(0.75, 0.125, s),
@@ -101,7 +104,15 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
     )
     if mp.overflow not in ("coarsen", "evict_low_conf"):
         raise ValueError(f"overflow must be coarsen or evict_low_conf, got {overflow}")
-    ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n)
+    ws_ = int(warm_start or 0)
+    if ws_ and not 2 <= ws_ <= n:
+        raise ValueError(f"warm_start must be 0 (off) or 2..window (got {ws_}, window {n})")
+    if late_policy not in ("wait", "drop"):
+        raise ValueError(f"late_policy must be wait or drop, got {late_policy}")
+    if late_frame_s <= 0:
+        raise ValueError("late_frame_s must be > 0")
+    ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
+                        late_policy=late_policy, late_frame_s=float(late_frame_s))
     ph = {
         "input_long_side": {"value": int(round(lerp(252, 518, d) / 14)) * 14, "applied": False,
                             "note": "L0: wrappers resize internally to their fixed size; not passed yet"},

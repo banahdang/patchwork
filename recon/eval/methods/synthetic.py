@@ -8,11 +8,16 @@ rule, JSON/CSV and report run end to end without a GPU.
 * SYN-NOISY : poses 8 cm / 1.5 deg noise, 35 % of the Gaussians + 3 cm jitter + colour cast.
 * SYN-PTS   : per-view "depth" of visible scene points (1 % noise) -> point -> Gaussian rule.
 * SYN-MID / SYN-BAD : intermediate and poor levels (T-011 rehearsal spread).
+
+PW_SYN_WORLD = fixed (default: the same arbitrary world for every call with the same number of frames) | per_call
+(L-002: the world Sim3 is drawn from the input frame ids, so two calls on different frames get different worlds;
+the pose / depth noise stream is unchanged).
 """
 
 from __future__ import annotations
 
 import os
+import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +36,13 @@ LEVELS = {
     "SYN-MID": {"pos": 0.03, "rot": 0.6, "keep": 0.6, "jitter": 0.01, "cast": 0.02},
     "SYN-BAD": {"pos": 0.25, "rot": 4.0, "keep": 0.15, "jitter": 0.10, "cast": 0.12},
 }
+
+
+def world_mode() -> str:
+    v = os.environ.get("PW_SYN_WORLD", "fixed").strip() or "fixed"
+    if v not in ("fixed", "per_call"):
+        raise ValueError(f"PW_SYN_WORLD must be fixed or per_call, got {v!r}")
+    return v
 
 
 def spec_for(code: str) -> MethodSpec:
@@ -70,6 +82,10 @@ class SyntheticMethod(Method):
             # arbitrary world: x -> s R x + t
             S = Rotation.from_euler("zyx", rng.uniform(-60, 60, 3), degrees=True).as_matrix()
             s, t = float(rng.uniform(0.3, 3.0)), rng.uniform(-5, 5, 3)
+            if world_mode() == "per_call":  # L-002: a different arbitrary world per call (keyed by the input frame ids)
+                wr = np.random.default_rng([self.seed, sum(map(ord, self.code)), zlib.crc32(",".join(map(str, ids)).encode())])
+                S = Rotation.from_euler("zyx", wr.uniform(-60, 60, 3), degrees=True).as_matrix()
+                s, t = float(wr.uniform(0.3, 3.0)), wr.uniform(-5, 5, 3)
             if self.code == "SYN-PTS":
                 out = self._points(files, ids, T, k, rng, lv)
             else:

@@ -13,8 +13,12 @@ means (no per-frame attribution, ``points_source="gaussians"``).
 Timing per call keeps **model load** (``load_cold``) apart from **inference**
 (preprocess + infer + postprocess) and the remaining process overhead. The worker starts a
 new process per call, so every call pays the load. ``runner="inproc"`` loads the wrapper
-once in this process and reuses it (a preview of the resident-server design of the next
-card; same staging folder, same wrapper code).
+once in this process and reuses it (same staging folder, same wrapper code).
+``runner="resident"`` (L-002) starts ``python -m live.resident`` ONCE with the method environment's interpreter
+(``run_all.python_for_env``, e.g. ``PATCHWORK_PY_FF``), loads the model there once (before the stream: ``open()``),
+optionally warms it up on grey frames of the camera size, and sends every window as a request (``live.resident``).
+resident / inproc ask the wrapper for per-frame points only (``PW_WRAPPER_OUTPUT=frame_points``: no per-call
+point -> Gaussian rule or diagnostics); the points are the same arrays as the worker's ``frame_points.npz``.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ import numpy as np
 from live.source import FramePacket
 
 REPO = Path(__file__).resolve().parents[1]
+RUNNERS = ("worker", "resident", "inproc")
 
 
 @dataclass
@@ -49,13 +54,15 @@ class WindowResult:
     timing: dict = field(default_factory=dict)
     points_source: str = "frame_points"
     error: Optional[str] = None
+    info: dict = field(default_factory=dict)  # resident: gpu memory, call index, worker-side timing
 
 
 class WindowCaller:
     def __init__(self, method: str, work_dir: Path, truth: Optional[Path] = None, runner: str = "worker", device: str = "cpu",
-                 frame_points_max: int = 40_000, keep_outputs: bool = False, timeout_s: float = 900.0, weights: Optional[str] = None):
-        if runner not in ("worker", "inproc"):
-            raise ValueError("runner must be worker or inproc")
+                 frame_points_max: int = 40_000, keep_outputs: bool = False, timeout_s: float = 900.0, weights: Optional[str] = None,
+                 load_timeout_s: float = 1800.0):
+        if runner not in RUNNERS:
+            raise ValueError(f"runner must be one of {RUNNERS}")
         from recon.eval.methods import all_specs
 
         specs = all_specs()
@@ -66,6 +73,41 @@ class WindowCaller:
         self.frame_points_max, self.keep_outputs, self.timeout_s, self.weights = int(frame_points_max), keep_outputs, timeout_s, weights
         self._model = None
         self.n_calls = 0
+        self.load_timeout_s = load_timeout_s
+        self.resident = None  # live.resident.ResidentWorker
+        self.startup: dict = {}  # resident: spawn / import / load / warm-up seconds (before the stream)
+        self.restarts = 0
+
+    # ------------------------------------------------------------------ resident lifetime
+    def open(self, warmup_size: Optional[tuple] = None, warmup_n: int = 2) -> dict:
+        """resident: start the server and load the model before the stream (+ optional warm-up on grey frames of
+        ``warmup_size`` = (W, H)). Other runners: nothing. Returns the start-up record (also in ``self.startup``)."""
+        if self.runner != "resident":
+            return {}
+        from live.resident import ResidentWorker, WorkerError
+        from recon.eval.run_all import python_for_env
+
+        self.resident = ResidentWorker(self.method, self.device, python_for_env(self.spec.env), self.env(resident=True),
+                                       self.work_dir / "resident_worker.log", self.weights, self.truth, self.load_timeout_s)
+        rec = self.resident.start()
+        self.startup = {"python": rec["python"], "spawn_wall_s": rec["wall_s"], "import_s": rec["import_s"], "load_s": rec["load_s"],
+                        "versions": self.resident.ready.get("versions"), "env": self.resident.ready.get("env"),
+                        "warmup_s": None, "warmup_gpu_mem_peak_gib": None}
+        if warmup_size:
+            try:
+                r = self.resident.request({"op": "warmup", "size": list(warmup_size), "n": warmup_n,
+                                           "frame_points_max": self.frame_points_max}, self.timeout_s)
+            except WorkerError as exc:
+                r = {"ok": False, "error": str(exc)}
+            self.startup["warmup_s"] = r.get("warmup_s")
+            self.startup["warmup_gpu_mem_peak_gib"] = r.get("gpu_mem_peak_gib")
+            if not r.get("ok"):
+                self.startup["warmup_error"] = r.get("error")
+        return self.startup
+
+    def close(self) -> None:
+        if self.resident is not None:
+            self.resident.stop()
 
     # ------------------------------------------------------------------ staging (same shape as run_all.stage_inputs)
     def stage(self, frames: Sequence[FramePacket], index: int) -> Path:
@@ -84,9 +126,14 @@ class WindowCaller:
             raise RuntimeError("staging folder does not hold exactly the window frames")
         return inp
 
-    def env(self) -> dict:
-        return dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                    PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none")
+    def env(self, resident: bool = False) -> dict:
+        e = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+                 PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none")
+        if resident:
+            from live.resident import LIVE_ENV
+
+            e.update(LIVE_ENV, PYTHONUNBUFFERED="1")
+        return e
 
     # ------------------------------------------------------------------ call
     def call(self, frames: Sequence[FramePacket], index: int) -> WindowResult:
@@ -98,6 +145,8 @@ class WindowCaller:
             shutil.rmtree(out)
         if self.runner == "worker":
             res = self._call_worker(inp, out, index)
+        elif self.runner == "resident":
+            res = self._call_resident(inp, out, index)
         else:
             res = self._call_inproc(inp, out, index)
         res.timing["stage"] = t_stage
@@ -135,13 +184,38 @@ class WindowCaller:
                   "spz": float(ts.get("spz", 0.0))}
         return self._read_out(out, index, timing)
 
+    def _call_resident(self, inp: Path, out: Path, index: int) -> WindowResult:
+        from live.resident import WorkerError
+
+        timing = {"load": 0.0}
+        try:
+            if self.resident is None:
+                self.open()
+                timing["load"] = float(self.startup.get("spawn_wall_s") or 0.0)  # started lazily: the load is on this call
+            elif not self.resident.alive:  # died or timed out earlier: restart (the load is paid by this call)
+                self.restarts += 1
+                timing["load"] = float(self.resident.start()["wall_s"])
+            r = self.resident.request({"op": "run", "id": index, "input": str(inp), "out": str(out),
+                                       "frame_points_max": self.frame_points_max}, self.timeout_s)
+        except WorkerError as exc:
+            return self._failed(index, exc.status, exc.message)
+        if not r.get("ok"):
+            return self._failed(index, r.get("status", "CRASH"), r.get("error"))
+        wt = r.get("timing", {})
+        timing.update(preprocess=float(wt.get("preprocess", 0.0)), infer=float(wt.get("infer", 0.0)),
+                      postprocess=float(wt.get("postprocess", 0.0)) + float(wt.get("finalize", 0.0)))
+        res = self._read_out(out, index, timing)
+        res.info = {"gpu_mem_peak_gib": r.get("gpu_mem_peak_gib"), "call_index": r.get("call_index"), "worker_timing_s": wt,
+                    "pid": self.resident.hello.get("pid")}
+        return res
+
     def _call_inproc(self, inp: Path, out: Path, index: int) -> WindowResult:
         from recon.eval.methods import make
         from recon.eval.metrics.resources import StageTimer
 
         timing = {"load": 0.0}
-        old = {k: os.environ.get(k) for k in ("PW_FRAME_POINTS_MAX", "PW_P2G_ALT")}
-        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none")
+        old = {k: os.environ.get(k) for k in ("PW_FRAME_POINTS_MAX", "PW_P2G_ALT", "PW_WRAPPER_OUTPUT")}
+        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", PW_WRAPPER_OUTPUT="frame_points")
         try:
             if self._model is None:
                 t = time.perf_counter()
@@ -173,6 +247,11 @@ class WindowCaller:
         c2w = {i: np.asarray(T, float) for i, T in zip(ids, z["c2w"])}
         K = {i: dict(zip(("fx", "fy", "cx", "cy"), map(float, k))) for i, k in zip(ids, z["K"])}
         fp = out / "frame_points.npz"
+        gp = out / "gaussian_points.npz"  # resident server, Gaussian-only wrappers
+        if gp.is_file() and not fp.is_file():
+            g = np.load(gp)
+            return WindowResult(index, ids, c2w, K, g["points"].astype(np.float64), g["colors"].astype(np.uint8),
+                                np.full(len(g["points"]), -1, np.int64), "OK", timing, "gaussians")
         if fp.is_file():
             f = np.load(fp)
             return WindowResult(index, ids, c2w, K, f["points"].astype(np.float64), f["colors"].astype(np.uint8),
@@ -198,11 +277,15 @@ class WindowCaller:
         return WindowResult(index, ids, c2w, K, g.means.astype(np.float64), col, np.full(len(g), -1, np.int64), "OK", timing, "gaussians")
 
 
-def plan_windows(n_keyframes: int, window: int, stride: int) -> list[tuple[int, int]]:
-    """[start, end) index ranges of the keyframe list that a live run calls, in order (used for the batch comparison too)."""
-    out, end = [], min(window, n_keyframes)
+def plan_windows(n_keyframes: int, window: int, stride: int, first: Optional[int] = None) -> list[tuple[int, int]]:
+    """[start, end) index ranges of the keyframe list that a live run calls, in order (late policy ``wait``).
+
+    ``first`` (L-002 warm start): the first call fires at ``first`` keyframes (2..window) instead of ``window``; the window
+    then grows by ``stride`` per call until it reaches ``window`` keyframes and slides from there."""
+    out = []
     if n_keyframes == 0:
         return out
+    end = min(first if first else window, n_keyframes)
     out.append((max(0, end - window), end))
     while end < n_keyframes:
         end = min(end + stride, n_keyframes)
