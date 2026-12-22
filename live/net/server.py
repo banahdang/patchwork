@@ -44,6 +44,7 @@ HEADERS = ("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferr
            "Permissions-Policy: camera=(self), geolocation=(self), xr-spatial-tracking=(self)\r\n"
            "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; "
            "connect-src 'self' ws: wss:\r\n")
+MAX_CLOCK_SAMPLES = 5000  # of a session (the page sends one every 2 s)
 
 
 @dataclass
@@ -71,6 +72,7 @@ class ServerConfig:
     # limits (L-007, QA L-006 M1 / L6). 0 = off for the session limits
     max_connections: int = 64  # open TCP connections
     max_pending: int = 16  # WebSockets that have not said a valid hello yet
+    max_pending_client: int = 4  # of these, from one address (QA L-007 L3)
     hello_timeout_s: float = 10.0
     max_hello_bytes: int = 16 * 1024
     max_message_bytes: int = 2 * 2 ** 20  # after the hello: one frame
@@ -261,7 +263,7 @@ class LiveSession:
             samples = m.get("samples") or []
             if not isinstance(samples, list):
                 raise P.ProtocolError("clock.samples: not a list")
-            for s in samples[:64]:
+            for s in samples[: min(64, MAX_CLOCK_SAMPLES - len(self.clock.samples))]:
                 self.clock.add(*P._nums(s, 4, "clock.samples"))
         elif k == "shown":
             if self.log.shown(int(P.num(m, "map_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
@@ -422,6 +424,7 @@ class LiveServer:
         self.port = 0
         self._conns: set = set()
         self._n_tcp = self._n_pending = 0
+        self._pending: dict = {}  # address -> connections without a valid hello
         self.guard = AuthGuard(cfg.auth_fails)
         self.instance = secrets.token_hex(4)  # /healthz: is this public address really this server?
         self.finals: dict = {}  # resume key -> final message of a finished session
@@ -508,7 +511,7 @@ class LiveServer:
 
     async def _serve_client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         try:
-            head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 15)).decode("latin-1").split("\r\n")
+            head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), self.cfg.hello_timeout_s)).decode("latin-1").split("\r\n")
             parts = head[0].split(" ")
             hdr = parse_headers(head[1:])
             path = parts[1].split("?")[0] if len(parts) == 3 else ""
@@ -550,7 +553,7 @@ class LiveServer:
 
     async def _hello(self, ws: WebSocket, who: str) -> Optional[dict]:
         """First message -> hello with the right key, or None (refused). Everything before this point is small and short."""
-        if self._n_pending >= self.cfg.max_pending:
+        if self._n_pending >= self.cfg.max_pending or self._pending.get(who, 0) >= self.cfg.max_pending_client:
             self.counts["refused_pending"] += 1
             await self._refuse(ws, "too_many", "접속이 너무 많습니다", 5)
             return None
@@ -559,10 +562,14 @@ class LiveServer:
             await self._refuse(ws, "too_many", "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 받은 주소를 그대로 다시 여세요")
             return None
         self._n_pending += 1
+        self._pending[who] = self._pending.get(who, 0) + 1
         try:
             first = await asyncio.wait_for(ws.recv(), self.cfg.hello_timeout_s)
         finally:
             self._n_pending -= 1
+            self._pending[who] -= 1
+            if not self._pending[who]:
+                del self._pending[who]
         why = None
         try:
             hello = P.parse_text(first if isinstance(first, str) else "")
@@ -624,6 +631,7 @@ class LiveServer:
                 except Exception as exc:  # noqa: BLE001 - one bad message never ends a session (QA L-006 L1)
                     if not isinstance(exc, P.ProtocolError):
                         traceback.print_exc()
+                        exc = type(exc).__name__  # its text may repeat what the phone sent
                     exc = P.plain(str(exc))
                     sess.events.append({"t": t, "event": "protocol_error", "error": str(exc)[:200]})
                     if len(sess.events) > 1000:

@@ -3,16 +3,17 @@
     python3 -m live.net.serve --mode cpu --run <folder> --tag serve-x --public local --minutes 0       # try it here
     (on the machine: tools/open_data/hf_job_entry.sh with STAGE=serve)
 
-Order: model -> server with a random key -> cloudflared quick tunnel -> ``PHONE_URL=`` -> self check through the public
-address -> phones -> end (``--minutes`` or SIGTERM). Lines for whoever reads the job log start with a fixed word:
+Order: model -> server with a random key -> cloudflared quick tunnel -> self check through the public address -> ``PHONE_URL=``
+-> phones -> end (``--minutes`` or SIGTERM). Lines for whoever reads the job log start with a fixed word:
 
-    PHONE_URL=https://....trycloudflare.com/#t=<key>     printed again whenever it changes, and once a minute while nobody films
+    TUNNEL_URL=https://....trycloudflare.com             the address without the key, before anything is checked
+    PHONE_URL=https://....trycloudflare.com/#t=<key>     only after SELFCHECK=ok; again whenever it changes, and once a minute while nobody films
     SELFCHECK=ok ... | SELFCHECK=fail(<stage>: <reason>)
     SESSION <n>: frames=... e2e_newest_median=... uplink=... server=... downlink=...
     TUNNEL= | MODEL= | UPLOAD= | SERVER_END=             what happened, with the reason when something failed
 
 Photos: received frames exist only in ``<run>/live`` on this machine's own disk and are deleted as soon as their session's
-numbers are written. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
+numbers are written, before the upload. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
 (``tools/open_data/serve_upload.py``, a separate process) checks that again and refuses otherwise.
 """
 
@@ -47,6 +48,8 @@ from live.run import _clean
 
 REPO = Path(__file__).resolve().parents[2]
 URL_RE = re.compile(r"https://(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com")  # api. = the service in cloudflared's error lines
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
 EXIT = {"ok": 0, "model": 5, "tunnel": 3, "selfcheck": 4, "time": 6}
 MIN_LEFT_S = 60.0  # no new session when less than this is left
 
@@ -61,7 +64,7 @@ class Log:
     def __call__(self, text: str) -> None:
         print(text, flush=True)
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%H:%M:%SZ ", time.gmtime()) + text.replace(self.secret, "<key>") + "\n")
+            f.write(time.strftime("%H:%M:%SZ ", time.gmtime()) + CONTROL.sub("", text.replace(self.secret, "<key>")) + "\n")
 
 
 # ====================================================================== public address
@@ -234,10 +237,19 @@ def session_line(name: str, res: dict) -> str:
             f"phone={re.sub(r'[^A-Za-z0-9 _.()-]', '', str(dev.get('model')))[:30].strip().replace(' ', '_')} ended_by={res['stopped_by']} error={str(res.get('error'))[:200]}")
 
 
+def short_text(o, n: int = 400):
+    """The same JSON value with every text cut: no field of the numbers is long enough to carry a picture."""
+    if isinstance(o, str):
+        return CONTROL.sub(" ", o)[:n]
+    if isinstance(o, dict):
+        return {str(k)[:80]: short_text(v, n) for k, v in o.items()}
+    return [short_text(x, n) for x in o] if isinstance(o, (list, tuple)) else o
+
+
 def write_public(dst: Path, sess: LiveSession, res: dict) -> None:
     """One session's numbers and point map -> the upload folder. No photo, no path of one, no GPS."""
     dst.mkdir(parents=True, exist_ok=True)
-    out = {k: v for k, v in res.items() if k != "session_dir"}
+    out = short_text({k: v for k, v in res.items() if k != "session_dir"})
     out["newest_frame"] = newest_numbers(res.get("latency") or {})
     (dst / "latency.json").write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
     net = Path(res["session_dir"]) / "net"
@@ -284,6 +296,7 @@ class Serve:
         self.tunnel = None
         self.url = self.addr = None
         self.checked = False
+        self.told = False  # the current address is known to work: PHONE_URL= may be printed
         self.n = 0
         self.lines: list = []
         self.checks: list = []
@@ -336,8 +349,8 @@ class Serve:
         self.stop.set()
 
     def _photos(self) -> int:
-        d = self.run_dir / "live"
-        return sum(1 for p in d.rglob("*.jpg")) if d.is_dir() else 0
+        """Pictures anywhere in the run folder, counted on the disk (QA L-007 L2)."""
+        return sum(p.suffix.lower() in PICTURES for p in self.run_dir.rglob("*"))
 
     # ------------------------------------------------------------------
     async def _serve(self) -> str:
@@ -367,7 +380,7 @@ class Serve:
                 self.log(f"TUNNEL=fail({exc})")
                 self.log("SELFCHECK=fail(tunnel: no public address)")
                 return "tunnel"
-            self.log(f"PHONE_URL={self.phone_url}")
+            self.log(f"TUNNEL_URL={self.url} (no key yet: not for the phone)")
             why = await self._selfcheck(syn["frames"][: a.check_frames])
             if why is None:
                 break
@@ -381,8 +394,9 @@ class Serve:
             if self.tunnel.__class__ is Tunnel:
                 self.tunnel.protocols = self.tunnel.protocols[::-1]
         await asyncio.wait_for(self.srv.results.join(), 60)  # the check's own numbers are written before phones are counted
-        self.checked = True
+        self.checked = self.told = True
         if a.minutes:
+            self.log(f"PHONE_URL={self.phone_url}")
             await self._upload()
         self.end = time.time() + a.minutes * 60
         if a.hard_end:
@@ -492,6 +506,9 @@ class Serve:
                 try:
                     await fetch_health(self.url, self.addr)
                     bad = 0
+                    if not self.told:
+                        self.told = True
+                        self.log(f"PHONE_URL={self.phone_url}")
                 except Exception as exc:  # noqa: BLE001
                     bad += 1
                     self.log(f"TUNNEL=no answer through the public address ({bad}/3: {type(exc).__name__}: {str(exc)[:120]})")
@@ -503,16 +520,19 @@ class Serve:
                 except TunnelError as exc:
                     self.log(f"TUNNEL=fail({exc})")
                     raise RuntimeError("the tunnel could not be restarted") from None
-                self.log(f"PHONE_URL={self.phone_url}")
+                self.log(f"TUNNEL_URL={self.url} (no key yet: not for the phone)")
                 why = await self._reach()
                 self.log("TUNNEL=new address " + ("answers" if why is None else f"does not answer: {why}"))
+                self.told = why is None
+                if self.told:
+                    self.log(f"PHONE_URL={self.phone_url}")
                 bad, last_note, last_probe = 0, time.monotonic(), time.monotonic()
             elif s is None and now - last_note > 60:
                 last_note = now
-                self.log(f"WAITING: {self.left() / 60:.0f} min left, sessions={self.n}, refused={json.dumps(self.srv.counts)} PHONE_URL={self.phone_url}")
+                self.log(f"WAITING: {self.left() / 60:.0f} min left, sessions={self.n}, refused={json.dumps(self.srv.counts)}" + (f" PHONE_URL={self.phone_url}" if self.told else ""))
 
     async def _sessions(self) -> None:
-        """Numbers of every finished session -> upload folder; its photos are deleted."""
+        """Numbers of every finished session -> upload folder; its photos are deleted, then the upload (QA L-007 L1)."""
         while True:
             sess, res = await self.srv.results.get()
             try:
@@ -522,7 +542,18 @@ class Serve:
                 self.log(f"SESSION: writing the numbers failed ({type(exc).__name__}: {exc})")
             finally:
                 shutil.rmtree(sess.rec.dir, ignore_errors=True)  # the photos
+                if self.srv.session is None:  # the next session clears these two itself
+                    for d in ("t2seg", "_stage"):
+                        shutil.rmtree(self.run_dir / "live" / "_work" / d, ignore_errors=True)
                 sess.state = sess.snap = None
+                if sess.rec.dir.exists():
+                    self.log(f"PHOTOS=not deleted yet ({sess.rec.dir.name}): tried again at the end")
+            try:
+                if self.checked:
+                    await self._upload()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"UPLOAD=fail({type(exc).__name__}: {str(exc)[:200]})")
+            finally:
                 self.srv.results.task_done()
 
     async def _one(self, sess, res: dict) -> None:
@@ -540,16 +571,14 @@ class Serve:
         if self.checked:
             self.lines.append({"n": self.n, "session_id": res["session_id"], **newest_numbers(res.get("latency") or {}), "frames": res["source"]["released"], "error": res.get("error")})
         await asyncio.get_running_loop().run_in_executor(None, write_public, dst, sess, res)
-        if self.checked:
-            await self._upload()
 
     # ------------------------------------------------------------------ upload, end
     def _status(self, state: str) -> None:
         self.public.mkdir(parents=True, exist_ok=True)
-        (self.public / "serve_status.json").write_text(json.dumps(_clean({
+        (self.public / "serve_status.json").write_text(json.dumps(short_text(_clean({
             "schema": "live-serve/0.1", "tag": self.a.tag, "mode": self.a.mode, "method": self.a.method, "state": state, "why_end": self.why_end, "public": self.a.public,
             "seconds": time.time() - self.t0, "sessions": self.lines, "selfcheck": self.checks, "refused": self.srv.counts if self.srv else None,
-            "photos": "not in this folder; deleted on the server after each session"}), indent=1, ensure_ascii=False), encoding="utf-8")
+            "photos": "not in this folder; deleted on the server after each session"})), indent=1, ensure_ascii=False), encoding="utf-8")
 
     async def _upload(self, state: str = "running") -> None:
         async with self.upload_lock:

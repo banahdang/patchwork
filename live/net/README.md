@@ -65,12 +65,15 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 
 | 줄 | 뜻 |
 |---|---|
-| `PHONE_URL=` | 폰에서 열 주소. 터널이 죽으면 새 주소가 다시 나온다 |
+| `TUNNEL_URL=` | 터널 주소(열쇠 없음). 아직 점검 전 |
+| `PHONE_URL=` | 폰에서 열 주소(열쇠 포함). `SELFCHECK=ok` 뒤에만 나온다. 터널이 죽으면 새 주소가 다시 나온다 |
 | `SELFCHECK=ok` / `fail(단계: 이유)` | 작업 안에서 가짜 폰이 공개 주소(wss)로 짧은 세션을 끝까지 돌린 결과 |
 | `SESSION n:` | 끝난 세션의 요약 |
 | `MODEL=` `TUNNEL=` `CLOUDFLARED=` `UPLOAD=` `SERVER_END=` `SERVE=` | 단계별 상태와 실패 이유 |
 
-- 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 허용 목록으로 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
+- 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후, 올리기 전에 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 이름, 크기, 내용(그림 서명, base64, 배열의 형과 길이)을 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 사진을 숫자나 점 구름으로 바꿔 적은 것까지는 가려내지 못한다. `OUT_REPO`는 미리 만든 비공개 데이터셋이어야 하고, 없으면 만들지 않고 멈춘다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
+- 작업 명령은 `exec bash .../hf_job_entry.sh`로 끝낸다. 그래야 종료 신호가 이 스크립트에 닿아 사진을 지우고 끝난다.
+- `SPENT_USD + JOB_TIMEOUT_MIN/60 × PRICE_PER_H`가 `BUDGET_CAP_USD`를 넘으면 시작하지 않는다(종료 코드 3).
 - 점 지도에는 색이 있다. 찍은 장소의 모양은 점 지도에서도 알아볼 수 있다.
 - `SERVE_T2=1`은 프레임을 기다리는 틈에 구간 정제(L-005)를 한 조각씩 돌린다. CPU 스텁으로만 확인했고, 결과 화면은 폰에 보내지 않고 시간만 기록한다.
 - 이 컴퓨터에서 터널 없이 전체를 돌려 보기: `python3 -m live.net.serve --mode cpu --run /tmp/pw_serve --tag serve-test --public local --minutes 10`
@@ -80,7 +83,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | 항목 | 기본값 |
 |---|---|
 | 접속 열쇠 | 첫 메시지에서 확인. 틀리면 바로 끊는다. 같은 주소에서 1분에 10번 틀리면 1분 동안 읽지 않고 거절 |
-| 동시 연결 / 인사 전 대기 | 64 / 16개, 인사는 10초 안에 |
+| 동시 연결 / 인사 전 대기 | 64 / 16개(한 주소에서 4개), 인사는 10초 안에 |
 | 메시지 크기 | 인사 전 16 KB, 그 뒤 2 MB. 조각 1,024개 |
 | 세션 | 5분, 1,500장, 400 MB, 디스크 여유 1 GB. 사진이 1분 동안 안 오면 끝냄. 넘으면 받은 데까지로 정상 종료 |
 | 잘못된 입력 | 깨진 JPEG(`bad_image`), 터무니없는 시각(`bad_time`), 잘못된 메시지는 그것만 버리고 기록 |

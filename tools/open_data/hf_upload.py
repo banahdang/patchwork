@@ -77,10 +77,29 @@ def stage(run: Path, out: Path, spz_max_mb: float = 30.0, max_file_mb: float = 2
     return info
 
 
-def upload(folder: Path, repo: str, tag: str, token=None) -> str:
+def require_private(repo: str, token=None) -> None:
+    """The repo must exist and be private; it is never created here (L-007: a repo of its own, deleted as a whole after the test)."""
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    try:
+        info = HfApi(token=token).repo_info(repo, repo_type="dataset")
+    except RepositoryNotFoundError:
+        raise SystemExit(f"refused: dataset repo {repo} does not exist or HF_TOKEN cannot see it; it is not created here: "
+                         "create it as a PRIVATE dataset first, or correct OUT_REPO") from None
+    if getattr(info, "private", None) is not True:
+        raise SystemExit(f"refused: {repo} is not a private dataset repo")
+
+
+def upload(folder: Path, repo: str, tag: str, token=None, create: bool = True) -> str:
+    """``create=False``: only into an existing private repo (:func:`require_private`)."""
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
+    if not create:
+        require_private(repo, token)
+        c = api.upload_folder(folder_path=str(folder), repo_id=repo, repo_type="dataset", path_in_repo=f"runs/{tag}", commit_message=tag)
+        return str(getattr(c, "commit_url", c))
     try:
         info = api.repo_info(repo, repo_type="dataset")
         if not getattr(info, "private", True):

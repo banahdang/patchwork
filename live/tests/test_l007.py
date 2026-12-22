@@ -24,7 +24,7 @@ import pytest
 from live.net import protocol as P
 from live.net.fake_phone import FakePhone, session_frames, split_url
 from live.net.replay import replay
-from live.net.serve import URL_RE, Tunnel, TunnelError, fetch_health
+from live.net.serve import URL_RE, Tunnel, TunnelError, fetch_health, write_public
 from live.net.server import AuthGuard, LiveServer, ServerConfig
 from live.net.ws import WsClosed, connect
 
@@ -317,7 +317,8 @@ s_bootstrap() { echo "bootstrap ${BOOT_ARGS[*]} envs=$PW_BOOT_ENVS" >> "$PW_HOME
 '''
 
 
-def entry(tmp: Path, env: dict, stubs=STUBS) -> subprocess.Popen:
+def entry(tmp: Path, env: dict, stubs=STUBS, wrap: str = "") -> subprocess.Popen:
+    """``wrap``: the shell line of the job's command, with {} for the entry script."""
     home = tmp / "home"
     home.mkdir(parents=True, exist_ok=True)
     (home / "patchwork").symlink_to(REPO)
@@ -326,7 +327,7 @@ def entry(tmp: Path, env: dict, stubs=STUBS) -> subprocess.Popen:
     if stubs:
         (tmp / "stubs.sh").write_text(stubs)
         e["PW_TEST_STUBS"] = str(tmp / "stubs.sh")
-    return subprocess.Popen(["bash", str(ENTRY)], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.Popen(["/bin/bash", "-c", wrap.format(ENTRY)] if wrap else ["bash", str(ENTRY)], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 class Output:
@@ -354,6 +355,8 @@ def test_serve_stage_end_to_end_without_photos(synth, tmp_path, mode):
     o = Output(p)
     try:
         o.wait(r"^SELFCHECK=ok frames=24 ")
+        i = next(k for k, x in enumerate(o.lines) if x.startswith("SELFCHECK=ok"))  # the key is told only after the check (L4)
+        assert not any("#t=" in x for x in o.lines[:i]) and any(x.startswith("TUNNEL_URL=http://127.0.0.1:") for x in o.lines[:i])
         url = o.wait(r"^READY: ").split("PHONE_URL=")[1]
         assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#t=[\w-]{16}", url)
         host, port, _, key = split_url(url)
@@ -394,6 +397,178 @@ def test_serve_stage_end_to_end_without_photos(synth, tmp_path, mode):
     if mode == "gpu":
         assert "--no-weights envs=ff" in (tmp_path / "home" / "calls.txt").read_text()
     o.wait(r"done: ok", 5)
+
+
+def test_what_a_phone_writes_about_itself_is_reduced_to_known_fields(synth, tmp_path):
+    """QA L-007 M1: free values of the hello reached latency.json."""
+    blob = "/9j/4AAQSkZJRgABAQ" * 60
+
+    class Odd(FakePhone):
+        def hello(self):
+            h = super().hello()
+            if "capture" in h:
+                h["capture"].update(thumb=blob, reference_space=blob, quality=blob, long_side=[blob], fps=2)
+                h["device"].update(ua="Mozilla/5.0 " + blob, model="SM-S911B \u0000\u00ff\ud55c" + blob, id=blob, platform=blob, extra={"a": blob})
+                h["clock"]["note"], h["note"] = blob, blob
+            return h
+
+    async def go(srv, port):
+        ph = Odd("127.0.0.1", port, token="k", realtime=False)
+        t = asyncio.create_task(ph.run(session_frames(synth["session"], 8)))
+        await asyncio.wait_for(ph.up.wait(), 5)
+        for m in ({"type": "ping", "t0": blob}, {"type": "stop", "last_seq": blob}, {"type": blob}, {"type": "clock", "samples": [[blob, 1, 2, 3]]}):
+            await ph.ws.send(P.dumps(m))
+        await ph.ws.send(P.pack({"type": blob}, b"x"))
+        await ph.ws.send(P.pack({"type": "frame", "seq": blob}, b"\xff\xd8\xff"))
+        assert (await t)["final"]["n_frames"] == 8
+        while srv.results.empty():
+            await asyncio.sleep(0.01)
+        return srv.results.get_nowait()
+
+    sess, res = with_server(synth, tmp_path, go)
+    assert set(res["device"]) == {"id", "model", "platform", "ua"} and set(res["capture"]) == {"mode", "fps", "long_side", "quality", "reference_space"}
+    assert res["capture"]["fps"] == 2 and res["capture"]["quality"] is res["capture"]["reference_space"] is res["device"]["platform"] is None
+    assert res["device"]["model"].startswith("SM-S911B") and len(res["device"]["model"]) <= 40 and len(res["device"]["ua"]) <= 200
+    write_public(tmp_path / "public" / "session_01", sess, res)
+    for p in (tmp_path / "public" / "session_01").iterdir():
+        if p.suffix != ".npz":  # nowhere more than the start of a name
+            assert blob[:220] not in p.read_text(encoding="utf-8"), p.name
+    assert not any("/9j/" in str(e) for e in res["events"]) and len(res["events"]) >= 5
+    long = write_public.__globals__["short_text"]({"error": "x" * 9000, "a": [("y" * 900, 1.5, None, True)]})
+    assert len(long["error"]) == 400 and len(long["a"][0][0]) == 400 and long["a"][0][1:] == [1.5, None, True]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_signal_to_the_outer_shell_of_the_job_command(synth, tmp_path, sig):
+    """QA L-007 M3: the command of the job JSON (bash -c '...; ... && exec bash entry'); the platform knows only this process."""
+    p = entry(tmp_path, {"SERVE_PUBLIC": "local", "SERVE_MINUTES": "5"}, wrap="set -e; true; mkdir -p /tmp && true && exec bash {}")
+    o = Output(p)
+    run = tmp_path / "home" / "run"
+    try:
+        host, port, _, key = split_url(o.wait(r"^READY: ").split("PHONE_URL=")[1])
+
+        def film():
+            try:
+                asyncio.run(FakePhone(host, port, token=key).run(session_frames(synth["session"])))
+            except (ConnectionError, OSError):
+                pass
+
+        threading.Thread(target=film, daemon=True).start()
+        time.sleep(4)
+        assert len(list((run / "live" / "zz-misc").rglob("*.jpg"))) >= 5  # photos are there while it films
+        p.send_signal(sig)
+        assert p.wait(60) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+    o.wait(r"signal: ending", 5), o.wait(r"^SERVE=ended\(ok, signal SIGTERM\) sessions=1 photos_left_on_disk=0", 5), o.wait(r"done: ok", 5)
+    assert not (run / "live").exists() and not list(run.rglob("*.jpg"))
+    assert (run / "public" / "session_01" / "latency.json").is_file()
+    assert subprocess.run(["pgrep", "-f", f"live.net.serve.*{run}"], capture_output=True).returncode == 1  # no server left behind
+
+
+def test_photos_are_gone_before_the_upload(tmp_path, monkeypatch):
+    """QA L-007 L1: numbers, then delete, then the (slow) upload; also when writing the numbers fails."""
+    from types import SimpleNamespace
+
+    from live.net import serve
+
+    async def go():
+        s = serve.Serve(serve.parse_args(["--mode", "cpu", "--run", str(tmp_path / "run"), "--tag", "serve-t"]))
+        s.checked, seen = True, []
+        s.srv = SimpleNamespace(results=asyncio.Queue(), session=None)
+        left = lambda: sorted(p.name for p in s.run_dir.rglob("*.jpg"))  # noqa: E731
+
+        async def one(sess, res):
+            seen.append(("numbers", left()))
+            if res == "bad":
+                raise RuntimeError("no numbers")
+
+        async def upload(state="running"):
+            seen.append(("upload", left()))
+
+        s._one, s._upload = one, upload
+        t = asyncio.create_task(s._sessions())
+        for res in ("ok", "bad"):
+            d = s.run_dir / "live" / "zz-misc" / res
+            for q in (d / "rgb" / "1.jpg", s.run_dir / "live" / "_work" / "t2seg" / "2.jpg"):
+                q.parent.mkdir(parents=True)
+                q.write_bytes(b"x")
+            s.srv.results.put_nowait((SimpleNamespace(rec=SimpleNamespace(dir=d), state=1, snap=1), res))
+            await asyncio.wait_for(s.srv.results.join(), 5)
+        t.cancel()
+        assert seen == [("numbers", ["1.jpg", "2.jpg"]), ("upload", [])] * 2 and s._photos() == 0
+
+    asyncio.run(go())
+
+
+def test_photos_are_deleted_when_the_server_itself_is_killed(synth, tmp_path):
+    p = entry(tmp_path, {"SERVE_PUBLIC": "local", "SERVE_MINUTES": "5"})
+    o = Output(p)
+    live = tmp_path / "home" / "run" / "live"
+    try:
+        host, port, _, key = split_url(o.wait(r"^READY: ").split("PHONE_URL=")[1])
+
+        def film():
+            try:
+                asyncio.run(FakePhone(host, port, token=key).run(session_frames(synth["session"])))
+            except Exception:  # noqa: BLE001 - its server is killed
+                pass
+
+        threading.Thread(target=film, daemon=True).start()
+        end = time.monotonic() + 20
+        while not list((live / "zz-misc").rglob("*.jpg")) and time.monotonic() < end:
+            time.sleep(0.05)
+        subprocess.run(["pkill", "-9", "-f", f"live.net.serve.*{tmp_path}"], check=True)
+        assert p.wait(60) == 1
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert not live.exists() and not any("PHOTOS=NOT" in x for x in o.lines)
+
+
+def test_a_wrong_repo_stops_before_the_installation(tmp_path):
+    hub = tmp_path / "fake" / "huggingface_hub"
+    hub.mkdir(parents=True)
+    (hub / "__init__.py").write_text("from . import errors\nclass HfApi:\n    def __init__(self, token=None): pass\n"
+                                     "    def repo_info(self, *a, **k): raise errors.RepositoryNotFoundError()\n")
+    (hub / "errors.py").write_text("class RepositoryNotFoundError(Exception): pass\n")
+    p = entry(tmp_path, {"SERVE_MODE": "gpu", "PYTHONPATH": str(tmp_path / "fake")}, stubs=STUBS + "NO_UPLOAD=0; OUT_REPO=a/not-there\n")
+    o = Output(p)
+    assert p.wait(60) == 1
+    o.wait(r"OUT_REPO=fail\(refused: dataset repo a/not-there does not exist", 5), o.wait(r"^SERVE=fail\(step base\)", 5)
+    assert not (tmp_path / "home" / "calls.txt").exists()
+
+
+@pytest.mark.parametrize("env,ok", [
+    ({"SERVE_MODE": "gpu", "SPENT_USD": "29.5", "SERVE_MINUTES": "600", "JOB_TIMEOUT_MIN": "700"}, False),  # the QA's case
+    ({"SERVE_MODE": "gpu", "SPENT_USD": "28.3"}, False), ({"SERVE_MODE": "gpu", "SPENT_USD": "28.2"}, True),  # 60 min x 1.80
+    ({"SPENT_USD": "29.98"}, True), ({"SPENT_USD": "29.995"}, False)])  # cpu 0.01
+def test_a_job_that_could_pass_the_cap_is_not_started(tmp_path, env, ok):
+    p = entry(tmp_path, {"STAGE": "dry", "DRY_SERVE": "1", "BUDGET_CAP_USD": "30", **env}, stubs=None)
+    out, _ = p.communicate(timeout=30)
+    steps = (tmp_path / "home" / "run" / "timings.csv").read_text().splitlines()[1:]
+    assert (p.returncode, bool(steps), "STOP: SPENT_USD=" in out) == ((0, True, False) if ok else (3, False, True)), out
+
+
+def test_over_the_cap_nothing_runs(tmp_path):
+    o = Output(p := entry(tmp_path, {"SERVE_MODE": "gpu", "SPENT_USD": "29"}))
+    assert p.wait(30) == 3
+    o.wait(r"done: stopped:budget_before_serve", 5)
+    assert not (tmp_path / "home" / "calls.txt").exists() and not any("start env" in x for x in o.lines)
+
+
+def test_one_address_cannot_take_all_waiting_places(synth, tmp_path):
+    async def go(srv, port):
+        idle = [await connect("127.0.0.1", port) for _ in range(3)]
+        await asyncio.sleep(0.1)
+        assert (await refused(port, hello()))["code"] == "too_many" and srv._n_pending == 3
+        await asyncio.sleep(1.2)
+        assert not srv._pending
+        for w in idle:
+            w.abort()
+
+    with_server(synth, tmp_path, go, max_pending_client=3, hello_timeout_s=1.0)
 
 
 def test_a_failing_download_stops_with_the_reason(tmp_path):

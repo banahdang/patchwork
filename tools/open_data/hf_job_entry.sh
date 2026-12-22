@@ -27,6 +27,9 @@
 #            the job log: look for PHONE_URL= SELFCHECK= SESSION. No SCENES. Photos stay on this machine's disk and are deleted after each
 #            session; runs/serve-<tag>/ gets numbers and point maps only (tools/open_data/serve_upload.py refuses anything else).
 #            With DRY_SERVE=1 and STAGE=dry the serve step plan is printed.
+#            Not started (exit 3) when SPENT_USD + JOB_TIMEOUT_MIN / 60 x PRICE_PER_H (gpu 1.80, cpu 0.01) would pass BUDGET_CAP_USD.
+#            OUT_REPO must exist and be private: it is not created. Start this file with `exec bash ...` at the end of the job
+#            command, so that it gets the platform's signals: SIGTERM / SIGINT end the session, delete the photos and upload the numbers.
 #
 # L-007 settings (STAGE=serve):
 #   SERVE_MODE=cpu|gpu     cpu = synthetic stand-in (checks camera, transport and page; the 3D is NOT the camera's), gpu = LIVE_METHOD
@@ -728,6 +731,14 @@ if [ "$SERVE_PLAN" = 1 ]; then
     s_base
     # the stand-in method and the synthetic check scene run in this venv in cpu mode (in gpu mode the ff env has all of it)
     [ "$SERVE_MODE" = gpu ] || uv pip install --python "$HUBPY" scipy "laspy[lazrs]>=2.5,<3" "pyproj>=3.6,<4"
+    s_serve_repo
+  }
+  s_serve_repo() {  # a wrong OUT_REPO stops here, before the GPU installation and before anybody films
+    [ "$NO_UPLOAD" = 1 ] || (cd "$PW_REPO" && timeout 60 "$HUBPY" -m tools.open_data.serve_upload --check-repo "$OUT_REPO") || [ $? = 124 ]
+  }
+  drop_photos() {  # also after a crash or a kill of the server; says what is really left (QA L-007 L2)
+    rm -rf "$RUN/live"
+    [ ! -e "$RUN/live" ] || say "PHOTOS=NOT deleted: $(find "$RUN/live" -type f | wc -l) files left in $RUN/live"
   }
   s_cloudflared() {
     if [ -n "$CLOUDFLARED_BIN" ]; then "$CLOUDFLARED_BIN" --version; return; fi
@@ -751,8 +762,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
     [ -x "$py" ] || { say "UPLOAD=fail(no python yet: nothing uploaded)"; return 0; }
     mkdir -p "$RUN/public/job"
     for f in status.json cost.json timings.csv plan.txt; do [ -f "$RUN/$f" ] && cp "$RUN/$f" "$RUN/public/job/"; done
-    for f in "$LOGS"/*.log; do [ -f "$f" ] && cp "$f" "$RUN/public/job/"; done
-    say "UPLOAD: $( (cd "$PW_REPO" && timeout --kill-after=10 "$UPLOAD_TIMEOUT_S" "$py" -m tools.open_data.serve_upload --folder "$RUN/public" --tag "$RUN_TAG" "${args[@]}") 2>&1 | tail -1)"
+    say "UPLOAD: $( (cd "$PW_REPO" && timeout --kill-after=10 "$UPLOAD_TIMEOUT_S" "$py" -m tools.open_data.serve_upload --folder "$RUN/public" --logs "$LOGS" --tag "$RUN_TAG" "${args[@]}") 2>&1 | tail -1)"
   }
   serve_step() {  # step with more of its log shown when it fails: the job log is all the HUB sees
     "$@" && return 0
@@ -776,7 +786,14 @@ if [ "$SERVE_PLAN" = 1 ]; then
     return $rc
   }
   # bash runs a trap only between commands: the server runs in the background and gets the signal, ends its session and uploads
-  trap 'say "signal: ending"; if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2>/dev/null; then kill -TERM "$SERVE_PID"; else FAILED="${FAILED:-signal}"; finish; exit 1; fi' INT TERM
+  trap 'say "signal: ending"; if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2>/dev/null; then kill -TERM "$SERVE_PID"; else FAILED="${FAILED:-signal}"; drop_photos; finish; exit 1; fi' INT TERM
+  # the cost cap, before anything is started: this job can cost up to its whole timeout (as batch / live check before a scene / run)
+  SERVE_EST_USD=$(awk -v m="$JOB_TIMEOUT_MIN" -v p="$PRICE_PER_H" 'BEGIN{printf "%.4f", m*p/60}')
+  if awk -v a="$SPENT_USD" -v e="$SERVE_EST_USD" -v c="$BUDGET_CAP_USD" 'BEGIN{exit !(a+e>c+1e-9)}'; then
+    say "STOP: SPENT_USD=$SPENT_USD + this job up to $SERVE_EST_USD USD (estimate: $JOB_TIMEOUT_MIN min x $PRICE_PER_H USD/h) would pass the cap BUDGET_CAP_USD=$BUDGET_CAP_USD: nothing is started"
+    STOPPED="budget_before_serve"; STOPPED_FIRST=1
+    finish_exit
+  fi
   serve_step run_step env s_serve_env
   serve_step run_step unpack s_unpack
   serve_step run_step base s_serve_base
@@ -796,7 +813,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
     SERVE_PID=""
     live_cleanup "$RUN/live/_work" "$_rc" "live.net.serve" "-" 2>/dev/null
   fi
-  rm -rf "$RUN/live"   # photos, also after a crash
+  drop_photos
   finish_exit
 fi
 

@@ -12,7 +12,7 @@
 
 | type | 언제 | 내용 |
 |---|---|---|
-| `hello` | 첫 메시지 | `protocol`, `v`, `token`(접속 열쇠), `device{id, model, platform, ua}`, `clock{t_ms, utc_ms}`, `pose_convention`, `capture{mode: gum·webxr·synthetic, fps, long_side, quality, reference_space}`. 다시 이을 때는 `resume`(열쇠)만 더 보낸다 |
+| `hello` | 첫 메시지 | `protocol`, `v`, `token`(접속 열쇠), `device{id, model, platform, ua}`, `clock{t_ms, utc_ms}`, `pose_convention`, `capture{mode: gum·webxr·synthetic, fps, long_side, quality, reference_space}`. 서버는 이 항목만, 정해진 형과 길이로 받아 적고 나머지는 버린다. 다시 이을 때는 `resume`(열쇠)만 더 보낸다 |
 | `ping` | 연결 직후 8번, 이후 2초마다 | `t0` |
 | `clock` | `pong`을 받은 직후 | `samples: [[t0, t1, t2, t3], ...]` |
 | `frame`(이진) | 초당 2~5장 | 머리: `seq`(0부터, 보낸 것만 셈), `t_capture`, `t_capture_src`, `t_send`, `w`, `h`, `dropped`(폰이 건너뛴 수), 선택: `pose{p[3], q[xyzw]}`, `projection[16]` 또는 `intrinsics{fx,fy,cx,cy}`, `gps{t_utc_ms, lat, lon, alt, h_acc, v_acc, speed, heading}`. 본문: JPEG |

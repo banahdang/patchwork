@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from dataclasses import dataclass
 from typing import Optional
@@ -28,6 +29,8 @@ MAX_HEADER = 1 << 20
 MAX_SEQ = 999_999  # rgb/{frame_id:06d}.jpg
 MAX_PHONE_MS = 1e11  # performance.now(): three years
 MAX_SIDE = 4096  # px
+PLATFORMS = ("ios", "android")
+REF_SPACES = ("local", "local-floor")
 MODES = ("gum", "webxr", "synthetic")  # getUserMedia | WebXR camera-access | fake phone
 
 
@@ -74,7 +77,7 @@ def num(d: dict, key: str, lo: float = -math.inf, hi: float = math.inf) -> float
             return float(v)
     except OverflowError:  # an integer too large for a float
         pass
-    raise ProtocolError(f"{key}: not a number in [{lo}, {hi}]: {str(v)[:60] if isinstance(v, (float, str)) else type(v).__name__}")
+    raise ProtocolError(f"{key}: not a number in [{lo}, {hi}] ({type(v).__name__})")  # never the value: errors are stored with the numbers (L-007 M1)
 
 
 def plain(v):
@@ -92,14 +95,31 @@ def _nums(v, n: int, key: str) -> list:
     return [num({key: x}, key) for x in v]
 
 
+def _text(v, n: int) -> str:
+    """Short printable ASCII: names of phones and browsers, nothing that could carry a picture."""
+    return re.sub(r"[^ -~]", "", v)[:n] if isinstance(v, str) else ""
+
+
+def _opt_num(d: dict, key: str, lo: float, hi: float) -> Optional[float]:
+    try:
+        return num(d, key, lo, hi)
+    except ProtocolError:
+        return None
+
+
 def check_hello(h: dict) -> dict:
+    """-> a NEW hello with the known keys only, each of its type and length: this part of a session's numbers is written by the
+    phone, so nothing else of it may reach the files that are uploaded (QA L-007 M1)."""
     h = plain(h)
     if h.get("type") != "hello" or h.get("protocol") != PROTOCOL:
         raise ProtocolError("first message must be hello of " + PROTOCOL)
     if str(h.get("v", "")).split(".")[:2] != PROTOCOL_VERSION.split(".")[:2]:  # 0.x: a minor bump may break
-        raise ProtocolError(f"protocol version {h.get('v')!r}, server speaks {PROTOCOL_VERSION}")
+        raise ProtocolError(f"other protocol version, server speaks {PROTOCOL_VERSION}")
+    out = {"type": "hello", "protocol": PROTOCOL, "v": PROTOCOL_VERSION}
     if h.get("resume"):
-        return h
+        if not isinstance(h["resume"], str) or not _text(h["resume"], 64):
+            raise ProtocolError("resume: not a key")
+        return {**out, "resume": _text(h["resume"], 64)}
     cap = h.get("capture")
     if not isinstance(cap, dict) or cap.get("mode") not in MODES:
         raise ProtocolError(f"capture.mode must be one of {MODES}")
@@ -109,9 +129,15 @@ def check_hello(h: dict) -> dict:
     if not isinstance(clk, dict):
         raise ProtocolError("clock missing")
     num(clk, "t_ms", 0, MAX_PHONE_MS), num(clk, "utc_ms", 0, 4.1e12)
-    if not isinstance(h.get("device"), dict):
+    dev = h.get("device")
+    if not isinstance(dev, dict):
         raise ProtocolError("device missing")
-    return h
+    ref = cap.get("reference_space")
+    return {**out, "clock": {k: float(clk[k]) for k in ("t_ms", "utc_ms")}, "pose_convention": cv.CONVENTION_ID,
+            "device": {"id": _text(dev.get("id"), 20), "model": _text(dev.get("model"), 40),
+                       "platform": dev["platform"] if dev.get("platform") in PLATFORMS else None, "ua": _text(dev.get("ua"), 200)},
+            "capture": {"mode": cap["mode"], **{k: _opt_num(cap, k, 0, hi) for k, hi in (("fps", 240), ("long_side", MAX_SIDE), ("quality", 1))},
+                        "reference_space": ref if ref in REF_SPACES else None}}
 
 
 def _fixed(v, digits: int) -> float:
@@ -141,7 +167,7 @@ class FrameIn:
 
 def parse_frame(h: dict, payload: bytes) -> FrameIn:
     if h.get("type") != "frame":
-        raise ProtocolError(f"unexpected binary message {h.get('type')!r}")
+        raise ProtocolError("unexpected binary message")
     if payload[:3] != b"\xff\xd8\xff":
         raise ProtocolError("frame payload is not a JPEG")
     seq = int(num(h, "seq", 0, MAX_SEQ))
@@ -162,8 +188,8 @@ def parse_frame(h: dict, payload: bytes) -> FrameIn:
         f.projection = _nums(h["projection"], 16, "projection")
         try:
             f.intrinsics = cv.webxr_projection_to_intrinsics(f.projection, w, hh)
-        except ValueError as exc:
-            raise ProtocolError(f"projection: {exc}") from None
+        except (ValueError, ArithmeticError):
+            raise ProtocolError("projection: not a perspective projection matrix") from None
     elif h.get("intrinsics") is not None:
         if not isinstance(h["intrinsics"], dict):
             raise ProtocolError("intrinsics must be an object")
