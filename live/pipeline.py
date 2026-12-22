@@ -11,6 +11,14 @@ When S new keyframes are pending and the lane is free, the call runs on the anch
 + the newest S; if the lane was busy and more than S piled up, the older pending keyframes are dropped (never
 integrated) instead of queued. Because the lane time is the measured compute time, ``drop`` decisions depend on
 the machine's timing: a drop run is not bit-reproducible across machines (``wait`` is).
+
+T2 beside the stream (L-005): with a ``live.schedule.SegmentScheduler`` the closed segments are refined on the same lane between
+the window calls. The live map never reads the refined segments, so keyframes, poses and map are those of the run without T2
+(policy ``wait``; with ``drop`` the lane time decides which keyframes are dropped, T2 pieces included).
+
+Failed calls (L-005): a window that fails leaves its new keyframes out of the map. When the next window would then share no
+keyframe with the map (overlap <= stride, e.g. 10/5), it is built as in the drop policy: the last N-S keyframes of the map + the
+newest S. The keyframes in between stay out (``windows[].recovery``). A window that cannot be aligned counts as failed.
 """
 
 from __future__ import annotations
@@ -22,6 +30,7 @@ from typing import Optional
 
 import numpy as np
 
+from live import anchors as anc
 from live.controls import Settings
 from live.keyframes import KeyframeSelector
 from live.map import GlobalMap, agreement, align_window, frame_ranges, grid_by_frame, window_new_frames
@@ -30,6 +39,10 @@ from live.telemetry import Telemetry, coverage_cells
 from live.window import WindowCaller, WindowResult
 
 SNAPSHOT_POINTS = 12_000
+
+
+class AlignError(ValueError):
+    """The window cannot be put into the map; raised before anything in the state has changed."""
 
 
 @dataclass
@@ -48,8 +61,10 @@ class LiveState:
     late: dict = field(default_factory=dict)  # late policy counters (L-002)
     frame_grid: dict = field(default_factory=dict)  # frame_id -> pixel-lattice points in the global frame (align mode "points")
     intrinsics: dict = field(default_factory=dict)  # frame_id -> K of the window that integrated it (full-frame pixels)
+    anchor_pts: dict = field(default_factory=dict)  # L-005, anchors only: frame_id -> a few of its map points
     keep_points: bool = False  # L-004: keep the integrated per-frame points (global frame) for the T2 refinement
     kept: list = field(default_factory=list)  # {points, colors, frame, radius} per window
+    scheduler: Optional[object] = None  # L-005: live.schedule.SegmentScheduler of the run
     raw: list = field(default_factory=list)  # L-003: per window {ids, new, c2w, ranges, grid, align}: evaluation only (live.diagnose)
 
 
@@ -83,9 +98,12 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
     else:
         win_range = frame_ranges(res.points, res.frame, res.c2w)
         use_grid = s.map.align == "points"
-        a, ainfo = align_window(res.c2w, state.glob_c2w, mode=s.map.align, win_range=win_range, glob_range=state.frame_range,
-                                win_grid=grid_by_frame(res.grid, sorted(res.c2w)) if use_grid else None,
-                                glob_grid=state.frame_grid if use_grid else None)
+        try:
+            a, ainfo = align_window(res.c2w, state.glob_c2w, mode=s.map.align, win_range=win_range, glob_range=state.frame_range,
+                                    win_grid=grid_by_frame(res.grid, sorted(res.c2w)) if use_grid else None,
+                                    glob_grid=state.frame_grid if use_grid else None)
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            raise AlignError(f"{type(exc).__name__}: {exc}") from exc
     ids = sorted(res.c2w)
     Tw = a.apply_poses(np.stack([res.c2w[f] for f in ids]))
     c2w_g = {f: T for f, T in zip(ids, Tw)}
@@ -104,6 +122,10 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
             state.frame_range[f] = rng_g[f]
     if s.map.align == "points":
         state.frame_grid.update(grid_by_frame(res.grid, new, a))
+    if s.window.anchors:
+        ok = m & (score > 0)
+        for f in new:
+            state.anchor_pts[f] = anc.sample(P[ok & (res.frame == f)])
     if state.keep_points:
         k = m & (score > 0) & (res.frame >= 0)
         if k.any() and res.radius is None:
@@ -127,10 +149,39 @@ def snapshot(state: LiveState, update: int, cap: int = SNAPSHOT_POINTS) -> dict:
             "cam_ids": ids, "cam_c2w": np.stack([state.glob_c2w[f] for f in ids]).astype(np.float32)}
 
 
+def window_frames(st: LiveState, end: int) -> tuple[list, dict]:
+    """The frames of the window that ends at keyframe ``end``: the last N, or, after a failed call, a window
+    that still touches the map; with ``anchors`` some older keyframes instead of the oldest ones. Second value: notes for the record."""
+    ws, kf = st.settings.window, st.keyframes[:end]
+    N, S = ws.window, ws.stride
+    frames = kf[max(0, end - N):]
+    if not st.glob_c2w:
+        return frames, {}
+    if not any(p.frame_id in st.glob_c2w for p in frames):
+        inmap = [p for p in kf if p.frame_id in st.glob_c2w][-(N - S):]
+        out = [p for p in kf if p.frame_id not in st.glob_c2w]
+        return inmap + out[-S:], {"recovery": {"reason": "no keyframe shared with the map after a failed call",
+                                               "left_out": [int(p.frame_id) for p in out[:-S]]}}
+    if ws.anchors and end >= N:
+        A = ws.anchors
+        ids, info = anc.pick([p.frame_id for p in kf], N - A, S, A, st.anchor_pts, st.glob_c2w, st.intrinsics)
+        keep = N - len(ids)
+        recent = kf[end - keep:]
+        if ids and any(p.frame_id in st.glob_c2w for p in recent):
+            by = {p.frame_id: p for p in kf}
+            return [by[f] for f in ids] + recent, {"anchors": {"ids": ids, **info}}
+        return frames, {"anchors": {"ids": [], **info}}
+    return frames, {}
+
+
 def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS,
-             keep_points: bool = False) -> LiveState:
+             keep_points: bool = False, scheduler=None, t1_model_s: Optional[float] = None) -> LiveState:
+    """``scheduler``: called with the LiveState -> SegmentScheduler (T2 beside the stream). ``t1_model_s``: tests and examples
+    only: a full window costs this many MODELLED seconds on the virtual clock instead of the measured time."""
     st = LiveState(settings, keep_points=keep_points)
     sel = KeyframeSelector(settings.keyframes)
+    sched = scheduler(st) if scheduler else None
+    st.scheduler = sched
     ws = settings.window
     N, S = ws.window, ws.stride
     first = ws.warm_start or N
@@ -146,9 +197,11 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
             return int(np.ceil(fp / N)) * n_frames
         return fp
 
-    def do_update(frames: list, trigger_arrival: float) -> None:
+    def do_update(frames: list, trigger_arrival: float, plan: Optional[dict] = None) -> None:
         nonlocal last_end
         idx = len(st.windows)
+        if sched:
+            sched.advance(trigger_arrival)  # T2 pieces that start before this window is asked for
         fp0 = caller.frame_points_max
         caller.frame_points_max = call_budget(len(frames))
         try:
@@ -162,13 +215,23 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
             rec["model_input"] = res.model_input
         if res.info:
             rec["worker"] = res.info
+        if plan:
+            rec.update(plan)
+        info = None
         if res.status == "OK":
-            info = apply_window(st, res, frames, idx)
+            try:
+                info = apply_window(st, res, frames, idx)
+            except AlignError as exc:
+                rec["status"], res.error = "ALIGN_FAILED", str(exc)
+        if info is not None:
             stages.update(align=info.pop("align"), map=info.pop("map"))
             rec.update(info)
         else:
             st.failures += 1
             rec["error"] = res.error
+        if t1_model_s is not None:
+            stages = {"infer": t1_model_s * len(frames) / N}
+            st.telemetry.kf_wall_pending = 0.0
         last_end = len(st.keyframes)
         gm = st.gmap
         npts = len(gm) if gm else 0
@@ -176,11 +239,14 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         rec["telemetry"] = st.telemetry.update(idx, trigger_arrival, stages, npts, cov, gm.nbytes if gm else 0,
                                                {"map_peak_mib": (gm.peak_bytes if gm else 0) / 2 ** 20})
         st.windows.append(rec)
+        if sched and info is not None:
+            sched.on_update(rec["new_frames"], idx, {p.frame_id: p.arrival for p in st.keyframes})
         if gm is not None and npts:
             st.snapshots.append(snapshot(st, idx, snapshot_cap))
 
     def fire_wait(end: int, trigger: FramePacket) -> None:
-        do_update(st.keyframes[max(0, end - N): end], trigger.arrival)
+        frames, plan = window_frames(st, end)
+        do_update(frames, trigger.arrival, plan)
 
     def fire_drop(trigger_arrival: Optional[float] = None) -> None:
         """drop policy: anchor = the last N-S integrated keyframes, new = the newest S pending ones; older pending
@@ -197,8 +263,8 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
             st.late["dropped_keyframe_ids"] += [int(p.frame_id) for p in gone]
             st.keyframes = st.keyframes[:last_end] + keep_new
         n = len(st.keyframes)
-        frames = keep_new if last_end == 0 else st.keyframes[max(0, n - N): n]
-        do_update(frames, keep_new[-1].arrival if trigger_arrival is None else trigger_arrival)
+        frames, plan = (keep_new, None) if last_end == 0 else window_frames(st, n)
+        do_update(frames, keep_new[-1].arrival if trigger_arrival is None else trigger_arrival, plan)
 
     def lane_busy_at(t: float) -> bool:
         return st.telemetry.lane_free > t + 1e-9
@@ -210,6 +276,8 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         return first if last_end == 0 else S
 
     for p in source:
+        if drop and sched:
+            sched.advance(p.arrival)
         if drop and pending() >= need() and not lane_busy_at(p.arrival):
             fire_drop()  # the lane freed up before this packet: process the newest keyframes that were waiting
         t = time.perf_counter()
@@ -240,7 +308,10 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         elif last_end == 0 or pending() > S:
             fire_drop(end_pkt.arrival)  # backlog at the end: the newest keyframes, the stale ones dropped
         else:
-            do_update(st.keyframes[max(0, n - N):], end_pkt.arrival)
+            frames, plan = window_frames(st, len(st.keyframes))
+            do_update(frames, end_pkt.arrival, plan)
+    if sched:
+        sched.finish(len(st.windows) - 1, {p.frame_id: p.arrival for p in st.keyframes})
     st.keyframe_summary = sel.summary()
     st.stream_end = last_arrival if last_arrival is not None else 0.0
     return st

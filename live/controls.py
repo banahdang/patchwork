@@ -55,6 +55,7 @@ class WindowSettings:
     warm_start: int = 0  # L-002: first call at this many keyframes (2..window), then grow by stride to window; 0 = off
     late_policy: str = "wait"  # L-002: wait (queue every window) | drop (skip stale frames / keyframes when behind)
     late_frame_s: float = 1.0  # drop: a frame that arrives more than this after its capture time is discarded
+    anchors: int = 0  # L-005: of the N frames, this many are much older keyframes that see the same place (live.anchors); 0 = off
     input_long_side: int = 0  # L-003: model input long side (px, multiple of 14); 0 = the wrapper's own size (518 for FF-MA)
 
 
@@ -84,11 +85,14 @@ PRESETS = {
     "precise": {"sensitivity": 0.3, "degree": 0.9, "window": 20, "stride": 9, "input_long_side": 0},
 }
 
+DEFAULT_PRESET = "preview"  # user decision 2026-12-22: new scenery within seconds (T1) first, T2 adds the quality behind it
+PRESET_ALIASES = {"default": "preview", "fast": "preview"}  # "preview" is a full setting, not a trial run: clearer names for the same
+
 
 def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custom", window: int | None = None,
              stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
              align: str = "centres+depth", warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0,
-             input_long_side: int | None = None) -> Settings:
+             input_long_side: int | None = None, anchors: int = 0) -> Settings:
     s, d = _clip01(sensitivity), _clip01(degree)
     kf = KeyframeSettings(
         min_dt_s=lerp(0.75, 0.125, s),
@@ -119,13 +123,16 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
         raise ValueError(f"late_policy must be wait or drop, got {late_policy}")
     if late_frame_s <= 0:
         raise ValueError("late_frame_s must be > 0")
+    an = int(anchors or 0)
+    if an and not 1 <= an < n - st:
+        raise ValueError(f"anchors must leave at least one recent shared keyframe: 0 <= anchors < window - stride (got {an}, {n}, {st})")
     # L-004: 504..518 px only. Measured on the GPU (L-003, plaza, window 10/5): 518 px ATE 0.37 % / ARE 0.9 deg, 420 px 0.75 % / 5.5 deg,
     # 336 px 1.06 % / 10 deg, so the control never goes lower by itself; an explicit --input-long-side still can
     side = int(round(lerp(504, 518, d) / 14)) * 14 if input_long_side is None else int(input_long_side)
     if side and (side % 14 or not 112 <= side <= 1036):
         raise ValueError(f"input_long_side must be 0 (wrapper default) or a multiple of 14 in 112..1036, got {side}")
     ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
-                        late_policy=late_policy, late_frame_s=float(late_frame_s), input_long_side=side)
+                        late_policy=late_policy, late_frame_s=float(late_frame_s), anchors=an, input_long_side=side)
     ph = {
         "representation": {"value": "points" if d < 0.5 else ("points+gaussians" if d < 0.85 else "gaussians"), "applied": False,
                            "note": "L3 (incremental splats)"},
@@ -135,6 +142,7 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
 
 
 def from_preset(name: str, **kw) -> Settings:
+    name = PRESET_ALIASES.get(name, name)
     if name not in PRESETS:
         raise KeyError(f"unknown preset {name}; known: {sorted(PRESETS)}")
     p = dict(PRESETS[name])

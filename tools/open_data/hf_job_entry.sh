@@ -23,15 +23,20 @@
 #            With DRY_LIVE=1 and STAGE=dry the live step plan is printed.
 #
 # L-002 settings (STAGE=live):
-#   LIVE_RUNS=main,preview,prevauto,t2,dense15,precise   runs of the first scene, any subset of (L-004 presets, all at the
-#       wrapper's own input size)
-#       main = balanced (15/7) + warm start + --diag (oracle, per-window errors, alignment replay, harness-equivalent call) + timeline
-#       preview = preview (10/5) + --diag, prevauto = preview with --align auto, prevpose = preview with --align pose,
-#       dense15 = main with sensitivity 0.5 (keyframes twice as often), precise = precise preset (20/9),
-#       t2 = preview without the harness's held-out frames, then live.refine (short gsplat optimisation AFTER the stream, soft),
-#       alignpts = main with --align points, nowarm = balanced without warm start, drop30 = main with LIVE_DROP frame loss,
+#   LIVE_RUNS=main,seg,anchor,seg10,seg600,seg10x600,balseg   runs of the first scene, any subset of (all at the wrapper's own
+#       input size)
+#       main = the default preset preview (10/5) + warm start + --diag (oracle, per-window errors, alignment replay,
+#              harness-equivalent call) + timeline
+#       seg = preview + T2 beside the stream (segments of 20 keyframes or 12 s, 300 steps, L-005) + timeline with the segment pictures;
+#       seg10 = seg with 10 keyframes, seg600 = seg with 600 steps, seg10x600 = both, balseg = seg on the balanced preset,
+#       anchor = main with LIVE_ANCHORS older keyframes in every full window, balanced = balanced (15/7) + --diag,
+#       preview = main without a page, prevauto = preview with --align auto, prevpose = preview with --align pose,
+#       dense15 = balanced with sensitivity 0.5 (keyframes twice as often), precise = precise preset (20/9),
+#       t2 = preview without the harness's held-out frames, then live.refine (one short optimisation AFTER the stream, soft),
+#       alignpts = main with --align points, nowarm = main without warm start, drop30 = main with LIVE_DROP frame loss,
 #       native = main with --input-long-side 0 (the same as main since L-004)
-#   LIVE_RUNS_MORE=main,preview,prevauto,t2   runs of every further scene (empty string = none)
+#   LIVE_RUNS_MORE=main,seg,anchor   runs of every further scene (empty string = none)
+#   LIVE_ANCHORS=1
 #   LIVE_T2_STEPS=300,1000  LIVE_T2_STEPS_MORE=300 (further scenes)  LIVE_T2_TIMEOUT_S=600
 #   LIVE_GRID=window:stride:long_side,...   settings grid on the first scene (empty string = none)
 #   LIVE_METHOD=FF-MA  LIVE_DEVICE=cuda  LIVE_WARM=3 (first map from 3 keyframes)  LIVE_DROP=0.3  LIVE_WINDOW= LIVE_STRIDE= (preset)
@@ -137,8 +142,9 @@ SAMPLING="${SAMPLING:-uniform}"
 SEGMENT_START="${SEGMENT_START:-0.25}"
 HELDOUT_PRIMARY="${HELDOUT_PRIMARY:-ref_sim3}"
 COMPARE_FF="${COMPARE_FF:-FF-MA}"
-LIVE_RUNS="${LIVE_RUNS:-main,preview,prevauto,t2,dense15,precise}"
-LIVE_RUNS_MORE="${LIVE_RUNS_MORE-main,preview,prevauto,t2}"
+LIVE_RUNS="${LIVE_RUNS:-main,seg,anchor,seg10,seg600,seg10x600,balseg}"
+LIVE_RUNS_MORE="${LIVE_RUNS_MORE-main,seg,anchor}"
+LIVE_ANCHORS="${LIVE_ANCHORS:-1}"
 LIVE_T2_STEPS="${LIVE_T2_STEPS:-300,1000}"
 LIVE_T2_STEPS_MORE="${LIVE_T2_STEPS_MORE:-300}"
 LIVE_T2_TIMEOUT_S="${LIVE_T2_TIMEOUT_S:-600}"
@@ -188,9 +194,9 @@ case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY m
 [[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
 if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
 if [ "$LIVE_PLAN" = 1 ]; then
-  _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native)'
+  _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor)'
   [[ "$LIVE_RUNS" =~ ^$_names(,$_names)*$ ]] \
-    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native (got '$LIVE_RUNS')" >&2; exit 2; }
+    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor (got '$LIVE_RUNS')" >&2; exit 2; }
   [ -z "$LIVE_RUNS_MORE" ] || [[ "$LIVE_RUNS_MORE" =~ ^$_names(,$_names)*$ ]] \
     || { echo "ERROR: LIVE_RUNS_MORE must be empty or a comma list like LIVE_RUNS (got '$LIVE_RUNS_MORE')" >&2; exit 2; }
   for _v in LIVE_T2_STEPS LIVE_T2_STEPS_MORE; do
@@ -202,6 +208,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   [[ "$LIVE_WARM" =~ ^[0-9]+$ ]] && { [ "$LIVE_WARM" = 0 ] || [ "$LIVE_WARM" -ge 2 ]; } \
     || { echo "ERROR: LIVE_WARM must be 0 (off) or a whole number >= 2 (got '$LIVE_WARM')" >&2; exit 2; }
   [[ "$LIVE_DROP" =~ ^0?\.[0-9]+$|^0$ ]] || { echo "ERROR: LIVE_DROP must be a fraction 0..<1 (got '$LIVE_DROP')" >&2; exit 2; }
+  [[ "$LIVE_ANCHORS" =~ ^[1-9]$ ]] || { echo "ERROR: LIVE_ANCHORS must be 1..9 (got '$LIVE_ANCHORS')" >&2; exit 2; }
   for _v in LIVE_WINDOW LIVE_STRIDE; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
@@ -306,7 +313,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "phase2=$PHASE2 refine_from=$REFINE_FROM refine_steps=$REFINE_STEPS refine_init=$REFINE_INIT (X-REF = exploratory, not p0_eval B1)"
   echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
-  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
+  [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM anchors=$LIVE_ANCHORS drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -538,16 +545,17 @@ s_live_probe() {  # resident worker start (ff python) + model load + warm-up + o
 # failure and timeout alike. Only the server this run started is stopped: its pid is in <work>/resident_worker.pid (removed by the
 # client when it closed the server itself), and the pid must still be a live.resident process.
 live_cleanup() {  # $1 = work folder, $2 = exit code, $3 = what, $4 = limit in s
-  local f="$1/resident_worker.pid" pid=""
-  if [ -f "$f" ]; then
+  local f pid
+  for f in "$1/resident_worker.pid" "$1/refine_worker.pid"; do   # L-005: the T2 worker has its own process
+    [ -f "$f" ] || continue
     pid="$(cat "$f" 2>/dev/null || true)"
-    if [[ "$pid" =~ ^[0-9]+$ ]] && grep -qa "live\.resident" "/proc/$pid/cmdline" 2>/dev/null; then
+    if [[ "$pid" =~ ^[0-9]+$ ]] && grep -qaE "live\.(resident|refiner)" "/proc/$pid/cmdline" 2>/dev/null; then
       echo "cleanup: stopping the resident worker left behind (pid $pid)"
       kill -9 "$pid" 2>/dev/null || true
     fi
     rm -f "$f"
-  fi
-  rm -rf "$1/_stage" "$1/_calls"
+  done
+  rm -rf "$1/_stage" "$1/_calls" "$1/t2seg"
   if [ "$2" -eq 124 ]; then echo "TIMEOUT: $3 took longer than $4 s"; fi
   if [ "$2" -eq 137 ]; then echo "TIMEOUT or out of memory: $3 was killed (exit 137; limit $4 s + 30 s)"; fi
   return 0
@@ -557,17 +565,25 @@ live_args() {  # $1 = run name -> LIVE_ARGS[]
   local warm=(--warm-start "$LIVE_WARM")
   [ "$LIVE_WARM" = 0 ] && warm=()
   case "$1" in
-    main) LIVE_ARGS=(--preset balanced "${warm[@]}" --diag) ;;   # the only run with a timeline page
-    alignpts) LIVE_ARGS=(--preset balanced "${warm[@]}" --align points --no-page) ;;
+    main) LIVE_ARGS=(--preset preview "${warm[@]}" --diag) ;;   # L-005: the default preset, T1 only, with a timeline page
+    balanced) LIVE_ARGS=(--preset balanced "${warm[@]}" --diag --no-page) ;;
+    # L-005: T2 beside the stream; seg = default segments (20 keyframes or 12 s, 300 steps), the only one with a page
+    seg) LIVE_ARGS=(--preset preview "${warm[@]}" --t2-segments) ;;
+    seg10) LIVE_ARGS=(--preset preview "${warm[@]}" --t2-segments --seg-keyframes 10 --no-page) ;;
+    seg600) LIVE_ARGS=(--preset preview "${warm[@]}" --t2-segments --t2-steps 600 --no-page) ;;
+    seg10x600) LIVE_ARGS=(--preset preview "${warm[@]}" --t2-segments --seg-keyframes 10 --t2-steps 600 --no-page) ;;
+    balseg) LIVE_ARGS=(--preset balanced "${warm[@]}" --t2-segments --no-page) ;;
+    anchor) LIVE_ARGS=(--preset preview "${warm[@]}" --anchors "$LIVE_ANCHORS" --diag --no-page) ;;
+    alignpts) LIVE_ARGS=(--preset preview "${warm[@]}" --align points --no-page) ;;
     preview) LIVE_ARGS=(--preset preview "${warm[@]}" --diag --no-page) ;;   # --diag: every alignment rule on the same 10/5 windows
     prevauto) LIVE_ARGS=(--preset preview "${warm[@]}" --align auto --no-page) ;;
     prevpose) LIVE_ARGS=(--preset preview "${warm[@]}" --align pose --no-page) ;;
     t2) LIVE_ARGS=(--preset preview "${warm[@]}" --t2 --no-page) ;;
     dense15) LIVE_ARGS=(--preset balanced --sensitivity 0.5 "${warm[@]}" --no-page) ;;
     precise) LIVE_ARGS=(--preset precise "${warm[@]}" --no-page) ;;
-    nowarm) LIVE_ARGS=(--preset balanced --no-page) ;;
-    drop30) LIVE_ARGS=(--preset balanced "${warm[@]}" --drop "$LIVE_DROP" --seed 0 --no-page) ;;
-    native) LIVE_ARGS=(--preset balanced "${warm[@]}" --input-long-side 0 --no-page) ;;
+    nowarm) LIVE_ARGS=(--preset preview --no-page) ;;
+    drop30) LIVE_ARGS=(--preset preview "${warm[@]}" --drop "$LIVE_DROP" --seed 0 --no-page) ;;
+    native) LIVE_ARGS=(--preset preview "${warm[@]}" --input-long-side 0 --no-page) ;;
   esac
   [ -n "$LIVE_WINDOW" ] && LIVE_ARGS+=(--window "$LIVE_WINDOW")
   [ -n "$LIVE_STRIDE" ] && LIVE_ARGS+=(--stride "$LIVE_STRIDE")

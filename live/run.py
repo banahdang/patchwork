@@ -1,7 +1,7 @@
 """CLI: replay a recorded session as a live stream and grow a map.
 
     python -m live.run --session <session folder> --method SYN-PTS --truth <truth.npz> \
-        --window 8 --stride 4 --preset balanced --out <folder> [--drop 0.1] [--realtime] [--seed 0]
+        --window 8 --stride 4 --preset preview --out <folder> [--drop 0.1] [--realtime] [--seed 0]
 
 Writes ``<out>/live_run.json`` (schema ``live-run/0.2-draft``), ``<out>/timeline.html`` and
 ``<out>/map_final.npz`` (exported map points, colours, confidence).
@@ -14,21 +14,26 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
 from live import SCHEMA
-from live.controls import PRESETS, from_preset, settings as make_settings
+from live.controls import DEFAULT_PRESET, PRESET_ALIASES, PRESETS, from_preset, settings as make_settings
 from live.diagnose import diagnose
 from live.evaluate import compare, map_agreement, reference_poses, run_batch, timing_metrics
 from live.map import ALIGN_MODES
 from live.pipeline import LiveState, run_live
 from live.refine import held_out_ids, write_t2_input
+from live.refiner import STUB_MODEL, RefineWorker
+from live.schedule import SegmentSettings
+from live.segments import SegmentRunner, evaluate as evaluate_segments, export_gaussians as write_gaussians
 from live.source import ReplaySource
-from live.window import WindowCaller
+from live.window import REPO, WindowCaller
 from recon.eval.session import load_session
 
 
@@ -81,7 +86,7 @@ def run_digest(st: LiveState) -> str:
     return h.hexdigest()
 
 
-def run(session: Path, method: str, out: Path, preset: str = "balanced", sensitivity: Optional[float] = None,
+def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sensitivity: Optional[float] = None,
         degree: Optional[float] = None, window: Optional[int] = None, stride: Optional[int] = None, truth: Optional[Path] = None,
         drop: float = 0.0, spike_prob: float = 0.0, spike_s: float = 0.0, seed: int = 0, realtime: bool = False,
         runner: str = "worker", device: str = "cpu", batch: bool = True, page: bool = True, max_frames: Optional[int] = None,
@@ -89,23 +94,28 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
         warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0, prewarm: bool = True, weights: Optional[str] = None,
         call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None,
         input_long_side: Optional[int] = None, diag: bool = False, caller: Optional[WindowCaller] = None,
-        batch_state: Optional[LiveState] = None, t2: bool = False) -> dict:
-    """``t2`` (L-004): the harness's held-out frames never enter the stream, and the inputs of the refinement after the stream
+        batch_state: Optional[LiveState] = None, t2: bool = False, anchors: int = 0, segments: Optional[SegmentSettings] = None,
+        t2_backend: str = "auto", t2_model: str = STUB_MODEL, t1_model_s: Optional[float] = None, export_gaussians: bool = False) -> dict:
+    """``segments`` (L-005): refine finished segments beside the stream (``live.schedule``); holds the same frames out as ``t2``.
+    ``t2_model`` / ``t1_model_s``: modelled seconds for the CPU stub / for a full window call (examples and tests).
+    ``t2`` (L-004): the harness's held-out frames never enter the stream, and the inputs of the refinement after the stream
     (``live.refine``) are written to ``<out>/t2_input``.
     ``caller``: an already open caller to reuse (``live.grid``: one model load for many settings); it stays open.
     ``batch_state``: a batch result of the same keyframes and resolution to compare with instead of a new batch call."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s,
-                 input_long_side=input_long_side)
-    if preset in PRESETS:
+                 input_long_side=input_long_side, anchors=anchors)
+    if preset in PRESETS or preset in PRESET_ALIASES:
         cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:
         cfg = make_settings(0.5 if sensitivity is None else sensitivity, 0.5 if degree is None else degree, "custom", window, stride, **extra)
     if t2 and not batch:
         raise ValueError("t2 needs the batch call (the offline path it is compared with)")
     sess = load_session(Path(session))
-    src = ReplaySource(sess, hold_out=held_out_ids(sess) if t2 else (), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
+    src = ReplaySource(sess, hold_out=held_out_ids(sess) if t2 or segments else (), drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed, realtime=realtime, max_frames=max_frames)
+    if export_gaussians and not segments:
+        raise ValueError("export_gaussians needs segments")
     grid_max = GRID_POINTS_PER_FRAME if (diag or align == "points") else 0
     own = caller is None
     if own:
@@ -115,15 +125,34 @@ def run(session: Path, method: str, out: Path, preset: str = "balanced", sensiti
     else:
         caller.frame_points_max, caller.input_long_side, caller.frame_grid_max = cfg.window.frame_points_max, cfg.window.input_long_side, grid_max
         runner, device = caller.runner, caller.device
+    seg = None
     try:
+        if segments:
+            seg = _segment_runner(out, sess, segments, device, t2_backend, t2_model, load_timeout_s)
         return _run(out, method, src, cfg, caller, runner, device, batch, page, truth, prewarm, label,
                     dict(window=window, stride=stride, preset=preset, drop=drop, spike_prob=spike_prob, spike_s=spike_s, seed=seed,
                          realtime=realtime, truth=Path(truth).name if truth else None, max_frames=max_frames, warm_start=warm_start,
                          late_policy=late_policy, runner=runner, prewarm=prewarm, label=label, align=align, diag=diag,
-                         input_long_side=input_long_side, t2=t2), diag, batch_state, own, t2)
+                         input_long_side=input_long_side, t2=t2, anchors=anchors, segments=segments and asdict(segments), t2_backend=t2_backend,
+                         t2_model=t2_model if seg and seg.modelled else None, t1_model_s=t1_model_s), diag, batch_state, own, t2, seg, t1_model_s,
+                    export_gaussians, keep_outputs)
     finally:
+        if seg:
+            seg.worker.stop()
+            if not keep_outputs:
+                shutil.rmtree(seg.root, ignore_errors=True)
         if own:
             caller.close()
+
+
+def _segment_runner(out: Path, sess, cfg: SegmentSettings, device: str, backend: str, model: str, load_timeout_s: float) -> SegmentRunner:
+    """The resident T2 worker, started and warmed up before the stream."""
+    from recon.eval.run_all import python_for_env
+
+    env = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUNBUFFERED="1")
+    w = RefineWorker(device, python_for_env("ff"), env, out / "_work" / "refine_worker.log", backend, model, load_timeout_s)
+    w.start()
+    return SegmentRunner(out / "_work" / "t2seg", sess, cfg, w, device, w.ready.get("backend") == "stub")
 
 
 GRID_POINTS_PER_FRAME = 1200  # L-003: pixel-lattice points per frame (align mode "points", --diag)
@@ -131,10 +160,11 @@ GRID_POINTS_PER_FRAME = 1200  # L-003: pixel-lattice points per frame (align mod
 
 def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, runner: str, device: str, batch: bool, page: bool,
          truth: Optional[Path], prewarm: bool, label: Optional[str], args: dict, diag: bool = False,
-         batch_state: Optional[LiveState] = None, own_caller: bool = True, t2: bool = False) -> dict:
+         batch_state: Optional[LiveState] = None, own_caller: bool = True, t2: bool = False,
+         seg: Optional[SegmentRunner] = None, t1_model_s: Optional[float] = None, export: bool = False, keep_outputs: bool = False) -> dict:
     if runner == "resident" and own_caller:
         caller.open(warmup_size=src.session.image_size() if prewarm else None)
-    st = run_live(src, cfg, caller, keep_points=t2)
+    st = run_live(src, cfg, caller, keep_points=t2 or seg is not None, scheduler=seg.scheduler if seg else None, t1_model_s=t1_model_s)
     tel = st.telemetry.summary(st.stream_end)
     res = {
         "schema": SCHEMA,
@@ -186,13 +216,53 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
                             n_views=ex["n_views"])
     if t2 and st.gmap is not None and b is not None and b.gmap is not None:
         res["t2_input"] = write_t2_input(out / "t2_input", st, b, sess, tel)
+    views = []
+    if seg is not None:
+        res["t2_segments"] = st.scheduler.report(st.stream_end)
+        try:
+            doc, views = evaluate_segments(seg, st, b, st.stream_end)
+        except Exception as exc:  # noqa: BLE001 - the scores come after the stream; the run and its timing stand without them
+            doc = {**res["t2_segments"], "stub": seg.modelled, "error": f"{type(exc).__name__}: {exc}"}
+            res["t2_segments"]["evaluation_error"] = doc["error"]
+        if doc.get("whole"):
+            res["t2_segments"].update(whole=doc["whole"], seams=doc["seams"])
+        res["t2_segments"]["load"]["keep_up"] = doc.setdefault("load", {})["keep_up"] = _t2_keep_up(res)
+        res["t2_segments"].update(stub=seg.modelled, gpu_memory=_gpu_memory(res, doc))
+        doc["gpu_memory"] = res["t2_segments"]["gpu_memory"]
+        (out / "t2_segments.json").write_text(json.dumps(_clean(doc), indent=1), encoding="utf-8")
+        if export:
+            res["t2_segments"]["export"] = {"folder": "_stage_gaussians", **write_gaussians(seg, st, out / "_stage_gaussians")}
+    if t1_model_s is not None:
+        res["telemetry"]["clock_note"] = f"MODELLED: a full window call = {t1_model_s} s on the virtual clock (not measured)"
     res = _clean(res)
     (out / "live_run.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     if page and st.snapshots:
         from live.timeline_page import build_page
 
-        build_page(res, st, out / "timeline.html")
+        build_page(res, st, out / "timeline.html", views=views)
     return {"result": res, "state": st, "out": out, "batch": b}
+
+
+def _t2_keep_up(res: dict) -> dict:
+    """How long a segment must be so that its refinement fits into the idle time of an endless stream like this one."""
+    tm, w = res["metrics"]["timing"], [s["work_s"] for s in res["t2_segments"]["segments"] if s["work_s"] > 0]
+    rho, dt = tm.get("budget_ratio"), tm.get("keyframe_interval_median_s")
+    comp, need = tm.get("compute_per_update_median_s"), tm.get("time_budget_per_update_s")
+    work = float(np.median(w)) if w else None
+    if res["args"].get("t1_model_s") is not None and res["telemetry"].get("n_updates"):
+        comp = res["args"]["t1_model_s"]
+        rho = comp / need if need else None
+    idle = None if rho is None else 1.0 - rho
+    s = work / idle if work and idle and idle > 0 else None
+    return {"t1_load": rho, "work_per_segment_median_s": work, "seconds_needed_per_segment": s, "keyframes_needed_per_segment": s / dt if s and dt else None,
+            "note": "work per segment / idle share of the lane; shorter segments pile up in a long stream (the rest is worked off when it ends)"}
+
+
+def _gpu_memory(res: dict, doc: dict) -> dict:
+    t2 = [s.get("gpu_mem_peak_gib") for s in doc.get("segments", []) if s.get("gpu_mem_peak_gib") is not None]
+    t1 = res["metrics"]["timing"]["gpu_mem_peak_gib"]
+    return {"t1_worker_peak_gib": t1, "t2_worker_peak_gib": max(t2) if t2 else None, "sum_gib": t1 + max(t2) if t2 and t1 else None,
+            "note": "two processes on one card; T2 = its own tensors (torch), each process adds a CUDA context of a few hundred MiB"}
 
 
 def window_poses(st: LiveState, sess) -> dict:
@@ -210,7 +280,7 @@ def parse_args(argv=None):
     ap.add_argument("--session", required=True, type=Path, help="contract session folder (export/<region>/<session_id>)")
     ap.add_argument("--method", required=True, help="recon.eval method code (SYN-PTS on CPU; FF-MA, FF-VG, ... on the GPU server)")
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--preset", default="balanced", help="preview | balanced | precise | custom")
+    ap.add_argument("--preset", default=DEFAULT_PRESET, help="preview (default; also: default, fast) | balanced | precise | custom")
     ap.add_argument("--sensitivity", type=float, help="0..1 (overrides the preset's)")
     ap.add_argument("--degree", type=float, help="0..1 (overrides the preset's)")
     ap.add_argument("--window", type=int, help="keyframes per call N (default from degree)")
@@ -242,6 +312,17 @@ def parse_args(argv=None):
     ap.add_argument("--input-long-side", type=int, help="model input long side, px, multiple of 14 (default from degree; 0 = wrapper default)")
     ap.add_argument("--diag", action="store_true", help="evaluation only: oracle stitching, per-window errors, alignment replay, harness call")
     ap.add_argument("--t2", action="store_true", help="hold the harness's evaluation frames out of the stream and write <out>/t2_input for live.refine")
+    ap.add_argument("--anchors", type=int, default=0, metavar="A", help="A of the N window frames are much older keyframes that see the same place; 0 = off")
+    ap.add_argument("--t2-segments", action="store_true", help="refine finished segments beside the stream (T1 first, T2 in the idle time); holds the evaluation frames out")
+    ap.add_argument("--seg-keyframes", type=int, default=SegmentSettings.keyframes, help="keyframes per segment (closes at the next map update)")
+    ap.add_argument("--seg-max-s", type=float, default=SegmentSettings.max_s, help="also close a segment that spans this many seconds; 0 = off")
+    ap.add_argument("--seg-overlap", type=int, default=SegmentSettings.overlap, help="keyframes a segment shares with the one before it")
+    ap.add_argument("--t2-steps", type=int, default=SegmentSettings.steps, help="optimisation steps per segment")
+    ap.add_argument("--t2-chunk", type=int, default=SegmentSettings.chunk, help="steps between two hand-backs of the GPU; 0 = never interrupted")
+    ap.add_argument("--t2-backend", default="auto", choices=("auto", "gsplat", "stub"))
+    ap.add_argument("--t2-model", default=STUB_MODEL, help="stub only: modelled setup_s,ms_per_step,finish_s")
+    ap.add_argument("--t1-model-s", type=float, help="examples / tests: modelled seconds of a full window call instead of the measured time")
+    ap.add_argument("--export-gaussians", action="store_true", help="write the refined segments as .ply / .spz to <out>/_stage_gaussians (never uploaded)")
     ap.add_argument("--no-page", action="store_true", help="no timeline.html")
     ap.add_argument("--label", help="free label stored in the result (GPU stage: run name)")
     return ap.parse_args(argv)
@@ -256,7 +337,9 @@ def main(argv=None) -> int:
     r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
             a.seed, a.realtime, a.runner, a.device, not a.no_batch, not a.no_page, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
             a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label,
-            a.input_long_side, a.diag, t2=a.t2)["result"]
+            a.input_long_side, a.diag, t2=a.t2, anchors=a.anchors,
+            segments=SegmentSettings(keyframes=a.seg_keyframes, overlap=a.seg_overlap, steps=a.t2_steps, max_s=a.seg_max_s, chunk=a.t2_chunk) if a.t2_segments else None,
+            t2_backend=a.t2_backend, t2_model=a.t2_model, t1_model_s=a.t1_model_s, export_gaussians=a.export_gaussians)["result"]
     t = r["telemetry"]
     print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
     if t.get("n_updates"):
@@ -265,6 +348,12 @@ def main(argv=None) -> int:
         rs = r["resident"]
         print(f"[live] resident: load {rs.get('load_s')} s, warm-up {rs.get('warmup_s')} s, first infer {rs.get('first_call_infer_s')} s, "
               f"later infer median {rs.get('later_infer_median_s')} s, restarts {rs.get('restarts')}")
+    t2s = r.get("t2_segments")
+    if t2s:
+        f = lambda v: "-" if v is None else f"{v:.2f}"  # noqa: E731
+        print(f"[live] T2 segments ({t2s['seconds_are']}): " + "; ".join(f"#{s['index']} {len(s['new_ids'])} kf, work {f(s['work_s'])} s, latency {f(s['t2_latency_s'])} s"
+              + (f" FAILED {s['error']}" if s["error"] else "") for s in t2s["segments"]))
+        print(f"[live] T1 delay by T2: median {f(t2s['t1_delay']['median_s'])} s, max {f(t2s['t1_delay']['max_s'])} s; lane asked {f(t2s['load'].get('asked_total'))}")
     if r["late"].get("policy") == "drop":
         print(f"[live] late policy drop: {r['late']['n_frames_dropped_late']} frames, {r['late']['n_keyframes_dropped']} keyframes dropped")
     if r.get("realtime_loss"):
@@ -275,7 +364,8 @@ def main(argv=None) -> int:
               "replay": {k: v.get("ate_pct") for k, v in dg["align_replay"].items()},
               "harness_equivalent": ((dg.get("harness_equivalent") or {}).get("trajectory") or {}).get("ate_pct")})))
     print(f"[live] -> {a.out / 'live_run.json'}")
-    return 0 if r["failures"] == 0 else 3
+    bad_t2 = t2s and (t2s.get("evaluation_error") or any(s["error"] for s in t2s["segments"]) or any(w["n_failed"] for w in t2s.get("whole", [])))
+    return 0 if r["failures"] == 0 and not bad_t2 else 3
 
 
 if __name__ == "__main__":

@@ -76,13 +76,13 @@ def test_live_dry_plan(tmp_path):
     p = _entry(tmp_path, {"STAGE": "dry", "DRY_LIVE": "1", "SCENES": f"{'a' * 64},{'b' * 64}", "FRAMES": "60,120"}, stubs=None)
     assert p.returncode == 0, p.stderr
     assert list(_steps(tmp_path)) == ["env", "unpack", "base", "torch_smoke", "fetch_aaaaaaaa", "convert_aaaaaaaa", "guard_aaaaaaaa",
-                                      "bootstrap", "live_weights", "live_probe", "live_aaaaaaaa_main", "live_aaaaaaaa_preview",
-                                      "live_aaaaaaaa_prevauto", "live_aaaaaaaa_t2", "refine_aaaaaaaa", "live_aaaaaaaa_dense15", "live_aaaaaaaa_precise",
-                                      "fetch_bbbbbbbb", "convert_bbbbbbbb", "guard_bbbbbbbb", "live_bbbbbbbb_main", "live_bbbbbbbb_preview",
-                                      "live_bbbbbbbb_prevauto", "live_bbbbbbbb_t2", "refine_bbbbbbbb", "live_grid", "live_summary"]
+                                      "bootstrap", "live_weights", "live_probe", "live_aaaaaaaa_main", "live_aaaaaaaa_seg",
+                                      "live_aaaaaaaa_anchor", "live_aaaaaaaa_seg10", "live_aaaaaaaa_seg600", "live_aaaaaaaa_seg10x600", "live_aaaaaaaa_balseg",
+                                      "fetch_bbbbbbbb", "convert_bbbbbbbb", "guard_bbbbbbbb", "live_bbbbbbbb_main", "live_bbbbbbbb_seg",
+                                      "live_bbbbbbbb_anchor", "live_grid", "live_summary"]
     plan = (tmp_path / "home" / "run" / "plan.txt").read_text()
     assert "frames=60 " in plan and "sampling=contig" in plan and "selftest=none" in plan and "deadline_min=40" in plan
-    assert "boot_envs=ff boot_args=--no-selftest --no-weights" in plan and "live: runs=main,preview,prevauto,t2,dense15,precise runs_more=main,preview,prevauto,t2" in plan
+    assert "boot_envs=ff boot_args=--no-selftest --no-weights" in plan and "live: runs=main,seg,anchor,seg10,seg600,seg10x600,balseg runs_more=main,seg,anchor grid" in plan
     assert "t2_steps=300,1000/300" in plan
     q = _entry(tmp_path / "s", {"STAGE": "dry", "DRY_LIVE": "1", "SCENES": "a" * 64, "LIVE_RUNS": "main,drop30", "SAMPLING": "uniform",
                                 "LIVE_GRID": "", "LIVE_RUNS_MORE": ""}, stubs=None)
@@ -98,6 +98,7 @@ def test_live_dry_plan(tmp_path):
     ({"LIVE_T2_STEPS": "300,"}, "LIVE_T2_STEPS must be"),
     ({"LIVE_T2_STEPS_MORE": "0"}, "LIVE_T2_STEPS_MORE must be"),
     ({"LIVE_T2_TIMEOUT_S": "x"}, "LIVE_T2_TIMEOUT_S must be"),
+    ({"LIVE_ANCHORS": "0"}, "LIVE_ANCHORS must be"),
     ({"LIVE_WARM": "1"}, "LIVE_WARM must be"),
     ({"LIVE_DROP": "30"}, "LIVE_DROP must be"),
     ({"LIVE_WINDOW": "8x"}, "LIVE_WINDOW must be"),
@@ -132,7 +133,7 @@ def test_live_stage_end_to_end_on_cpu(tmp_path):
     res = {n: json.loads((sc / n / "live_run.json").read_text()) for n in ("main", "alignpts", "preview", "precise", "nowarm", "drop30")}
     assert all(r["failures"] == 0 and r["method"]["runner"] == "resident" for r in res.values())
     assert res["main"]["settings"]["window"]["warm_start"] == 3 and res["nowarm"]["settings"]["window"]["warm_start"] == 0
-    assert {n: res[n]["settings"]["preset"] for n in ("main", "preview", "precise")} == {"main": "balanced", "preview": "preview", "precise": "precise"}
+    assert {n: res[n]["settings"]["preset"] for n in ("main", "preview", "precise")} == {"main": "preview", "preview": "preview", "precise": "precise"}
     assert res["drop30"]["session"]["drop"] == 0.3 and res["alignpts"]["settings"]["map"]["align"] == "points"
     # the resolution setting reaches the wrapper on every call
     assert [res[n]["windows"][0]["model_input"]["input_long_side"] for n in ("preview", "main", "precise")] == [0, 0, 0]
@@ -194,8 +195,8 @@ work = os.path.join(a[a.index("--out") + 1], "_work")
 os.makedirs(os.path.join(work, "_calls", "w0000"))
 os.makedirs(os.path.join(work, "_stage", "w0000"))
 # a resident worker in its own process group: timeout's group signal does not reach it, as with a stuck server
-srv = subprocess.Popen([real, "-c", "import time; time.sleep(600)", "live.resident"], start_new_session=True)
-open(os.path.join(work, "resident_worker.pid"), "w").write(str(srv.pid))
+srv = subprocess.Popen([real, "-c", "import time; time.sleep(600)", os.environ.get("BREAK_MODULE") or "live.resident"], start_new_session=True)
+open(os.path.join(work, "refine_worker.pid" if os.environ.get("BREAK_MODULE") else "resident_worker.pid"), "w").write(str(srv.pid))
 open(os.environ["SRV_PID_FILE"], "w").write(str(srv.pid))
 if mode == "hang":
     time.sleep(600)
@@ -210,8 +211,8 @@ def _gone(pid: int) -> bool:
         return True
 
 
-@pytest.mark.parametrize("mode", ["exit", "hang"])
-def test_live_run_fails_or_hangs_cleanup_runs(tmp_path, mode):
+@pytest.mark.parametrize("mode,module", [("exit", ""), ("hang", ""), ("exit", "live.refiner")])
+def test_live_run_fails_or_hangs_cleanup_runs(tmp_path, mode, module):
     py = tmp_path / "break_py"
     py.write_text(BREAK_PY)
     py.chmod(0o755)
@@ -219,7 +220,7 @@ def test_live_run_fails_or_hangs_cleanup_runs(tmp_path, mode):
     # the wrapper replaces $FFPY only for live.run / live.grid (the resident worker itself is started by the real python)
     stubs = STUBS + f'eval "real_$(declare -f s_live_run)"\ns_live_run() {{ local FFPY="{py}"; real_s_live_run "$@"; }}\n'
     try:
-        p = _entry(tmp_path, {"STAGE": "live", "LIVE_RUNS": "main,precise,nowarm", "LIVE_GRID": "", "BREAK_MODE": mode, "REAL_PY": sys.executable,
+        p = _entry(tmp_path, {"STAGE": "live", "LIVE_RUNS": "main,precise,nowarm", "LIVE_GRID": "", "BREAK_MODE": mode, "BREAK_MODULE": module, "REAL_PY": sys.executable,
                               "SRV_PID_FILE": str(tmp_path / "srv.pid"), "LIVE_RUN_TIMEOUT_S": "40"}, stubs=stubs)
         assert p.returncode == 4, (p.stdout[-3000:], p.stderr[-2000:])
         st = _steps(tmp_path)
@@ -254,4 +255,4 @@ s_fetch() { case "$1" in aaaaaaaa*) echo "no such scene"; return 1 ;; esac; real
     assert (tmp_path / "home" / "uploads.txt").read_text().split() == [
         "running:after_live_ffffffff_main", "running:after_live_ffffffff_preview", "running:after_live_grid", "partial:fetch_aaaaaaaa"]
     page = (tmp_path / "home" / "run" / "reports" / "live" / "live_compare.html").read_text(encoding="utf-8")
-    assert "main, preview, prevauto, t2" in page  # the scene without results is listed
+    assert "main, seg, anchor" in page  # the scene without results is listed
