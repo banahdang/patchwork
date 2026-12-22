@@ -1,6 +1,6 @@
 """A phone made of Python: sends the frames of a recorded (or synthetic) session over a real socket (tests, L-006).
 
-    python3 -m live.net.fake_phone --url "https://<server>/#k=<key>" --session <contract session folder> [--limit 60]
+    python3 -m live.net.fake_phone --url "https://<server>/#t=<key>" --session <contract session folder> [--limit 60]
 
 The command line checks a deployed server (TLS, WebSocket through the tunnel, latency) before a real phone is used.
 
@@ -33,7 +33,8 @@ from live.net.ws import WsClosed, connect
 class FakePhone:
     def __init__(self, host: str, port: int, token: Optional[str] = None, skew_ms: float = 0.0, drift_ppm: float = 0.0, realtime: bool = True,
                  encode_ms: float = 0.0, draw_ms: float = 0.0, drop: Sequence[int] = (), swap: Sequence[int] = (), cut_after: Sequence[int] = (),
-                 reconnect_s: float = 0.2, mode: str = "synthetic", ssl=None, pad_to: int = 0, max_unacked: int = 1000):
+                 reconnect_s: float = 0.2, mode: str = "synthetic", ssl=None, pad_to: int = 0, max_unacked: int = 1000, addr: Optional[str] = None):
+        self.addr = addr  # connect to this IP address instead of looking ``host`` up
         self.host, self.port, self.token, self.ssl = host, port, token, ssl
         self.skew, self.drift, self.realtime = skew_ms, drift_ppm * 1e-6, realtime
         self.encode_ms, self.draw_ms = encode_ms, draw_ms
@@ -66,7 +67,7 @@ class FakePhone:
                 "clock": {"t_ms": self.now(), "utc_ms": time.time() * 1000.0}, "pose_convention": cv.CONVENTION_ID, "capture": {"mode": self.mode, "fps": None}}
 
     async def _open(self) -> None:
-        self.ws = await connect(self.host, self.port, ssl=self.ssl)
+        self.ws = await connect(self.host, self.port, ssl=self.ssl, addr=self.addr)
         self.n_connects += 1
         await self.ws.send(P.dumps(self.hello()))
         self._reader = asyncio.create_task(self._read(self.ws))
@@ -100,6 +101,7 @@ class FakePhone:
                 elif k == "final":
                     self.final = h
                     self.finished.set()
+                    self.up.set()  # after a reconnect the result can come instead of a welcome
                     return
                 elif k == "error":
                     self.errors.append(h)
@@ -131,6 +133,28 @@ class FakePhone:
         await asyncio.wait_for(self.up.wait(), 10)
         for k in sorted(self.unacked):
             await self.ws.send(self.unacked[k])
+
+    async def _wait_final(self, timeout: float) -> None:
+        """The result, also when the connection breaks while the server computes the last part."""
+        end = time.perf_counter() + timeout
+        while not self.finished.is_set():
+            if time.perf_counter() > end:
+                raise asyncio.TimeoutError("no result from the server")
+            fin = asyncio.create_task(self.finished.wait())
+            await asyncio.wait({fin, self._reader}, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+            fin.cancel()
+            if self._reader.done() and not self.finished.is_set():
+                await asyncio.sleep(self.reconnect_s)
+                try:
+                    await self._open()
+                except (OSError, WsClosed):
+                    self._reader = asyncio.create_task(asyncio.sleep(1.0))
+                    continue
+                await asyncio.wait_for(self.up.wait(), 10)
+                if not self.finished.is_set():
+                    for k in sorted(self.unacked):
+                        await self.ws.send(self.unacked[k])
+                    await self.ws.send(P.dumps({"type": "stop", "last_seq": self.last_seq}))
 
     async def run(self, frames: list, timeout: float = 120.0) -> dict:
         """``frames``: dicts {t (s), jpeg, w, h, pose?, projection?, gps?}; the index is the sequence number."""
@@ -173,8 +197,12 @@ class FakePhone:
                     await self._cut_and_resume()
                 if not self.realtime:
                     await asyncio.sleep(0)
-            await self.ws.send(P.dumps({"type": "stop", "last_seq": len(frames) - 1}))
-            await asyncio.wait_for(self.finished.wait(), timeout)
+            self.last_seq = len(frames) - 1
+            try:
+                await self.ws.send(P.dumps({"type": "stop", "last_seq": self.last_seq}))
+            except WsClosed:
+                pass  # _wait_final connects again
+            await self._wait_final(timeout)
         finally:
             pinger.cancel()
             await self.ws.close()
@@ -206,18 +234,35 @@ def pick(n: int, frac: float, seed: int, first: int = 1) -> list:
     return [i for i in range(first, n) if rng.random() < frac]
 
 
-def main(argv=None) -> int:
+def client_tls():
+    """Default certificate checks; some Python builds do not find the system's certificates by themselves."""
     import ssl
+
+    ctx = ssl.create_default_context()
+    f = Path("/etc/ssl/certs/ca-certificates.crt")
+    if not ctx.cert_store_stats().get("x509_ca") and f.is_file():
+        ctx.load_verify_locations(str(f))
+    return ctx
+
+
+def split_url(url: str) -> tuple:
+    """Page address -> (host, port, tls, key)."""
     from urllib.parse import parse_qs, urlsplit
 
+    u = urlsplit(url)
+    q, tls = parse_qs(u.fragment), u.scheme == "https"
+    return u.hostname, u.port or (443 if tls else 80), tls, (q.get("t") or q.get("k") or [None])[0]
+
+
+def main(argv=None) -> int:
+
     ap = argparse.ArgumentParser(prog="python3 -m live.net.fake_phone")
-    ap.add_argument("--url", required=True, help="the page address, with #k=<key> if the server uses one")
+    ap.add_argument("--url", required=True, help="the page address, with #t=<key> if the server uses one")
     ap.add_argument("--session", required=True, type=Path)
     ap.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
-    u = urlsplit(a.url)
-    tls = u.scheme == "https"
-    ph = FakePhone(u.hostname, u.port or (443 if tls else 80), token=(parse_qs(u.fragment).get("k") or [None])[0], ssl=ssl.create_default_context() if tls else None)
+    host, port, tls, key = split_url(a.url)
+    ph = FakePhone(host, port, token=key, ssl=client_tls() if tls else None)
     r = asyncio.run(ph.run(session_frames(a.session, a.limit), timeout=600))
     if "refused" in r:
         print(f"[fake phone] refused: {r['refused']}")

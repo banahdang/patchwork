@@ -49,7 +49,7 @@ async def until(page, expr, timeout=60.0):
     raise TimeoutError(f"{expr}; page says: {await page.evaluate('document.body.innerText')}")
 
 
-async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot=None, fps="4", finish_shot=None, link=None):
+async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot=None, fps="4", finish_shot=None, link=None, intro_shot=None):
     srv = LiveServer(ServerConfig(out=out, truth=synth["truth"], token="k1"))
     port = await srv.start()
     await srv.ready.wait()
@@ -65,17 +65,21 @@ async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "favicon" not in m.text else None)
         if init_js:
             await page.add_init_script(init_js)
-        await page.goto(f"http://127.0.0.1:{port}/#k=k1")
-        await page.click("#opt")
+        await page.goto(f"http://127.0.0.1:{port}/#t=k1")
+        assert "사람이 없는 본인 공간만" in await page.inner_text("#intro")
+        if intro_shot:
+            await page.screenshot(path=intro_shot)
+        await page.click("#opt0")
         await page.select_option("#fps", fps)
         if mode != "gum":
             await page.select_option("#mode", mode)
         await page.click("#setclose")
-        await page.click("#go")
+        await page.click("#go0")
         await until(page, "window.liveNet.maps >= 1")
         await asyncio.sleep(seconds)
         if shot:
             await page.screenshot(path=shot)
+        clock = await page.inner_text("#camtag")
         drawn = await page.evaluate("""() => new Promise((ok) => requestAnimationFrame(() => { const c = document.getElementById('map'); const t = document.createElement('canvas');
             t.width = c.width; t.height = c.height; window.dispatchEvent(new Event('resize')); requestAnimationFrame(() => { const g = t.getContext('2d'); g.drawImage(c, 0, 0);
             const d = g.getImageData(0, 0, t.width, t.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; ok(n); }); }))""")
@@ -83,7 +87,8 @@ async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot
         await until(page, "window.liveNet.final !== null")
         if finish_shot:
             await page.screenshot(path=finish_shot)
-        info = await page.evaluate("({sent: liveNet.sent, dropped: liveNet.dropped, maps: liveNet.maps, src: liveNet.cameraTimeSource, text: document.getElementById('msg').textContent})")
+        info = await page.evaluate("({sent: liveNet.sent, dropped: liveNet.dropped, maps: liveNet.maps, src: liveNet.cameraTimeSource, text: document.getElementById('msg').textContent, done: document.getElementById('done').innerText,"
+                                   " newest: liveNet.lasts.length, clock})".replace("clock", f"clock: {clock!r}"))
         await b.close()
     await srv.stop()
     if net:
@@ -99,7 +104,9 @@ def test_page_round_trip_with_fake_camera(synth, tmp_path):
     lat = res["latency"]
     assert lat["n_shown"] == lat["n_keyframes"] >= 3 and lat["total_ms"]["median"] > 0 and lat["clock"]["n_pings"] >= 5
     assert abs(lat["legs_ms"]["uplink"]["median"]) < 60 and drawn > 500  # localhost; points really on the canvas
-    assert "서버에 저장했습니다" in info["text"]
+    assert "계산을 마쳤습니다" in info["text"] and "가장 새 프레임" in info["text"]
+    assert f"{info['sent']}장" in info["done"] and "다시 찍기" in info["done"] and "가짜 건물" in info["done"] and info["newest"] >= 2
+    assert "/ 5:00" in info["clock"]  # running time and limit
     assert replay(res["session_dir"])["same"]
 
 
@@ -151,3 +158,58 @@ def test_webxr_path_sends_pose_and_intrinsics(synth, tmp_path):
     a = np.asarray(Image.open(s.rgb[s.frame_ids[0]]).convert("RGB"))
     assert a.shape == (240, 320, 3) and a[20, 160, 0] > 200 and a[220, 160, 2] > 200  # upright
     assert replay(res["session_dir"])["same"]
+
+
+def test_page_says_what_is_wrong_and_fetches_a_late_result(synth, tmp_path):
+    """L-007: no key, wrong key, network gone right after "stop" (QA L-006 M2: this used to say "could not start"), film again."""
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+
+    async def go():
+        srv = LiveServer(ServerConfig(out=tmp_path / "out", truth=synth["truth"], token="k1"))
+        port = await srv.start()
+        await srv.ready.wait()
+        net = BadNetwork(port)
+        far = await net.start()
+        out = {}
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch(executable_path=CHROME, args=FLAGS + [f"--use-file-for-fake-video-capture={film}"])
+            ctx = await b.new_context(viewport={"width": 360, "height": 780}, permissions=["camera"], locale="ko-KR")
+            for name, frag in (("none", ""), ("wrong", "#t=nope")):
+                page = await ctx.new_page()
+                await page.goto(f"http://127.0.0.1:{port}/{frag}")
+                await page.click("#go0")
+                await until(page, "document.getElementById('warn').textContent !== '' && window.liveNet.phase === 'idle'")
+                out[name] = await page.inner_text("#warn")
+                out[name + "_camera"] = await page.evaluate("document.getElementById('video').srcObject === null")
+                await page.close()
+            page = await ctx.new_page()
+            await page.goto(f"http://127.0.0.1:{far}/#t=k1")
+            await page.click("#go0")
+            await until(page, "window.liveNet.maps >= 1")
+            sess = srv.session
+            net.target = ("127.0.0.1", 1)  # nothing gets through any more
+            await page.click("#go")
+            net.cut()
+            sess.src.finish(None, 0)  # what the server had is all it gets
+            await asyncio.wait_for(sess.done.wait(), 60)
+            net.target = ("127.0.0.1", port)
+            await until(page, "window.liveNet.final !== null")
+            out["late"] = await page.inner_text("#donehead")
+            await page.click("#again")
+            await until(page, "window.liveNet.phase === 'running' && window.liveNet.maps >= 1")
+            await page.click("#go")
+            await until(page, "window.liveNet.final !== null")
+            out["again"] = await page.inner_text("#donehead")
+            # server gone: a clear message, not an endless "connecting"
+            await srv.stop()
+            await page.click("#again")
+            await until(page, "document.getElementById('intro').classList.contains('open') && window.liveNet.phase === 'idle'")
+            out["gone"] = await page.inner_text("#warn")
+            await b.close()
+        await net.stop()
+        return out
+
+    out = asyncio.run(go())
+    assert "주소가 잘렸습니다" in out["none"] and "열쇠가 틀립니다" in out["wrong"] and out["none_camera"] and out["wrong_camera"]
+    assert out["late"] == out["again"] == "끝났습니다"
+    assert "새 주소를 받으세요" in out["gone"]

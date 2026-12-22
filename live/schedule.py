@@ -112,19 +112,22 @@ class SegmentScheduler:
             seg = self.queue[0]
             if max(self.tel.lane_free, seg.closed) >= until:
                 return
-            extra = 0.0
-            if self._running is not seg:
-                self.worker.begin(self.job(seg))
-                self._running, extra = seg, seg.handover_s
-            r = self.worker.step()
-            a, b = self.tel.refine(seg.closed, r["s"] + extra)
-            seg.pieces.append((a, b, r.get("step")))
-            if r["done"]:
-                self.queue.pop(0)
-                self._running = None
-                seg.ready = b if r.get("ok") else None
-                seg.error = None if r.get("ok") else str(r.get("error"))
-                seg.info = {k: v for k, v in r.items() if k in ("n_gaussians", "refine", "gpu_mem_peak_gib", "gpu_mem_reserved_gib", "backend")}
+            self._piece(seg)
+
+    def _piece(self, seg: Segment) -> None:
+        extra = 0.0
+        if self._running is not seg:
+            self.worker.begin(self.job(seg))
+            self._running, extra = seg, seg.handover_s
+        r = self.worker.step()
+        a, b = self.tel.refine(seg.closed, r["s"] + extra)
+        seg.pieces.append((a, b, r.get("step")))
+        if r["done"]:
+            self.queue.pop(0)
+            self._running = None
+            seg.ready = b if r.get("ok") else None
+            seg.error = None if r.get("ok") else str(r.get("error"))
+            seg.info = {k: v for k, v in r.items() if k in ("n_gaussians", "refine", "gpu_mem_peak_gib", "gpu_mem_reserved_gib", "backend")}
 
     # ------------------------------------------------------------------ result
     def report(self, stream_end: float) -> dict:
@@ -185,6 +188,22 @@ class SegmentScheduler:
                 else:
                     t2.append([round(a - t0, 4), round(b - t0, 4), s.index])
         return {"t1": [[round(r["start_v"], 4), round(r["ready_v"], 4), r["index"]] for r in self.tel.updates], "t2": t2}
+
+
+class IdleScheduler(SegmentScheduler):
+    """For a real camera (``live.net``, L-007): pieces run when the pipeline has no frame to work on (``idle``), not on the virtual
+    clock; what is left is worked off when the stream ends. A frame that arrives during a piece waits for that piece."""
+
+    def advance(self, until: float) -> None:
+        if until == np.inf:
+            super().advance(until)
+
+    def idle(self) -> bool:
+        """Run one piece; False = nothing to do."""
+        if not self.queue:
+            return False
+        self._piece(self.queue[0])
+        return True
 
 
 def job_of(root: Path, cfg: SegmentSettings, source: str = "live") -> Callable:

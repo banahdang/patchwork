@@ -15,7 +15,19 @@ from live.net.source import NetworkSource, RecordedSource
 from live.net.timing import LEGS, ClockSync, LatencyLog, server_ms
 from live.net.ws import WebSocket, WsClosed, accept_key, connect, mask_bytes, parse_headers, upgrade_response
 
-JPEG = b"\xff\xd8\xff\xe0" + b"x" * 40
+
+
+def jpeg(w=64, h=48):
+    from io import BytesIO
+
+    from PIL import Image
+
+    b = BytesIO()
+    Image.new("RGB", (w, h), (90, 120, 60)).save(b, "JPEG")
+    return b.getvalue()
+
+
+JPEG = jpeg()  # L-007: the recorder decodes every frame
 
 
 def hello(mode="gum", **kw):

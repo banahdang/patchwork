@@ -33,6 +33,8 @@ class MapView {
     this.yaw = 0.5; this.pitch = 0.45; this.zoom = 1;
     this.clear();
     if (this.gl) this.init();
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
+    canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this.init(); this.dirty = true; requestDraw(); });
     this.gestures();
   }
   clear() {
@@ -114,7 +116,7 @@ class MapView {
   }
   draw() {
     const r = Math.min(2, devicePixelRatio || 1), w = Math.round(this.c.clientWidth * r), h = Math.round(this.c.clientHeight * r);
-    if (!this.gl || !w || !h) return;
+    if (!this.gl || this.lost || !w || !h) return;
     const gl = this.gl;
     if (this.c.width !== w || this.c.height !== h) { this.c.width = w; this.c.height = h; }
     gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
@@ -163,16 +165,20 @@ const S = { phase: 'idle' }; // idle | connecting | running | stopping
 window.liveNet = S; // for the headless test and remote debugging
 function reset() {
   Object.assign(S, { ws: null, resume: null, seq: 0, sent: 0, dropped: 0, lost: 0, unacked: new Map(), capT: new Map(), rtt: [], offset: null, maps: 0, final: null,
-    last: null, tries: 0, wantStop: false, encoding: false, capture: null, gps: null, gpsWatch: null, timers: [], cameraTimeSource: null });
+    last: null, tries: 0, wantStop: false, encoding: false, capture: null, gps: null, gpsWatch: null, timers: [], cameraTimeSource: null,
+    lasts: [], newest: null, tStart: null, maxS: null, hiddenAt: null, offAt: null, why: '' });
 }
 reset();
 
 function say(text, bad) { $('msg').textContent = text || ''; $('msg').className = bad ? 'bad' : ''; }
+const show = (id, on) => $(id).classList.toggle('open', on);
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
+const key = () => { const p = new URLSearchParams(location.hash.slice(1)); return p.get('t') || p.get('k'); }; // k: the L-006 form
 function state(text, cls) { $('state').textContent = text; $('dot').className = cls || ''; }
 const sec = (ms) => (ms == null ? '–' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} 초`);
 
 function hello() {
-  const h = { type: 'hello', protocol: 'patchwork-live-net', v: VERSION, token: new URLSearchParams(location.hash.slice(1)).get('k') };
+  const h = { type: 'hello', protocol: 'patchwork-live-net', v: VERSION, token: key() };
   if (S.resume) return { ...h, resume: S.resume };
   const ua = navigator.userAgent, ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   const m = /Android[^;]*; ([^;)]+)/.exec(ua);
@@ -199,13 +205,14 @@ function connect() {
       S.offset = S.rtt.reduce((a, b) => (b[0] < a[0] ? b : a))[1];
       text({ type: 'clock', samples: [[m.t0, m.t1, m.t2, t]] });
     } else if (m.type === 'welcome') {
-      S.resume = m.resume; S.tries = 0; S.sessionId = m.session_id;
+      S.resume = m.resume; S.tries = 0; S.offAt = null; S.sessionId = m.session_id; S.maxS = m.max_session_s || null; S.standIn = /^SYN-/.test(m.method || ''); /* connection test: made-up 3D */ S.tStart = S.tStart || now();
       for (let i = 0; i < 8; i++) setTimeout(ping, 40 * i);
       for (const [, b] of [...S.unacked].sort((a, b) => a[0] - b[0])) ws.send(b);
       if (S.wantStop) text({ type: 'stop', last_seq: S.seq - 1 });
       else { S.phase = 'running'; state('촬영 중', 'ok'); say(m.resumed ? '다시 연결됐습니다' : '천천히 움직이며 찍으세요'); }
     } else if (m.type === 'ack') {
       S.unacked.delete(m.seq);
+      if (m.result === 'closed' && S.phase === 'running') { /* the server ended the session (time limit): its result follows */ }
       if (m.result === 'size_changed') say('폰을 돌리면 이어 찍을 수 없습니다. 처음 방향으로 되돌리세요', true);
     } else if (m.type === 'status') { S.status = m; onStatus(m); }
     else if (m.type === 'final') { S.final = m; finish(m); }
@@ -216,10 +223,29 @@ function connect() {
     if (S.ws !== ws || S.phase === 'idle') return;
     S.ws = null;
     if (refused && refused.retry_s == null) return abort(refused.message);
-    if (++S.tries > 40 || (S.wantStop && !S.resume)) return abort('서버에 연결할 수 없습니다');
-    state(refused ? refused.message : '연결이 끊겨 다시 잇는 중', 'warn');
-    S.timers.push(setTimeout(connect, refused ? refused.retry_s * 1000 : Math.min(3000, 300 * S.tries)));
+    if (S.offAt == null) S.offAt = now();
+    if (S.wantStop && !S.resume) return abort('서버에 연결할 수 없습니다');
+    S.tries++;
+    if (refused) { state(refused.message, 'warn'); S.timers.push(setTimeout(connect, refused.retry_s * 1000)); S.offAt = null; return; }
+    // never connected: give up after 12 s. Cut off in the middle: the server keeps the session for 30 s
+    if (now() - S.offAt > (S.resume ? 40000 : 12000)) return offline();
+    state('연결이 끊겨 다시 잇는 중', 'warn');
+    S.timers.push(setTimeout(connect, Math.min(3000, 300 * S.tries)));
   };
+}
+
+async function health() {
+  try {
+    const c = new AbortController(), t = setTimeout(() => c.abort(), 6000);
+    const r = await fetch('healthz', { cache: 'no-store', signal: c.signal });
+    clearTimeout(t);
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+async function offline() {
+  const run = S.run, h = await health();
+  if (S.run !== run || S.phase === 'idle') return;
+  abort(h ? '서버는 켜져 있지만 실시간 연결이 되지 않습니다. 와이파이와 이동통신을 바꿔 보세요' : '서버에 닿지 않습니다. 인터넷 연결을 확인하세요. 서버가 꺼졌거나 주소가 바뀌었을 수 있으니 새 주소를 받으세요');
 }
 
 function onStatus(m) {
@@ -227,8 +253,8 @@ function onStatus(m) {
   if (S.phase !== 'running') return;
   if (m.tracking === 'failed') state('서버에서 3D 계산이 실패하고 있습니다', 'bad');
   else if (m.tracking === 'waiting') state('첫 지도를 만드는 중', 'warn');
-  else if (m.backlog > 20) state('서버가 밀리고 있습니다', 'warn');
   else if (m.tracking === 'degraded') state('정렬이 불안정합니다. 옆으로 조금 움직이세요', 'warn');
+  else if (m.backlog > 20) state('서버가 밀리고 있습니다', 'warn');
   else state('촬영 중', 'ok');
   counters();
 }
@@ -238,14 +264,14 @@ function onMap(buf, tRecv) {
   if (h.type !== 'map') return;
   view.apply(h, payload);
   $('empty').style.display = 'none';
-  $('maptag').textContent = `3D 지도 · 점 ${h.n_total.toLocaleString('ko-KR')}개`;
+  $('maptag').textContent = `${S.standIn ? '연결 시험용 가짜 3D (찍은 장소가 아님)' : '3D 지도'} · 점 ${h.n_total.toLocaleString('ko-KR')}개`;
   // draw now, stamp in the following animation frame: by then the picture has been handed to the screen
   raf(() => { view.draw(); raf(() => {
     const t = now();
     S.maps++;
     text({ type: 'shown', map_id: h.map_id, t_recv: tRecv, t_shown: t });
     const c = S.capT.get(h.tracking.newest_frame);
-    if (c != null && h.covers === h.update) S.last = t - c;
+    if (c != null && h.covers === h.update) { S.last = t - c; if (S.newest !== h.tracking.newest_frame) { S.newest = h.tracking.newest_frame; S.lasts.push(S.last); } }
     for (const k of S.capT.keys()) if (k < h.tracking.newest_frame - 50) S.capT.delete(k);
     counters();
   }); });
@@ -256,11 +282,13 @@ function counters() {
   $('s-link').textContent = S.rtt.length ? sec(Math.min(...S.rtt.slice(-5).map((r) => r[0]))) : '–';
   $('s-sent').textContent = S.sent;
   $('s-drop').textContent = S.dropped + S.lost;
+  const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  $('camtag').textContent = S.tStart && S.phase === 'running' ? `카메라 · ${mmss((now() - S.tStart) / 1000)}${S.maxS ? ` / ${mmss(S.maxS)}` : ''}` : '카메라';
 }
 
 // One JPEG at a time, so sequence numbers and capture times increase together.
 // Called by both capture modes: draw(canvas context, w, h) paints the upright picture.
-function room() { return S.phase === 'running' && !S.encoding && S.unacked.size < (S.ws && S.ws.readyState === 1 ? Math.max(3, Math.ceil(MAX_WAY_S * S.capture.fps)) : MAX_OFFLINE)
+function room() { return S.phase === 'running' && !document.hidden && !S.encoding && S.unacked.size < (S.ws && S.ws.readyState === 1 ? Math.max(3, Math.ceil(MAX_WAY_S * S.capture.fps)) : MAX_OFFLINE)
   && (!S.ws || S.ws.bufferedAmount < MAX_BUFFERED); }
 function skip() { S.dropped++; counters(); }
 function sendFrame(blobPromise, w, h, tCapture, src, extra) {
@@ -281,8 +309,10 @@ async function startCamera(o) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('이 주소에서는 카메라를 쓸 수 없습니다. https 주소로 여세요');
   const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
   const v = $('video'), cv = document.createElement('canvas'), g = cv.getContext('2d', { alpha: false });
-  v.srcObject = stream;
-  await v.play();
+  const off = () => { stream.getTracks().forEach((t) => { t.onended = null; t.stop(); }); v.srcObject = null; };
+  try { v.srcObject = stream; await v.play(); } catch (e) { off(); throw e; } // never leave the camera on
+  // another app or the system took the camera: keep what was sent
+  stream.getVideoTracks()[0].onended = () => { if (S.phase === 'running') stop('카메라가 꺼져서 여기까지로 마쳤습니다'); };
   let next = 0, live = true;
   const grab = (t, meta) => {
     if (!live) return;
@@ -300,15 +330,19 @@ async function startCamera(o) {
     sendFrame(new Promise((ok, no) => cv.toBlob((b) => (b ? ok(b) : no(new Error('jpeg'))), 'image/jpeg', o.quality)), w, h, good ? ct : n, good ? 'captureTime' : 'page', {});
   };
   grab(now());
-  return () => { live = false; stream.getTracks().forEach((t) => t.stop()); v.srcObject = null; };
+  return () => { live = false; off(); };
 }
 
 // ---------------------------------------------------------------- start / stop
 async function start() {
-  reset(); view.clear(); requestDraw(); counters();
+  if (S.phase !== 'idle') return;
+  const run = (S.run || 0) + 1;
+  reset(); S.run = run; show('intro', false); show('done', false); show('set', false); view.clear(); requestDraw(); counters();
   $('empty').style.display = ''; $('maptag').textContent = '3D 지도';
   const o = { mode: $('mode').value, fps: +$('fps').value, side: +$('side').value, quality: +$('quality').value };
   S.capture = o; S.phase = 'connecting';
+  if (!key() && ((await health()) || {}).needs_key) return abort('주소가 잘렸습니다. 받은 주소를 # 뒤까지 그대로 여세요');
+  if (S.run !== run || S.phase !== 'connecting') return;
   $('go').textContent = '정지'; $('go').className = 'on'; $('opt').disabled = true;
   state('카메라를 여는 중', 'warn'); say('');
   try {
@@ -316,13 +350,18 @@ async function start() {
       const xr = await startXR({ ...o, root: $('app'), room, skip, sendFrame, running: () => S.phase === 'running', onEnd: () => { if (S.phase === 'running') stop(); }, lost: (m) => say(m, true) });
       o.refType = xr.refType; S.stopCapture = xr.stop; raf = xr.raf;
       document.body.classList.add('xr');
-    } else S.stopCapture = await startCamera(o);
+    } else {
+      const off = await startCamera(o);
+      if (S.run !== run || S.phase !== 'connecting') return off(); // cancelled while the camera was opening
+      S.stopCapture = off;
+    }
   } catch (e) {
+    if (S.run !== run) return;
     const why = { NotAllowedError: '카메라 사용을 허용해 주세요', NotFoundError: '카메라를 찾지 못했습니다', NotReadableError: '다른 앱이 카메라를 쓰고 있습니다' }[e.name];
     return abort(why || e.message);
   }
-  if (S.phase !== 'connecting') return S.stopCapture && S.stopCapture();
-  try { S.lock = await navigator.wakeLock.request('screen'); } catch { S.lock = null; }
+  if (S.phase !== 'connecting') return closeCapture();
+  keepAwake();
   if ($('gps').checked && navigator.geolocation) S.gpsWatch = navigator.geolocation.watchPosition((p) => { const c = p.coords;
     S.gps = { t_utc_ms: p.timestamp, lat: c.latitude, lon: c.longitude, alt: c.altitude, h_acc: c.accuracy, v_acc: c.altitudeAccuracy, speed: c.speed, heading: Number.isFinite(c.heading) ? c.heading : null }; }, () => {}, { enableHighAccuracy: true });
   S.pinger = setInterval(ping, 2000);
@@ -334,9 +373,24 @@ function closeCapture() {
   raf = (f) => requestAnimationFrame(f); drawQueued = false;
   document.body.classList.remove('xr');
   if (S.gpsWatch != null) navigator.geolocation.clearWatch(S.gpsWatch);
-  if (S.lock) S.lock.release().catch(() => {});
+  if (S.lock) { S.lock.release().catch(() => {}); S.lock = null; }
 }
-function stop() {
+async function keepAwake() { try { const l = await navigator.wakeLock.request('screen'); if (S.phase === 'idle' || S.phase === 'stopping') l.release(); else S.lock = l; } catch { S.lock = null; } }
+// Background: the browser stops the camera and timers. Short: go on. Longer than the server waits: end with what was sent.
+document.addEventListener('visibilitychange', () => {
+  if (S.phase !== 'running') return;
+  if (document.hidden) { S.hiddenAt = now(); return; }
+  const away = S.hiddenAt == null ? 0 : now() - S.hiddenAt;
+  S.hiddenAt = null;
+  if (away > 20000) return stop('화면을 오래 벗어나서 여기까지로 마쳤습니다');
+  $('video').play().catch(() => {});
+  keepAwake(); ping();
+  say('이어서 찍습니다. 조금 전 자리에서 계속하세요');
+});
+addEventListener('pagehide', () => { if (S.stopCapture) closeCapture(); });
+
+function stop(why) {
+  S.why = typeof why === 'string' ? why : '';
   if (S.phase === 'connecting') return abort('');
   if (S.phase !== 'running') return;
   S.phase = 'stopping'; S.wantStop = true;
@@ -351,17 +405,40 @@ function idle() {
   $('go').textContent = '시작'; $('go').className = ''; $('go').disabled = false; $('opt').disabled = false;
   requestDraw();
 }
+const ENDED = { limit_time: '한 번에 찍을 수 있는 시간이 지나 마쳤습니다', limit_frames: '한 번에 찍을 수 있는 장수를 채워 마쳤습니다', limit_bytes: '한 번에 보낼 수 있는 양을 채워 마쳤습니다',
+  limit_disk: '서버 저장 공간이 부족해 마쳤습니다', no_frames: '사진이 1분 동안 오지 않아 마쳤습니다', resume_timeout: '연결이 오래 끊겨 그때까지 받은 것으로 마쳤습니다', server: '서버가 꺼지면서 마쳤습니다' };
+function summary(m) {
+  const med = (s) => (s ? sec(s.median) : '–');
+  $('donehead').textContent = m.error ? '오류로 끝났습니다' : '끝났습니다';
+  $('donemsg').textContent = m.error || S.why || ENDED[m.stopped_by] || (S.standIn && m.n_keyframes ? '연결 시험이 됐습니다. 화면의 3D는 찍은 장소가 아니라 시험용 가짜 건물입니다' : m.n_keyframes ? '다시 찍거나 3D를 둘러보세요' : '사진이 적어 3D를 만들지 못했습니다. 20초 넘게 찍어 보세요');
+  $('donemsg').className = m.error ? 'bad' : '';
+  $('d-sent').textContent = `${S.sent}장`; $('d-kept').textContent = `서버가 받은 것 ${m.n_frames}장, 건너뛴 것 ${S.dropped}장`;
+  $('d-total').textContent = S.lasts.length ? sec(median(S.lasts)) : med(m.total_newest_frame_ms);
+  $('d-all').textContent = med(m.total_ms);
+  $('d-link').textContent = S.rtt.length ? sec(median(S.rtt.map((r) => r[0]))) : '–';
+  show('done', true);
+}
 function finish(m) {
   idle();
+  summary(m);
   state(m.error ? '오류로 끝났습니다' : '끝났습니다', m.error ? 'bad' : 'ok');
-  const t = m.total_ms && m.total_ms.median;
-  say(m.error || `사진 ${m.n_frames}장을 서버에 저장했습니다${t ? ` · 촬영에서 화면까지 보통 ${sec(t)}` : ''}`, !!m.error);
+  const t = m.total_newest_frame_ms && m.total_newest_frame_ms.median;
+  say(m.error || `서버가 사진 ${m.n_frames}장을 받아 계산을 마쳤습니다${t ? ` · 촬영에서 화면까지 ${sec(t)} (가장 새 프레임, 중앙값)` : ''}`, !!m.error);
 }
-function abort(why) { idle(); state(why ? '시작하지 못했습니다' : '준비', why ? 'bad' : ''); say(why, true); }
+function abort(why) {
+  const cut = S.sent > 0;
+  idle();
+  state(!why ? '준비' : cut ? '촬영이 끊겼습니다' : '시작하지 못했습니다', why ? 'bad' : ''); say(why, true);
+  $('warn').textContent = why ? (cut ? `촬영이 끊겼습니다. ${why}` : why) : '';
+  show('intro', true);
+}
 
 $('go').onclick = () => (S.phase === 'idle' ? start() : stop());
-$('opt').onclick = () => $('set').classList.add('open');
+$('go0').onclick = $('again').onclick = start;
+$('look').onclick = () => { show('done', false); requestDraw(); };
+$('opt').onclick = $('opt0').onclick = () => $('set').classList.add('open');
 $('setclose').onclick = () => $('set').classList.remove('open');
 xrSupported().then((ok) => { const x = $('mode').options[1]; x.disabled = !ok; if (!ok) x.textContent = 'AR 자세 포함 (이 폰은 안 됨)'; });
-if (!window.isSecureContext) say('https 주소가 아니라서 카메라를 쓸 수 없습니다', true);
+if (!window.isSecureContext) $('warn').textContent = 'https 주소가 아니라서 카메라를 쓸 수 없습니다';
+else health().then((h) => { if (S.phase === 'idle' && !$('warn').textContent && h && h.needs_key && !key()) $('warn').textContent = '주소가 잘렸습니다. 받은 주소를 # 뒤까지 그대로 여세요'; });
 requestDraw();

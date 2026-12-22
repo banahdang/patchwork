@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # T-013: entry point INSIDE a Hugging Face Job (public DL3DV data only). HUB submits the job; nothing here submits jobs.
 #
-#   STAGE=dry|smoke|install|one|batch|compare|live  bash hf_job_entry.sh
+#   STAGE=dry|smoke|install|one|batch|compare|live|serve  bash hf_job_entry.sh
 #
 #   dry      no GPU, no network: parse the settings, print the step plan (tests run this)
 #   smoke    nvidia-smi + uv + torch 2.5.1/cu124 in a scratch venv + CUDA matmul        (target < 5 min)
@@ -21,6 +21,20 @@
 #            model load), then live_summary (live_summary.md/.csv, live_compare.html). Results are uploaded after every run
 #            (state running:after_<step>). Upload under runs/<RUN_TAG> (default live-<UTC>).
 #            With DRY_LIVE=1 and STAGE=dry the live step plan is printed.
+#
+#   serve    L-007: live server for a real phone. env -> unpack -> base -> cloudflared (pinned, sha256) -> [gpu: bootstrap + weights as in live]
+#            -> python -m live.net.serve (random key, quick tunnel, self check through the public address, sessions, end). Its output IS
+#            the job log: look for PHONE_URL= SELFCHECK= SESSION. No SCENES. Photos stay on this machine's disk and are deleted after each
+#            session; runs/serve-<tag>/ gets numbers and point maps only (tools/open_data/serve_upload.py refuses anything else).
+#            With DRY_SERVE=1 and STAGE=dry the serve step plan is printed.
+#
+# L-007 settings (STAGE=serve):
+#   SERVE_MODE=cpu|gpu     cpu = synthetic stand-in (checks camera, transport and page; the 3D is NOT the camera's), gpu = LIVE_METHOD
+#   SERVE_MINUTES=30       time for phones after the self check; 0 = self check only
+#   JOB_TIMEOUT_MIN=60     the platform timeout of this job: everything ends 6 min before it
+#   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments while no frame waits (one more GPU process, untried on a GPU)
+#   CLOUDFLARED_VERSION / CLOUDFLARED_SHA256 / CLOUDFLARED_URL   CLOUDFLARED_BIN = a binary that is already there
+#   SERVE_PUBLIC=cloudflared   local = test path without a tunnel (only with NO_UPLOAD=1)
 #
 # L-002 settings (STAGE=live):
 #   LIVE_RUNS=main,seg,anchor,seg10,seg600,seg10x600,balseg   runs of the first scene, any subset of (all at the wrapper's own
@@ -98,6 +112,15 @@ set -uo pipefail
 
 STAGE="${STAGE:-}"
 T_START=$(date +%s)
+SERVE_PLAN=0
+[ "$STAGE" = serve ] && SERVE_PLAN=1
+[ "$STAGE" = dry ] && [ "${DRY_SERVE:-0}" = 1 ] && SERVE_PLAN=1
+if [ "$SERVE_PLAN" = 1 ]; then
+  SERVE_MODE="${SERVE_MODE:-}"
+  RUN_TAG="${RUN_TAG:-$(date -u +%Y%m%dT%H%M%S)}"; RUN_TAG="serve-${RUN_TAG#serve-}"   # one folder per run, easy to delete
+  UPLOAD_TIMEOUT_S="${UPLOAD_TIMEOUT_S:-180}"
+  [ "$SERVE_MODE" = cpu ] && PRICE_PER_H="${PRICE_PER_H:-0.01}"
+fi
 LIVE_PLAN=0
 [ "$STAGE" = live ] && LIVE_PLAN=1
 [ "$STAGE" = dry ] && [ "${DRY_LIVE:-0}" = 1 ] && LIVE_PLAN=1
@@ -222,6 +245,31 @@ if [ "$LIVE_PLAN" = 1 ]; then
   PW_BOOT_ENVS=ff
   BOOT_ARGS+=(--no-weights)   # only the live method's weights are fetched (step live_weights)
 fi
+if [ "$SERVE_PLAN" = 1 ]; then
+  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"
+  SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"
+  # sha256 from the release notes of cloudflare/cloudflared 2026.10.7 (2026-10-30)
+  CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.10.7}"
+  CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256:-1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872}"
+  CLOUDFLARED_URL="${CLOUDFLARED_URL:-https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64}"
+  CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-}"
+  case "$SERVE_MODE" in cpu|gpu) ;; *) echo "ERROR: SERVE_MODE must be cpu or gpu (got '$SERVE_MODE')" >&2; exit 2 ;; esac
+  case "$SERVE_T2" in 0|1) ;; *) echo "ERROR: SERVE_T2 must be 0 or 1 (got '$SERVE_T2')" >&2; exit 2 ;; esac
+  for _v in SERVE_MINUTES JOB_TIMEOUT_MIN SERVE_SESSION_S; do
+    [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be a whole number (got '${!_v}')" >&2; exit 2; }
+  done
+  [ "$JOB_TIMEOUT_MIN" -ge 10 ] || { echo "ERROR: JOB_TIMEOUT_MIN must be at least 10 (got '$JOB_TIMEOUT_MIN')" >&2; exit 2; }
+  [ "$SERVE_SESSION_S" -ge 20 ] || { echo "ERROR: SERVE_SESSION_S must be at least 20 (got '$SERVE_SESSION_S')" >&2; exit 2; }
+  [[ "$RUN_TAG" =~ ^serve-[A-Za-z0-9_.-]+$ ]] || { echo "ERROR: RUN_TAG: letters, digits, _ . - only (got '$RUN_TAG')" >&2; exit 2; }
+  case "$SERVE_PUBLIC" in
+    cloudflared) ;;
+    local) [ "$NO_UPLOAD" = 1 ] || { echo "ERROR: SERVE_PUBLIC=local is a test path (needs NO_UPLOAD=1)" >&2; exit 2; } ;;
+    *) echo "ERROR: SERVE_PUBLIC must be cloudflared or local (got '$SERVE_PUBLIC')" >&2; exit 2 ;;
+  esac
+  SELFTEST=none
+  PW_BOOT_ENVS=ff
+  BOOT_ARGS+=(--no-weights)
+fi
 dedup_csv() { awk -v RS=',' 'NF && !seen[$1]++ {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$1" | tr -d '\n'; }
 has_code() { [[ ",$1," == *",$2,"* ]]; }
 COMPARE_PLAN=0
@@ -264,7 +312,7 @@ say() { printf '[%s +%dm] %s\n' "$(date -u +%H:%M:%S)" "$(( ($(date +%s) - T_STA
 usage_error() { echo "ERROR: $*" >&2; exit 2; }
 
 # ------------------------------------------------------------------ settings check (also in dry)
-case "$STAGE" in dry|smoke|install|one|batch|compare|live) ;; *) usage_error "STAGE must be dry|smoke|install|one|batch|compare|live (got '${STAGE}')" ;; esac
+case "$STAGE" in dry|smoke|install|one|batch|compare|live|serve) ;; *) usage_error "STAGE must be dry|smoke|install|one|batch|compare|live|serve (got '${STAGE}')" ;; esac
 case "$DATASET" in DL3DV/DL3DV-Benchmark|DL3DV/DL3DV-10K-Sample) ;; *) usage_error "DATASET '$DATASET' is not an allowed public dataset" ;; esac
 case "$SELFTEST" in full|quick|none) ;; *) usage_error "SELFTEST must be full|quick|none" ;; esac
 IFS=',' read -r -a SCENE_LIST <<< "$SCENES"
@@ -314,6 +362,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
   [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM anchors=$LIVE_ANCHORS drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
+  [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -667,6 +716,88 @@ finish_exit() { finish; exit $?; }
 if [ -n "${PW_TEST_STUBS:-}" ] && [ "$NO_UPLOAD" = 1 ]; then
   # shellcheck source=/dev/null
   source "$PW_TEST_STUBS"
+fi
+
+# ------------------------------------------------------------------ L-007 serve: live server for a real phone
+if [ "$SERVE_PLAN" = 1 ]; then
+  s_serve_env() {
+    if [ "$SERVE_MODE" = gpu ]; then s_env; return; fi
+    echo "cpus: $(nproc) arch: $(uname -m)"; free -g | head -2 || true; df -h /; head -2 /etc/os-release; python3 --version || true
+  }
+  s_serve_base() {
+    s_base
+    # the stand-in method and the synthetic check scene run in this venv in cpu mode (in gpu mode the ff env has all of it)
+    [ "$SERVE_MODE" = gpu ] || uv pip install --python "$HUBPY" scipy "laspy[lazrs]>=2.5,<3" "pyproj>=3.6,<4"
+  }
+  s_cloudflared() {
+    if [ -n "$CLOUDFLARED_BIN" ]; then "$CLOUDFLARED_BIN" --version; return; fi
+    local d="$PW_HOME/bin" got
+    [ "$(uname -m)" = x86_64 ] || { echo "CLOUDFLARED=fail(this machine is $(uname -m), the pinned binary is for x86_64)"; return 1; }
+    mkdir -p "$d"
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 180 -o "$d/cloudflared.part" "$CLOUDFLARED_URL" \
+      || { echo "CLOUDFLARED=fail(download, curl exit $?: $CLOUDFLARED_URL)"; return 1; }
+    got="$(sha256sum "$d/cloudflared.part" | cut -d' ' -f1)"
+    if [ "$got" != "$CLOUDFLARED_SHA256" ]; then
+      echo "CLOUDFLARED=fail(sha256 $got, expected $CLOUDFLARED_SHA256; $(stat -c %s "$d/cloudflared.part") bytes; not run)"; rm -f "$d/cloudflared.part"; return 1
+    fi
+    chmod 755 "$d/cloudflared.part" && mv "$d/cloudflared.part" "$d/cloudflared"
+    echo "CLOUDFLARED=ok sha256 $got"; "$d/cloudflared" --version
+  }
+  do_upload() {  # replaces the general one: only the public folder, only through the allow list
+    write_status "$1"
+    [ "$STAGE" = dry ] && { say "[dry] upload: $RUN/public -> ${OUT_REPO:-<OUT_REPO>}/runs/$RUN_TAG"; return 0; }
+    local py="$HUBPY" f args=(--repo "$OUT_REPO")
+    [ "$NO_UPLOAD" = 1 ] && args=(--dry)
+    [ -x "$py" ] || { say "UPLOAD=fail(no python yet: nothing uploaded)"; return 0; }
+    mkdir -p "$RUN/public/job"
+    for f in status.json cost.json timings.csv plan.txt; do [ -f "$RUN/$f" ] && cp "$RUN/$f" "$RUN/public/job/"; done
+    for f in "$LOGS"/*.log; do [ -f "$f" ] && cp "$f" "$RUN/public/job/"; done
+    say "UPLOAD: $( (cd "$PW_REPO" && timeout --kill-after=10 "$UPLOAD_TIMEOUT_S" "$py" -m tools.open_data.serve_upload --folder "$RUN/public" --tag "$RUN_TAG" "${args[@]}") 2>&1 | tail -1)"
+  }
+  serve_step() {  # step with more of its log shown when it fails: the job log is all the HUB sees
+    "$@" && return 0
+    [ "$STAGE" = dry ] || { echo "---- last lines of $2"; tail -n 40 "$LOGS/$2.log" 2>/dev/null | cut -c1-300; echo "SERVE=fail(step $2)"; }
+    return 1
+  }
+  SERVE_PID=""
+  s_serve() {
+    local py="$HUBPY" args=(--mode "$SERVE_MODE" --run "$RUN" --tag "$RUN_TAG" --minutes "$SERVE_MINUTES" --max-session-s "$SERVE_SESSION_S"
+      --hard-end "$(( T_START + JOB_TIMEOUT_MIN * 60 - 360 ))" --public "$SERVE_PUBLIC" --cloudflared "${CLOUDFLARED_BIN:-$PW_HOME/bin/cloudflared}"
+      --upload-timeout "$UPLOAD_TIMEOUT_S" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S")
+    [ "$SERVE_MODE" = gpu ] && { py="$FFPY"; args+=(--method "$LIVE_METHOD" --device "$LIVE_DEVICE"); live_env; }
+    [ "$SERVE_MODE" = gpu ] || cd "$PW_REPO" || return 1
+    [ "$SERVE_MODE" = gpu ] && [ -n "$LIVE_WEIGHTS" ] && args+=(--weights "$LIVE_WEIGHTS")
+    [ "$SERVE_T2" = 1 ] && args+=(--t2)
+    [ "$NO_UPLOAD" = 1 ] || args+=(--repo "$OUT_REPO")
+    PYTHONPATH="$PW_REPO" PYTHONUNBUFFERED=1 "$py" -m live.net.serve "${args[@]}" &
+    SERVE_PID=$!
+    local rc
+    while :; do wait "$SERVE_PID"; rc=$?; kill -0 "$SERVE_PID" 2>/dev/null || break; done   # a signal interrupts wait: wait again
+    return $rc
+  }
+  # bash runs a trap only between commands: the server runs in the background and gets the signal, ends its session and uploads
+  trap 'say "signal: ending"; if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2>/dev/null; then kill -TERM "$SERVE_PID"; else FAILED="${FAILED:-signal}"; finish; exit 1; fi' INT TERM
+  serve_step run_step env s_serve_env
+  serve_step run_step unpack s_unpack
+  serve_step run_step base s_serve_base
+  [ "$SERVE_PUBLIC" = local ] || serve_step run_step cloudflared s_cloudflared   # before the paid-for installation
+  if [ "$SERVE_MODE" = gpu ]; then
+    serve_step run_step bootstrap s_bootstrap
+    serve_step run_step live_weights s_live_weights
+  fi
+  if [ "$STAGE" = dry ]; then
+    run_step serve python -m live.net.serve --mode "$SERVE_MODE"
+  elif [ -z "$FAILED" ]; then
+    say "start serve (its output follows)"
+    _t0=$(date +%s); s_serve; _rc=$?
+    STEP_N=$((STEP_N + 1))
+    echo "serve,$(date -u -d "@$_t0" +%Y-%m-%dT%H:%M:%SZ),$(( $(date +%s) - _t0 )),$([ $_rc = 0 ] && echo ok || echo "FAIL($_rc)")" >> "$RUN/timings.csv"
+    [ $_rc = 0 ] || FAILED=serve
+    SERVE_PID=""
+    live_cleanup "$RUN/live/_work" "$_rc" "live.net.serve" "-" 2>/dev/null
+  fi
+  rm -rf "$RUN/live"   # photos, also after a crash
+  finish_exit
 fi
 
 # ------------------------------------------------------------------ plan

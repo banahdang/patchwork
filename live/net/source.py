@@ -28,7 +28,9 @@ from live.source import FramePacket, ReplaySource, StreamSource
 
 
 class NetworkSource(StreamSource):
-    def __init__(self, recorder: SessionRecorder, clock: ClockSync, reorder_wait_s: float = 0.4, need_pose: bool = False):
+    def __init__(self, recorder: SessionRecorder, clock: ClockSync, reorder_wait_s: float = 0.4, need_pose: bool = False,
+                 t_hello: Optional[float] = None):
+        self.t_hello = t_hello  # server clock, ms, when the phone said hello: a rough clock until the first ping is in
         self.rec, self.clock, self.reorder_wait_s, self.need_pose = recorder, clock, float(reorder_wait_s), need_pose
         self.q: "queue.Queue" = queue.Queue()
         self.next_seq = 0
@@ -39,6 +41,7 @@ class NetworkSource(StreamSource):
         self._end_since = 0.0
         self.closed = False
         self.taken = 0  # by the pipeline
+        self.idle = None  # called in the pipeline thread while no frame waits -> did it do something? (T2 pieces)
         self.stats = {"received": 0, "released": 0, "duplicate": 0, "late": 0, "lost": 0, "reordered": 0, "rejected": {}}
         self.lost: list = []
 
@@ -50,7 +53,7 @@ class NetworkSource(StreamSource):
         if f.seq in self._buf or f.seq in self.rec.stored:
             self.stats["duplicate"] += 1
             return "duplicate"  # resent after a reconnect
-        why = self.rec.why_not(f) or ("no_pose" if self.need_pose and f.pose is None else None)
+        why = self._bad_time(f, t_recv) or self.rec.why_not(f) or ("no_pose" if self.need_pose and f.pose is None else None)
         self.stats["received"] += 1
         if f.seq < self.next_seq:
             self.stats["late"] += 1
@@ -64,6 +67,15 @@ class NetworkSource(StreamSource):
             self._buf[f.seq] = (f, t_recv)
         self._drain(t_recv)
         return why or "ok"
+
+    def _bad_time(self, f: FrameIn, t_recv: float) -> Optional[str]:
+        """A time far off would order every later frame before this one (and break the dates in meta.json)."""
+        off = self.clock.offset(f.t_send)
+        if off is None and self.t_hello is not None:
+            off = self.t_hello - self.rec.pair[0]
+        ok = (self.rec.pair[0] - 60e3 <= f.t_capture <= f.t_send + 1.0 <= f.t_capture + 60e3
+              and (off is None or f.t_capture <= t_recv - off + 600e3))
+        return None if ok else "bad_time"
 
     def tick(self, now: float) -> None:
         """Give up on gaps that waited long enough (called a few times per second)."""
@@ -126,6 +138,8 @@ class NetworkSource(StreamSource):
     # ------------------------------------------------------------------ pipeline side
     def __iter__(self) -> Iterator[FramePacket]:
         while True:
+            if self.q.empty() and self.idle is not None and self.idle():
+                continue  # one piece of other work was done; look for a frame again
             p = self.q.get()
             if p is None:
                 return

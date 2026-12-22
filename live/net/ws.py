@@ -76,6 +76,8 @@ class WebSocket:
         await self.close(code, why)
         raise WsClosed(code, why)
 
+    max_fragments = 1024  # per message: empty fragments would pass the size limit for ever (QA L-006 M1)
+
     async def recv(self):
         """Next message: ``str`` (text) or ``bytes`` (binary). Raises :class:`WsClosed`."""
         parts: list = []
@@ -98,6 +100,8 @@ class WebSocket:
             elif op != 0 or kind is None:
                 await self._fail(1002, "unexpected opcode")
             parts.append(data)
+            if len(parts) > self.max_fragments:
+                await self._fail(1009, "too many fragments")
             size += len(data)
             if size > self.max_size:
                 await self._fail(1009, "message too large")
@@ -162,10 +166,15 @@ class WebSocket:
             self.w.transport.abort()
 
 
-async def connect(host: str, port: int, path: str = "/ws", ssl=None, max_size: int = 64 * 2 ** 20) -> WebSocket:
-    reader, writer = await asyncio.open_connection(host, port, ssl=ssl)
+USER_AGENT = "patchwork-live-net/0.1"  # proxies refuse requests that name no client
+
+
+async def connect(host: str, port: int, path: str = "/ws", ssl=None, max_size: int = 64 * 2 ** 20, addr: Optional[str] = None) -> WebSocket:
+    """``addr``: connect to this IP address, but ask for ``host`` (TLS name and Host header)."""
+    reader, writer = await asyncio.open_connection(addr or host, port, ssl=ssl, **({"server_hostname": host} if ssl and addr else {}))
+    at = host if port == (443 if ssl else 80) else f"{host}:{port}"
     key = base64.b64encode(os.urandom(16)).decode()
-    writer.write((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    writer.write((f"GET {path} HTTP/1.1\r\nHost: {at}\r\nUser-Agent: {USER_AGENT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
     try:
         await writer.drain()

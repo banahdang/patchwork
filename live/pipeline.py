@@ -175,9 +175,10 @@ def window_frames(st: LiveState, end: int) -> tuple[list, dict]:
 
 
 def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS,
-             keep_points: bool = False, scheduler=None, t1_model_s: Optional[float] = None) -> LiveState:
+             keep_points: bool = False, scheduler=None, t1_model_s: Optional[float] = None, on_update=None) -> LiveState:
     """``scheduler``: called with the LiveState -> SegmentScheduler (T2 beside the stream). ``t1_model_s``: tests and examples
-    only: a full window costs this many MODELLED seconds on the virtual clock instead of the measured time."""
+    only: a full window costs this many MODELLED seconds on the virtual clock instead of the measured time. ``on_update(state, index)``
+    (L-007) is called in this thread after every update that leaves a non-empty map (map, record and snapshot are in the state); it must only read."""
     st = LiveState(settings, keep_points=keep_points)
     sel = KeyframeSelector(settings.keyframes)
     sched = scheduler(st) if scheduler else None
@@ -243,6 +244,8 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
             sched.on_update(rec["new_frames"], idx, {p.frame_id: p.arrival for p in st.keyframes})
         if gm is not None and npts:
             st.snapshots.append(snapshot(st, idx, snapshot_cap))
+            if on_update:
+                on_update(st, idx)
 
     def fire_wait(end: int, trigger: FramePacket) -> None:
         frames, plan = window_frames(st, end)

@@ -37,7 +37,8 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | `refiner.py` | 상주 정제 worker(L-005): 추론 worker와 다른 프로세스, 조각마다 GPU를 돌려줌. CPU 스텁은 정해 둔 시간 모형 |
 | `segments.py` | 구간 넘겨주기, 스트림 뒤 채점(보류 프레임, 오프라인 비교, 경계 차이), 페이지 그림, 가우시안 내보내기(L-005) |
 | `anchors.py` | 창에 섞을 옛 키프레임 고르기(L-005, 기본 꺼짐) |
-| `pipeline.py` | 위를 잇는 루프 |
+| `pipeline.py` | 위를 잇는 루프. `on_update`로 갱신마다 알림을 받을 수 있다(L-007) |
+| `net/` | 실제 카메라 연결(L-006)과 빌린 서버에서 띄우기(L-007). `net/README.md` |
 | `run.py` | CLI, 결과 JSON(`live-run/0.2-draft`) |
 | `timeline_page.py` | 외부 CDN 없는 단일 HTML(재생·슬라이더·궤적·신뢰도 색·감도 슬라이더·지연 그래프·요약), 4시점 PNG |
 

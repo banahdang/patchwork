@@ -25,13 +25,13 @@
 
 | type | 언제 | 내용 |
 |---|---|---|
-| `welcome` | 접속 수락 | `session_id`, `resume`(다시 이을 열쇠), `resumed`, `next_seq`, `t_server`, `method`, `preset`, `window`, `stride`, `resume_timeout_s` |
+| `welcome` | 접속 수락 | `session_id`, `resume`(다시 이을 열쇠), `resumed`, `next_seq`, `t_server`, `method`, `preset`, `window`, `stride`, `resume_timeout_s`, `max_session_s` |
 | `pong` | `ping`마다 | `t0`, `t1`(받은 때), `t2`(답한 때) |
-| `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`closed` |
+| `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`bad_image`·`bad_time`·`closed` |
 | `map`(이진) | 지도 갱신마다 | 아래 |
 | `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed` |
-| `final` | 저장이 끝난 뒤 | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `legs_ms`, `error` |
-| `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`(`retry_s` 뒤 다시), `token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
+| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error` |
+| `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
 | `refined` | **예약**(L-005의 T2) | 구간 정제본 알림 자리. 제안하는 형: `segment`, `frame_range[2]`, `format`, `n_splats`, `bytes`, `url`. v0 서버는 보내지 않고, 페이지는 받아도 무시한다 |
 
 ### `map` 메시지
@@ -59,7 +59,7 @@
 
 JPEG 크기는 화소당 1.2비트로 **가정**했다(품질 75, 세로 4:3). 실제 사진은 장면에 따라 이 값의 절반에서 두 배까지 갈 수 있다. 폰에서 잰 값이 아니다.
 
-| 긴 변 | 한 장 | 2 fps | 3 fps(기본) | 5 fps |
+| 긴 변 | 한 장 | 2 fps(기본) | 3 fps | 5 fps |
 |---|---|---|---|---|
 | 518 px | 약 30 KB | 0.5 Mbit/s | 0.7 | 1.2 |
 | 640 px(기본) | 약 46 KB | 0.7 | 1.1 | 1.8 |

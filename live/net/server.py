@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import json
 import secrets
+import shutil
 import ssl
 import sys
 import threading
@@ -34,6 +35,7 @@ from live.net.source import NetworkSource
 from live.net.timing import ClockSync, LatencyLog, server_ms
 from live.net.ws import WebSocket, WsClosed, parse_headers, upgrade_response
 from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
+from live.schedule import IdleScheduler, SegmentSettings, job_of
 
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -66,6 +68,55 @@ class ServerConfig:
     load_timeout_s: float = 1800.0
     warmup_size: tuple = (480, 640)
     recorder: dict = field(default_factory=dict)  # scene_code, method_code, tz, area_id
+    # limits (L-007, QA L-006 M1 / L6). 0 = off for the session limits
+    max_connections: int = 64  # open TCP connections
+    max_pending: int = 16  # WebSockets that have not said a valid hello yet
+    hello_timeout_s: float = 10.0
+    max_hello_bytes: int = 16 * 1024
+    max_message_bytes: int = 2 * 2 ** 20  # after the hello: one frame
+    auth_fails: int = 10  # wrong keys per client and minute, then refused unread
+    max_session_s: float = 300.0
+    max_frames: int = 1500
+    max_session_bytes: int = 400 * 2 ** 20
+    min_free_bytes: int = 2 ** 30  # on the disk of ``out``
+    no_frame_timeout_s: float = 60.0  # a phone that only pings does not keep the server busy
+    keep_finals: int = 8  # finished sessions whose result a phone can still fetch
+    t2: bool = False  # refine finished segments while no frame waits (one more GPU process)
+    t2_backend: str = "auto"
+
+
+class AuthGuard:
+    """Counts wrong keys per client (address behind a tunnel: the header Cloudflare sets)."""
+
+    def __init__(self, limit: int, window_s: float = 60.0):
+        self.limit, self.window_ms, self.fails = limit, window_s * 1000.0, {}
+
+    def _recent(self, who: str) -> list:
+        now = server_ms()
+        t = [x for x in self.fails.get(who, ()) if now - x < self.window_ms]
+        if t:
+            self.fails[who] = t
+        else:
+            self.fails.pop(who, None)
+        return t
+
+    def blocked(self, who: str) -> bool:
+        return len(self._recent(who)) >= self.limit
+
+    def fail(self, who: str) -> None:
+        if len(self.fails) >= 1000 and who not in self.fails:
+            self.fails.pop(next(iter(self.fails)))
+        self.fails[who] = self._recent(who)[-self.limit:] + [server_ms()]
+
+
+class _Images:
+    """The one thing the T2 hand-over needs of a session: frame id -> picture on disk."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+
+    def __getitem__(self, f: int) -> Path:
+        return self.folder / f"{int(f):06d}.jpg"
 
 
 class LiveSession:
@@ -78,11 +129,13 @@ class LiveSession:
         self.rec = SessionRecorder(cfg.out, hello, **cfg.recorder)
         self.clock = ClockSync()
         self.log = LatencyLog(self.clock)
-        self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr)
+        self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr, t_hello=server_ms())
         self.enc = P.DeltaEncoder(cfg.max_points)
         self.ws: Optional[WebSocket] = None
         self.detached_at: Optional[float] = None
-        self.last_heard = server_ms()
+        self.last_heard = self.t_start = self.last_frame = server_ms()
+        self.bytes_in = 0
+        self.last_ws: Optional[WebSocket] = None
         self.n_connections = 0
         self.snap: Optional[P.MapSnapshot] = None  # newest, set by the pipeline thread
         self.new_map, self.shown = asyncio.Event(), asyncio.Event()
@@ -106,13 +159,33 @@ class LiveSession:
         c = self.server.caller
         c.on_call = self._on_call
         try:
-            self.state = run_observed(self.src, self.cfg.settings, c, self._on_update)
+            kw = {}
+            if self.server.refiner is not None:
+                kw = {"keep_points": True, "scheduler": self._t2}
+            self.state = run_observed(self.src, self.cfg.settings, c, self._on_update, **kw)
         except BaseException as exc:  # noqa: BLE001 - the recording must still be saved
             self.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
         finally:
             c.on_call = None
             self.loop.call_soon_threadsafe(self.pipeline_done.set)
+
+    def _t2(self, st) -> IdleScheduler:
+        from types import SimpleNamespace
+
+        from live.refine import link_images, write_initial
+
+        root, cfg, sess, w = Path(self.cfg.out) / "_work" / "t2seg", SegmentSettings(), SimpleNamespace(rgb=_Images(self.rec.dir / "rgb")), self.server.refiner
+        shutil.rmtree(root, ignore_errors=True)
+
+        def write(seg):
+            d = root / "live" / f"seg{seg.index}"
+            write_initial(d / "init", st, seg.ids)
+            link_images(d / "train", sess, seg.ids)
+
+        sched = IdleScheduler(cfg, st.telemetry, w, write, job_of(root, cfg), w.ready.get("backend") == "stub")
+        self.src.idle = sched.idle
+        return sched
 
     def _on_call(self, what: str, index: int, t: float, res) -> None:
         if what == "start":
@@ -158,7 +231,7 @@ class LiveSession:
         await ws.send(P.dumps({"type": "welcome", "protocol": PROTOCOL, "v": PROTOCOL_VERSION, "session_id": self.rec.session_id, "resume": self.token,
                                "resumed": resumed, "next_seq": self.src.next_seq, "t_server": server_ms(), "method": self.cfg.method,
                                "preset": self.cfg.settings.preset, "window": self.cfg.settings.window.window, "stride": self.cfg.settings.window.stride,
-                               "resume_timeout_s": self.cfg.resume_timeout_s}))
+                               "resume_timeout_s": self.cfg.resume_timeout_s, "max_session_s": self.cfg.max_session_s}))
         if self.snap is not None:
             self.new_map.set()
 
@@ -173,9 +246,10 @@ class LiveSession:
         if ws is None:
             return False
         try:
-            await ws.send(msg)
+            await asyncio.wait_for(ws.send(msg), 20.0)  # a phone that stopped reading must not hold a task for ever
             return True
-        except WsClosed:
+        except (WsClosed, asyncio.TimeoutError):
+            ws.abort()
             self.detach(ws)
             return False
 
@@ -184,7 +258,10 @@ class LiveSession:
         if k == "ping":
             await self._send(P.dumps({"type": "pong", "t0": P.num(m, "t0"), "t1": t, "t2": server_ms()}))
         elif k == "clock":
-            for s in (m.get("samples") or [])[:64]:
+            samples = m.get("samples") or []
+            if not isinstance(samples, list):
+                raise P.ProtocolError("clock.samples: not a list")
+            for s in samples[:64]:
                 self.clock.add(*P._nums(s, 4, "clock.samples"))
         elif k == "shown":
             if self.log.shown(int(P.num(m, "map_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
@@ -200,6 +277,8 @@ class LiveSession:
         f = P.parse_frame(h, payload)
         n = len(data)
         self.phone_dropped = max(self.phone_dropped, f.dropped)
+        self.bytes_in += n
+        self.last_frame = t
         verdict = self.src.push(f, t)
         if verdict == "ok":
             self.log.frame(f.seq, f.t_capture, f.t_send, t, n)
@@ -218,8 +297,27 @@ class LiveSession:
             if self.ws is not None and now - self.last_heard > self.cfg.idle_timeout_s * 1000:
                 self.ws.abort()  # the phone is gone without closing (it pings every 2 s): its reader ends and detaches
             k += 1
+            why = None if self.src.closed or self.stopped_by else self._over_limit(now, k)
+            if why:
+                self.stopped_by = why
+                self.events.append({"t": now, "event": why})
+                self.src.finish(None, now)
             if k % 20 == 0:
                 await self._send(P.dumps(self.status(now)))
+
+    def _over_limit(self, now: float, k: int) -> Optional[str]:
+        c, s = self.cfg, self.src.stats
+        if c.max_session_s and now - self.t_start > c.max_session_s * 1000:
+            return "limit_time"
+        if c.max_frames and s["received"] >= c.max_frames:
+            return "limit_frames"
+        if c.max_session_bytes and self.bytes_in >= c.max_session_bytes:
+            return "limit_bytes"
+        if c.no_frame_timeout_s and now - self.last_frame > c.no_frame_timeout_s * 1000:
+            return "no_frames"
+        if c.min_free_bytes and k % 40 == 1 and shutil.disk_usage(self.rec.dir).free < c.min_free_bytes:
+            return "limit_disk"
+        return None
 
     def status(self, now: float) -> dict:
         s = self.src.stats
@@ -266,12 +364,15 @@ class LiveSession:
             traceback.print_exc()
             result = {"error": f"{type(exc).__name__}: {exc}"}
         lat = result.get("latency") or {}
-        await self._send(P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"),
-                                         "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
-                                         "total_ms": lat.get("total_ms"), "legs_ms": lat.get("legs_ms")})))
+        final = P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
+                                "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
+                                "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms")}))
+        self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
+        await self._send(final)
         self.server.last_result = result
-        self.done.set()
         self.server.session = None
+        self.server.results.put_nowait((self, result))
+        self.done.set()
         for t in self.tasks[:2]:
             t.cancel()
 
@@ -286,6 +387,7 @@ class LiveSession:
             "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device},
             "settings": cfg.settings.as_dict(), "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections,
             "latency": lat, "events": self.events, "digest": digest,
+            "t2_segments": None if st is None or st.scheduler is None else st.scheduler.report(st.stream_end),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
             "timing_dependent": ["latency", "server_virtual_clock", "events", "source.lost / late (which frames were released)"],
@@ -319,6 +421,19 @@ class LiveServer:
         self._srv = None
         self.port = 0
         self._conns: set = set()
+        self._n_tcp = self._n_pending = 0
+        self.guard = AuthGuard(cfg.auth_fails)
+        self.instance = secrets.token_hex(4)  # /healthz: is this public address really this server?
+        self.finals: dict = {}  # resume key -> final message of a finished session
+        self.results: asyncio.Queue = asyncio.Queue()  # (session, result) of every finished session
+        self.closing = False  # True: no new sessions
+        self.refiner = None
+        self.counts = {"refused_tcp": 0, "refused_pending": 0, "auth_failed": 0, "auth_blocked": 0}
+
+    def keep_final(self, token: str, msg: str) -> None:
+        self.finals[token] = msg
+        while len(self.finals) > self.cfg.keep_finals:
+            self.finals.pop(next(iter(self.finals)))
 
     async def start(self) -> int:
         c = self.cfg
@@ -327,7 +442,7 @@ class LiveServer:
         if c.cert:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(c.cert, c.key)
-        self._srv = await asyncio.start_server(self._client, c.host, c.port, ssl=ctx, limit=2 ** 20)
+        self._srv = await asyncio.start_server(self._client, c.host, c.port, ssl=ctx, limit=2 ** 16)
         self.port = self._srv.sockets[0].getsockname()[1]
         self._loader = asyncio.create_task(self._load())
         return self.port
@@ -341,12 +456,28 @@ class LiveServer:
                                          load_timeout_s=c.load_timeout_s, input_long_side=s.window.input_long_side,
                                          frame_grid_max=GRID_POINTS_PER_FRAME if s.map.align == "points" else 0)
             await asyncio.get_running_loop().run_in_executor(None, self.caller.open, c.warmup_size)
+            if c.t2:
+                await asyncio.get_running_loop().run_in_executor(None, self._start_refiner)
             self.ready.set()
         except Exception as exc:  # noqa: BLE001 - shown on the page
             self.load_error = f"{type(exc).__name__}: {exc}"
             print(f"[server] model load failed: {self.load_error}", file=sys.stderr, flush=True)
 
+    def _start_refiner(self) -> None:
+        import os
+
+        from live.refiner import RefineWorker
+        from live.window import REPO
+        from recon.eval.run_all import python_for_env
+
+        env = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUNBUFFERED="1")
+        w = RefineWorker(self.cfg.device, python_for_env("ff"), env, Path(self.cfg.out) / "_work" / "refine_worker.log", self.cfg.t2_backend,
+                         load_timeout_s=self.cfg.load_timeout_s)
+        w.start()
+        self.refiner = w
+
     async def stop(self) -> None:
+        self.closing = True
         self._srv.close()
         s = self.session
         if s is not None:
@@ -355,12 +486,27 @@ class LiveServer:
             await asyncio.wait_for(s.done.wait(), 300)
         for ws in list(self._conns):
             await ws.close(1001, "server stops")
+        if not self.ready.is_set() and self.caller is not None and self.caller.resident is not None:  # still loading: do not wait for it
+            await asyncio.get_running_loop().run_in_executor(None, self.caller.resident.stop, True)
         await asyncio.gather(self._loader, return_exceptions=True)
         if self.caller is not None:
             await asyncio.get_running_loop().run_in_executor(None, self.caller.close)
+        if self.refiner is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self.refiner.stop)
 
     # ------------------------------------------------------------------ HTTP
     async def _client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        if self._n_tcp >= self.cfg.max_connections:
+            self.counts["refused_tcp"] += 1
+            w.transport.abort()
+            return
+        self._n_tcp += 1
+        try:
+            await self._serve_client(r, w)
+        finally:
+            self._n_tcp -= 1
+
+    async def _serve_client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         try:
             head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 15)).decode("latin-1").split("\r\n")
             parts = head[0].split(" ")
@@ -372,11 +518,13 @@ class LiveServer:
                     return await self._http(w, 400, b"websocket upgrade expected", "text/plain")
                 w.write(up)
                 await w.drain()
-                return await self._ws(WebSocket(r, w, client=False))
+                peer = (w.get_extra_info("peername") or ("?",))[0]
+                return await self._ws(WebSocket(r, w, client=False, max_size=self.cfg.max_hello_bytes), hdr.get("cf-connecting-ip", peer)[:64])
             if parts[0] not in ("GET", "HEAD"):
                 return await self._http(w, 405, b"", "text/plain")
             if path == "/healthz":
-                body = json.dumps({"ready": self.ready.is_set(), "busy": self.session is not None, "error": self.load_error, "v": PROTOCOL_VERSION}).encode()
+                body = json.dumps({"ready": self.ready.is_set(), "busy": self.session is not None, "error": self.load_error is not None, "v": PROTOCOL_VERSION,
+                                   "needs_key": bool(self.cfg.token), "closing": self.closing, "instance": self.instance}).encode()
                 return await self._http(w, 200, body, "application/json", parts[0] == "HEAD")
             if path in STATIC:
                 name, ctype = STATIC[path]
@@ -394,29 +542,70 @@ class LiveServer:
 
     # ------------------------------------------------------------------ WebSocket
     async def _refuse(self, ws: WebSocket, code: str, message: str, retry_s: Optional[float] = None) -> None:
-        await ws.send(P.dumps({"type": "error", "code": code, "message": message, "retry_s": retry_s}))
+        try:
+            await asyncio.wait_for(ws.send(P.dumps({"type": "error", "code": code, "message": message, "retry_s": retry_s})), 5.0)
+        except asyncio.TimeoutError:
+            return ws.abort()
         await ws.close(1008 if retry_s is None else 1013, code)
 
-    async def _ws(self, ws: WebSocket) -> None:
+    async def _hello(self, ws: WebSocket, who: str) -> Optional[dict]:
+        """First message -> hello with the right key, or None (refused). Everything before this point is small and short."""
+        if self._n_pending >= self.cfg.max_pending:
+            self.counts["refused_pending"] += 1
+            await self._refuse(ws, "too_many", "접속이 너무 많습니다", 5)
+            return None
+        if self.guard.blocked(who):
+            self.counts["auth_blocked"] += 1
+            await self._refuse(ws, "too_many", "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 받은 주소를 그대로 다시 여세요")
+            return None
+        self._n_pending += 1
+        try:
+            first = await asyncio.wait_for(ws.recv(), self.cfg.hello_timeout_s)
+        finally:
+            self._n_pending -= 1
+        why = None
+        try:
+            hello = P.parse_text(first if isinstance(first, str) else "")
+        except P.ProtocolError as exc:
+            hello, why = {}, exc
+        key = hello.get("token")  # the key first: without it nobody learns more than "wrong key"
+        if why is None and self.cfg.token and not hmac.compare_digest((key if isinstance(key, str) else "").encode("utf-8", "replace"), self.cfg.token.encode()):
+            self.guard.fail(who)
+            self.counts["auth_failed"] += 1
+            await self._refuse(ws, "token", "접속 열쇠가 틀립니다. 받은 주소를 # 뒤까지 그대로 여세요")
+            return None
+        try:
+            if why:
+                raise why
+            hello = P.check_hello(hello)
+        except (P.ProtocolError, RecursionError) as exc:
+            await self._refuse(ws, "bad_hello", str(exc)[:200])
+            return None
+        ws.max_size = self.cfg.max_message_bytes
+        return hello
+
+    async def _ws(self, ws: WebSocket, who: str = "") -> None:
         self._conns.add(ws)
         sess: Optional[LiveSession] = None
         try:
-            first = await asyncio.wait_for(ws.recv(), 15)
-            try:
-                hello = P.check_hello(P.parse_text(first if isinstance(first, str) else ""))
-            except P.ProtocolError as exc:
-                return await self._refuse(ws, "bad_hello", str(exc))
-            if self.cfg.token and not hmac.compare_digest(str(hello.get("token") or "").encode(), self.cfg.token.encode()):
-                return await self._refuse(ws, "token", "접속 열쇠가 틀립니다. 서버가 알려 준 주소를 그대로 여세요")
+            hello = await self._hello(ws, who)
+            if hello is None:
+                return
             if self.load_error:
                 return await self._refuse(ws, "model", self.load_error)
             if not self.ready.is_set():
                 return await self._refuse(ws, "loading", "모델을 준비하고 있습니다", 3)
             cur = self.session
             if hello.get("resume"):
-                if cur is None or not hmac.compare_digest(str(hello["resume"]).encode(), cur.token.encode()):
+                key = str(hello["resume"])
+                if key in self.finals:  # it ended while the phone was away: here is the result
+                    await ws.send(self.finals[key])
+                    return await ws.close()
+                if cur is None or not hmac.compare_digest(key.encode(), cur.token.encode()):
                     return await self._refuse(ws, "resume", "이어서 할 세션이 없습니다")
                 sess = cur
+            elif self.closing:
+                return await self._refuse(ws, "closing", "서버가 곧 꺼집니다. 새로 시작할 수 없습니다")
             elif cur is not None:
                 return await self._refuse(ws, "busy", "다른 세션이 진행 중입니다", 5)
             else:
@@ -430,7 +619,12 @@ class LiveServer:
                         await sess.on_text(P.parse_text(msg), t)
                     else:
                         await sess.on_binary(msg, t)
-                except P.ProtocolError as exc:
+                except WsClosed:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one bad message never ends a session (QA L-006 L1)
+                    if not isinstance(exc, P.ProtocolError):
+                        traceback.print_exc()
+                    exc = P.plain(str(exc))
                     sess.events.append({"t": t, "event": "protocol_error", "error": str(exc)[:200]})
                     if len(sess.events) > 1000:
                         return await self._refuse(ws, "protocol", "잘못된 메시지가 너무 많습니다")
@@ -455,7 +649,7 @@ def parse_args(argv=None):
     ap.add_argument("--weights")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to be reachable from outside")
     ap.add_argument("--port", type=int, default=8000, help="0 = any free port")
-    ap.add_argument("--token", help="access key in the page address (#k=...); made up when --host is not localhost")
+    ap.add_argument("--token", help="access key in the page address (#t=...); made up when --host is not localhost")
     ap.add_argument("--no-token", action="store_true", help="no access key even when reachable from outside")
     ap.add_argument("--behind-proxy", action="store_true", help="a tunnel or proxy exposes this localhost port: use an access key")
     ap.add_argument("--cert", type=Path), ap.add_argument("--key", type=Path)
@@ -479,7 +673,7 @@ async def amain(a) -> None:
                        settings=from_preset(a.preset, warm_start=a.warm_start, late_policy=a.late_policy))
     srv = LiveServer(cfg)
     port = await srv.start()
-    frag = f"#k={a.token}" if a.token else ""
+    frag = f"#t={a.token}" if a.token else ""
     print(f"[server] http{'s' if a.cert else ''}://{a.host}:{port}/{frag}", flush=True)
     if a.token:
         print(f"[server] phone address = <public https address>/{frag}", flush=True)

@@ -1,13 +1,13 @@
-# live/net — 실제 카메라 연결 (L4의 v0, 카드 L-006)
+# live/net — 실제 카메라 연결 (L4의 v0, 카드 L-006, L-007)
 
 폰이 카메라 프레임을 보내면 서버가 기존 실시간 파이프라인을 돌리고, 늘어난 지도를 폰 화면으로 돌려준다. 구간마다 걸린 시간을 따로 잰다.
 
-**아직 하지 않은 것**: 실제 폰, 실제 GPU 서버, 실제 무선망에서는 한 번도 돌리지 않았다. 시험은 한 컴퓨터 안에서 가짜 폰(파이썬)과 헤드리스 크롬(가짜 카메라), 합성 방법 `SYN-PTS`로 했다. `SYN-PTS`의 지도는 카메라 영상이 아니라 **합성 장면의 정답**에서 나온다. 그래서 이 시험은 전송 경로를 확인할 뿐 복원 품질은 보여 주지 않는다.
+**아직 하지 않은 것**: 실제 폰, 실제 GPU 서버, 실제 무선망, 실제 cloudflared 터널에서는 한 번도 돌리지 않았다. 시험은 한 컴퓨터 안에서 가짜 폰(파이썬)과 헤드리스 크롬(가짜 카메라), 합성 방법 `SYN-PTS`로 했다. `SYN-PTS`의 지도는 카메라 영상이 아니라 **합성 장면의 정답**에서 나온다. 그래서 이 시험은 전송 경로를 확인할 뿐 복원 품질은 보여 주지 않는다.
 
 ## 1. 구조
 
 ```
-폰 web/app.js ──frame(JPEG+시각)──▶ server.py ─▶ NetworkSource(source.py) ─▶ run_live(고치지 않음, observe.py로 지켜봄)
+폰 web/app.js ──frame(JPEG+시각)──▶ server.py ─▶ NetworkSource(source.py) ─▶ run_live(on_update로 지켜봄)
   │  ▲                               │   └▶ SessionRecorder(recorder.py): 쓰기 전에 넘기지 않는다          │
   │  └────── map(바뀐 점) ◀── DeltaEncoder(protocol.py) ◀──────────── 지도 갱신 ◀─────────────────────────┘
   └─ ping·shown ─▶ ClockSync·LatencyLog(timing.py) ─▶ net/latency.json (live-net/0.1)
@@ -20,8 +20,9 @@
 | `timing.py` | 시계 차이 추정, 프레임별 지연 구간 |
 | `source.py` | `NetworkSource`(라이브), `RecordedSource`(녹화한 세션을 도착 시각까지 그대로) |
 | `recorder.py` | 세션 폴더 쓰기 |
-| `observe.py` | `run_live`의 갱신 순간을 알려 준다. `run_live`에 아직 콜백이 없어서, 실행하는 동안만 `live.pipeline.snapshot`을 감싼다 |
+| `observe.py` | 창 호출의 시작과 끝, 지도 갱신(`run_live(on_update=...)`)을 서버에 알려 준다 |
 | `server.py` | 서버(페이지 + 웹소켓 + 파이프라인). 동시 세션 1개, 모델은 시작할 때 한 번 적재 |
+| `serve.py` | 빌린 컴퓨터에서 서버를 띄우는 전체 순서: 모델, 터널, 자기 점검, 세션별 수치, 종료 (아래 3절) |
 | `replay.py` | 녹화한 세션을 다시 돌려 라이브와 결과를 비교 |
 | `web/` | 폰 페이지. `app.js`(getUserMedia·지도·상태), `xr.js`(WebXR) |
 | `sim.py`, `fake_phone.py`, `bench.py` | 나쁜 회선 모형, 가짜 폰, 지연 분해 예시 |
@@ -37,16 +38,16 @@ python3 -m live.net.server --out /tmp/pw_net --truth /tmp/pw_syn/truth/20261207_
 python3 -m live.net.server --out <폴더> --method FF-MA --runner resident --device cuda --port 8000 --behind-proxy
 
 # 배포한 서버를 폰보다 먼저 확인
-python3 -m live.net.fake_phone --url "https://<주소>/#k=<열쇠>" --session <계약 세션 폴더> --limit 60
+python3 -m live.net.fake_phone --url "https://<주소>/#t=<열쇠>" --session <계약 세션 폴더> --limit 60
 # 녹화 재생, 지연 분해 예시, 시험
 python3 -m live.net.replay <폴더>/zz-misc/<세션>
 python3 -m live.net.bench --out /tmp/bench.json
 python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py live/tests/test_net_browser.py
 ```
 
-- `SYN-PTS`는 프레임 번호로 정답을 찾는다. 합성 장면의 장수(30초면 120장)를 넘기면 창 계산이 실패한다.
+- `SYN-PTS`는 프레임 번호로 정답을 찾는다. `live.net.server`를 직접 띄우면 합성 장면의 장수(30초면 120장)를 넘길 때 창 계산이 실패한다. `serve.py`는 정답을 앞뒤로 되풀이해 2,000장까지 늘려 둔다.
 - 기본 설정: 프리셋 `preview`(창 10 / 보폭 5), 첫 지도는 키프레임 3장에서, 늦은 프레임 정책 `wait`.
-- 접속 열쇠: 밖에서 닿는 주소로 띄우거나 `--behind-proxy`를 주면 무작위 열쇠가 주소 뒤(`#k=...`)에 붙는다. `#` 뒤는 HTTP 요청에 실리지 않아 중간 기록에 남지 않는다. 열쇠가 있는 사람은 누구나 접속하므로 주소를 공개된 곳에 올리지 않는다.
+- 접속 열쇠: 밖에서 닿는 주소로 띄우거나 `--behind-proxy`를 주면 무작위 열쇠가 주소 뒤(`#t=...`)에 붙는다(예전 `#k=`도 읽는다). `#` 뒤는 HTTP 요청에 실리지 않아 중간 기록에 남지 않는다. 열쇠가 있는 사람은 누구나 접속하므로 주소를 공개된 곳에 올리지 않는다.
 
 ## 3. HTTPS
 
@@ -57,6 +58,33 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | 터널 | 서버는 localhost에 띄우고 `cloudflared tunnel --url http://localhost:8000`. 인증서는 터널이 맡는다. `--behind-proxy`를 쓴다 |
 | 플랫폼 주소 | Hugging Face처럼 https 주소를 주는 곳. `--host 0.0.0.0` |
 | 직접 | 도메인 인증서를 `--cert`, `--key`로. 자체 서명 인증서는 아이폰이 웹소켓을 막을 수 있어 권하지 않는다 |
+
+### Hugging Face 작업으로 띄우기 (`STAGE=serve`)
+
+`tools/open_data/hf_job_entry.sh`가 환경을 준비하고 `serve.py`를 돌린다. 작업 로그에서 정해진 낱말로 시작하는 줄을 읽는다.
+
+| 줄 | 뜻 |
+|---|---|
+| `PHONE_URL=` | 폰에서 열 주소. 터널이 죽으면 새 주소가 다시 나온다 |
+| `SELFCHECK=ok` / `fail(단계: 이유)` | 작업 안에서 가짜 폰이 공개 주소(wss)로 짧은 세션을 끝까지 돌린 결과 |
+| `SESSION n:` | 끝난 세션의 요약 |
+| `MODEL=` `TUNNEL=` `CLOUDFLARED=` `UPLOAD=` `SERVER_END=` `SERVE=` | 단계별 상태와 실패 이유 |
+
+- 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 허용 목록으로 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
+- 점 지도에는 색이 있다. 찍은 장소의 모양은 점 지도에서도 알아볼 수 있다.
+- `SERVE_T2=1`은 프레임을 기다리는 틈에 구간 정제(L-005)를 한 조각씩 돌린다. CPU 스텁으로만 확인했고, 결과 화면은 폰에 보내지 않고 시간만 기록한다.
+- 이 컴퓨터에서 터널 없이 전체를 돌려 보기: `python3 -m live.net.serve --mode cpu --run /tmp/pw_serve --tag serve-test --public local --minutes 10`
+
+### 접속 제한
+
+| 항목 | 기본값 |
+|---|---|
+| 접속 열쇠 | 첫 메시지에서 확인. 틀리면 바로 끊는다. 같은 주소에서 1분에 10번 틀리면 1분 동안 읽지 않고 거절 |
+| 동시 연결 / 인사 전 대기 | 64 / 16개, 인사는 10초 안에 |
+| 메시지 크기 | 인사 전 16 KB, 그 뒤 2 MB. 조각 1,024개 |
+| 세션 | 5분, 1,500장, 400 MB, 디스크 여유 1 GB. 사진이 1분 동안 안 오면 끝냄. 넘으면 받은 데까지로 정상 종료 |
+| 잘못된 입력 | 깨진 JPEG(`bad_image`), 터무니없는 시각(`bad_time`), 잘못된 메시지는 그것만 버리고 기록 |
+| 끝난 세션의 결과 | 최근 8개를 기억해, 끊겼다 돌아온 폰에 다시 보낸다 |
 
 ## 4. 무엇을 재나
 
@@ -72,7 +100,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | `downlink` | 회선 | → 폰이 다 받음 |
 | `display` | 폰 | → 그린 다음 화면 갱신 |
 
-- **두 가지 전체 값**: `total_ms`는 모든 키프레임, `total_newest_frame_ms`는 갱신마다 가장 새로운 프레임. 뒤의 값이 L-002~L-004의 "지연 약 2초"와 견줄 수 있는 값이다. 앞의 값에는 창이 차기를 기다린 시간이 들어간다.
+- **두 가지 전체 값**: `total_ms`는 모든 키프레임, `total_newest_frame_ms`는 갱신마다 가장 새로운 프레임. 뒤의 값이 L-002~L-004의 "지연 약 2초"와 견줄 수 있는 값이다. 폰 화면의 "촬영→화면*"과 로그의 `e2e_newest_median`이 이 값이다. 앞의 값에는 창이 차기를 기다린 시간이 들어간다.
 - **시계 차이**: 핑을 여러 번 보내 왕복이 가장 짧은 것을 쓴다(그 시각 앞뒤 60초 안에서). 올라가는 길과 내려오는 길의 지연이 다르면 **차이의 절반만큼 틀리고, 핑으로는 알 수 없다**. 틀려도 `uplink`와 `downlink` 사이의 몫만 바뀐다. 둘의 합(`transport_ms`)과 전체는 시계 차이를 쓰지 않으므로 그대로다. 오차 한계는 왕복의 절반(`uncertainty_ms`)이다.
 - **빠지는 시간**: `t_capture_src`가 `page`면 카메라 센서에서 페이지까지의 지연이 빠진다. `display`는 그린 뒤 다음 애니메이션 프레임까지라, 화면이 실제로 빛나는 시점보다 이르다.
 - 서버의 받은 시각은 파이썬 이벤트 루프가 찍는다. `inproc` 실행에서는 계산이 루프를 막아 몇~수십 ms 늦을 수 있다. 측정에는 `resident`를 쓴다.

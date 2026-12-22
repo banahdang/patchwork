@@ -20,12 +20,15 @@ So such a folder cannot slip into the shared store. ``live.net.source.RecordedSo
 from __future__ import annotations
 
 import csv
+import io
 import json
 import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from PIL import Image
 
 from contracts import conventions as cv
 from live.net.protocol import FrameIn
@@ -42,6 +45,18 @@ def _iso(utc_ms: float) -> str:
 def device_token(model: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", str(model).lower()).strip("-")[:20].strip("-")
     return s if len(s) >= 2 else "phone"
+
+
+def readable(f: FrameIn) -> bool:
+    """The JPEG decodes completely and has the size its header names (one broken picture used to end the session, QA L-006 L2)."""
+    try:
+        with Image.open(io.BytesIO(f.jpeg)) as im:
+            if im.format != "JPEG" or im.size != (f.w, f.h):  # before decoding: the size is bounded by the protocol
+                return False
+            im.load()
+        return True
+    except Exception:  # noqa: BLE001 - whatever the decoder says about bytes from the network
+        return False
 
 
 class SessionRecorder:
@@ -79,7 +94,7 @@ class SessionRecorder:
             return "too_small"
         if self.size is not None and (f.w, f.h) != self.size:
             return "size_changed"  # the phone was turned: one session = one image size
-        return None
+        return None if readable(f) else "bad_image"
 
     def store(self, f: FrameIn, arrival: float, t_recv: float, t_release: float) -> Path:
         if self.size is None:

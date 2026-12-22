@@ -26,6 +26,8 @@ from live.net import PROTOCOL, PROTOCOL_VERSION
 
 MAX_HEADER = 1 << 20
 MAX_SEQ = 999_999  # rgb/{frame_id:06d}.jpg
+MAX_PHONE_MS = 1e11  # performance.now(): three years
+MAX_SIDE = 4096  # px
 MODES = ("gum", "webxr", "synthetic")  # getUserMedia | WebXR camera-access | fake phone
 
 
@@ -50,8 +52,8 @@ def unpack(data: bytes) -> tuple:
 def _obj(raw) -> dict:
     try:
         h = json.loads(raw)
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise ProtocolError(f"bad JSON: {exc}") from None
+    except (ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
+        raise ProtocolError(f"bad JSON: {type(exc).__name__}: {exc}"[:200]) from None
     if not isinstance(h, dict) or not isinstance(h.get("type"), str):
         raise ProtocolError("message without type")
     return h
@@ -67,9 +69,21 @@ def dumps(obj: dict) -> str:
 
 def num(d: dict, key: str, lo: float = -math.inf, hi: float = math.inf) -> float:
     v = d.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:
-        raise ProtocolError(f"{key}: not a number in [{lo}, {hi}]: {v!r}")
-    return float(v)
+    try:
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and lo <= v <= hi:
+            return float(v)
+    except OverflowError:  # an integer too large for a float
+        pass
+    raise ProtocolError(f"{key}: not a number in [{lo}, {hi}]: {str(v)[:60] if isinstance(v, (float, str)) else type(v).__name__}")
+
+
+def plain(v):
+    """JSON value with every string writable as UTF-8 (``"\\ud800"`` is valid JSON but not a character)."""
+    if isinstance(v, str):
+        return v.encode("utf-8", "replace").decode()
+    if isinstance(v, dict):
+        return {plain(k): plain(x) for k, x in v.items()}
+    return [plain(x) for x in v] if isinstance(v, list) else v
 
 
 def _nums(v, n: int, key: str) -> list:
@@ -79,6 +93,7 @@ def _nums(v, n: int, key: str) -> list:
 
 
 def check_hello(h: dict) -> dict:
+    h = plain(h)
     if h.get("type") != "hello" or h.get("protocol") != PROTOCOL:
         raise ProtocolError("first message must be hello of " + PROTOCOL)
     if str(h.get("v", "")).split(".")[:2] != PROTOCOL_VERSION.split(".")[:2]:  # 0.x: a minor bump may break
@@ -93,7 +108,7 @@ def check_hello(h: dict) -> dict:
     clk = h.get("clock")
     if not isinstance(clk, dict):
         raise ProtocolError("clock missing")
-    num(clk, "t_ms", 0), num(clk, "utc_ms", 0, 4.1e12)
+    num(clk, "t_ms", 0, MAX_PHONE_MS), num(clk, "utc_ms", 0, 4.1e12)
     if not isinstance(h.get("device"), dict):
         raise ProtocolError("device missing")
     return h
@@ -130,9 +145,9 @@ def parse_frame(h: dict, payload: bytes) -> FrameIn:
     if payload[:3] != b"\xff\xd8\xff":
         raise ProtocolError("frame payload is not a JPEG")
     seq = int(num(h, "seq", 0, MAX_SEQ))
-    w, hh = int(num(h, "w", 16, 8192)), int(num(h, "h", 16, 8192))
-    tc, ts = num(h, "t_capture", 0), num(h, "t_send", 0)
-    f = FrameIn(seq, _fixed(tc / 1000.0, 6), tc, ts, w, hh, payload, str(h.get("t_capture_src", ""))[:24], dropped=int(num(h, "dropped", 0)) if "dropped" in h else 0)
+    w, hh = int(num(h, "w", 16, MAX_SIDE)), int(num(h, "h", 16, MAX_SIDE))
+    tc, ts = num(h, "t_capture", 0, MAX_PHONE_MS), num(h, "t_send", 0, MAX_PHONE_MS)
+    f = FrameIn(seq, _fixed(tc / 1000.0, 6), tc, ts, w, hh, payload, plain(str(h.get("t_capture_src", "")))[:24], dropped=int(num(h, "dropped", 0)) if "dropped" in h else 0)
     if h.get("pose") is not None:
         p = h["pose"]
         if not isinstance(p, dict):
@@ -157,7 +172,7 @@ def parse_frame(h: dict, payload: bytes) -> FrameIn:
         g = h["gps"]
         if not isinstance(g, dict):
             raise ProtocolError("gps must be an object")
-        f.gps = {"t_utc": num(g, "t_utc_ms", 0) / 1000.0, "lat": num(g, "lat", -90, 90), "lon": num(g, "lon", -180, 180),
+        f.gps = {"t_utc": num(g, "t_utc_ms", 0, 4.1e12) / 1000.0, "lat": num(g, "lat", -90, 90), "lon": num(g, "lon", -180, 180),
                  **{k: (num(g, k) if g.get(k) is not None else None) for k in ("alt", "h_acc", "v_acc", "speed", "heading")}}
     return f
 

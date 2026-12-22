@@ -20,9 +20,18 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--ink); font
 #map { position:absolute; inset:0; width:100%; height:100%; touch-action:none; display:block; }
 .tag { position:absolute; left:10px; top:8px; font-size:13px; color:var(--ink); background:rgba(15,20,22,.7); padding:2px 8px; border-radius:6px; pointer-events:none; }
 #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; color:var(--dim); padding:24px; pointer-events:none; }
+.sheet { position:absolute; inset:0; z-index:4; display:none; flex-direction:column; background:var(--bg); padding:calc(20px + env(safe-area-inset-top)) 20px calc(16px + env(safe-area-inset-bottom)); overflow-y:auto; }
+.sheet.open { display:flex; } .sheet h1 { font-size:26px; line-height:1.25; margin:0 0 14px; } .sheet .grow { flex:1; min-height:14px; } .sheet .row { display:flex; gap:10px; }
+.sheet .main { flex:1; font-size:21px; background:var(--go); color:#06251a; }
+#intro ol { margin:0; padding:0; list-style:none; } #intro li { padding:13px 0; border-top:1px solid #2a3438; font-size:18px; } #intro li small { display:block; color:var(--dim); font-size:15px; }
+#intro li.first { color:#ffd98a; font-weight:700; } #intro li.first small { font-weight:400; }
+#warn { color:#ffb0a8; font-size:16px; margin:10px 0 0; } #warn:empty { display:none; }
+#done table { width:100%; border-collapse:collapse; font-size:17px; } #done td { padding:11px 0; border-top:1px solid #2a3438; } #done td:last-child { text-align:right; font-weight:700; font-size:20px; font-variant-numeric:tabular-nums; white-space:nowrap; padding-left:12px; }
+#done td small { display:block; color:var(--dim); font-size:14px; } #donemsg { margin:0 0 14px; color:var(--dim); } #donemsg.bad { color:#ffb0a8; }
 #stats { display:grid; grid-template-columns:repeat(4,1fr); gap:1px; background:#2a3438; font-variant-numeric:tabular-nums; }
 #stats div { background:var(--panel); padding:6px 4px; text-align:center; }
 #stats b { display:block; font-size:18px; } #stats span { font-size:12px; color:var(--dim); }
+#foot { padding:4px 14px 0; font-size:12px; color:var(--dim); }
 #msg { min-height:24px; padding:4px 14px; font-size:14px; color:var(--dim); }
 #msg.bad { color:#ffb0a8; }
 #keys { display:flex; gap:10px; padding:6px 14px 12px; }
@@ -39,19 +48,43 @@ body.xr, body.xr #app { background:transparent; } body.xr #cam { visibility:hidd
 <body>
 <div id="app">
   <div id="bar"><i id="dot"></i><span id="state">준비</span></div>
-  <div id="cam"><video id="video" playsinline muted autoplay></video><div class="tag">카메라</div></div>
+  <div id="cam"><video id="video" playsinline muted autoplay></video><div class="tag" id="camtag">카메라</div></div>
   <div id="mapbox"><canvas id="map"></canvas><div class="tag" id="maptag">3D 지도</div><div id="empty">시작을 누르고 천천히 걸으며 찍으면<br>여기에 3D 점이 쌓입니다</div></div>
   <div id="stats">
-    <div><b id="s-total">–</b><span>촬영→화면</span></div>
+    <div><b id="s-total">–</b><span>촬영→화면*</span></div>
     <div><b id="s-link">–</b><span>전송 왕복</span></div>
     <div><b id="s-sent">0</b><span>보낸 프레임</span></div>
     <div><b id="s-drop">0</b><span>버린 프레임</span></div>
   </div>
+  <div id="foot">* 가장 새 프레임 기준</div>
   <div id="msg"></div>
   <div id="keys"><button id="go">시작</button><button id="opt" aria-label="설정">설정</button></div>
+  <div id="intro" class="sheet open">
+    <h1>폰으로 찍으면<br>3D 지도가 쌓입니다</h1>
+    <ol>
+      <li class="first">사람이 없는 본인 공간만 찍어 주세요<small>사진은 서버로 전송됩니다. 사람, 화면, 서류가 보이지 않게 하세요.</small></li>
+      <li>폰을 세로로 드세요<small>찍는 동안 가로로 돌리지 않습니다.</small></li>
+      <li>옆으로 천천히 움직이세요<small>한자리에서 돌기만 하면 3D가 잘 안 됩니다. 밝은 곳에서 30~40초가 좋습니다.</small></li>
+    </ol>
+    <p id="warn"></p>
+    <div class="grow"></div>
+    <div class="row"><button id="go0" class="main">시작</button><button id="opt0">설정</button></div>
+  </div>
+  <div id="done" class="sheet">
+    <h1 id="donehead">끝났습니다</h1>
+    <p id="donemsg"></p>
+    <table>
+      <tr><td>보낸 프레임<small id="d-kept"></small></td><td id="d-sent">–</td></tr>
+      <tr><td>촬영→화면<small>갱신마다 가장 새 프레임, 중앙값</small></td><td id="d-total">–</td></tr>
+      <tr><td>촬영→화면, 모든 키프레임<small>계산에 모이기를 기다린 시간 포함, 중앙값</small></td><td id="d-all">–</td></tr>
+      <tr><td>전송 왕복<small>중앙값</small></td><td id="d-link">–</td></tr>
+    </table>
+    <div class="grow"></div>
+    <div class="row"><button id="again" class="main">다시 찍기</button><button id="look">3D 보기</button></div>
+  </div>
   <div id="set">
     <label>촬영 방식<select id="mode"><option value="gum">카메라만 (모든 폰)</option><option value="webxr" disabled>AR 자세 포함 (안드로이드 크롬)</option></select></label>
-    <label>초당 장수<select id="fps"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+    <label>초당 장수<select id="fps"><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
     <label>사진 긴 변<select id="side"><option value="518">518</option><option value="640" selected>640</option><option value="960">960</option></select></label>
     <label>JPEG 품질<select id="quality"><option value="0.6">60</option><option value="0.75" selected>75</option><option value="0.9">90</option></select></label>
     <label>위치(GPS) 함께 기록<input type="checkbox" id="gps"></label>
