@@ -1,0 +1,153 @@
+"""The phone page in headless Chrome with a fake camera: page -> server -> page (skipped without playwright / Chrome).
+
+Not a phone: a desktop browser engine with phone-sized window; the WebXR test uses a stand-in for ``navigator.xr``.
+"""
+
+import asyncio
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from live.net.replay import replay
+from live.net.server import LiveServer, ServerConfig
+from live.net.sim import BadNetwork, Link
+
+try:
+    from playwright.async_api import async_playwright
+except ImportError:
+    async_playwright = None
+
+CHROME = next((p for p in (shutil.which("google-chrome"), shutil.which("chromium"), "/opt/pw-browsers/chromium") if p and Path(p).is_file()), None)
+pytestmark = pytest.mark.skipif(async_playwright is None or CHROME is None, reason="needs playwright and Chrome")
+FLAGS = ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--no-sandbox", "--disable-background-networking", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+
+
+def write_y4m(session, path, fps=4):
+    """The synthetic session as the fake camera's film (4:2:0)."""
+    from PIL import Image
+
+    files = sorted((Path(session) / "rgb").iterdir())
+    with open(path, "wb") as f:
+        for k, p in enumerate(files):
+            a = Image.open(p).convert("YCbCr")
+            if k == 0:
+                f.write(f"YUV4MPEG2 W{a.width} H{a.height} F{fps}:1 Ip A1:1 C420jpeg\n".encode())
+            y, cb, cr = a.split()
+            half = (a.width // 2, a.height // 2)
+            f.write(b"FRAME\n" + np.asarray(y).tobytes() + np.asarray(cb.resize(half)).tobytes() + np.asarray(cr.resize(half)).tobytes())
+    return path
+
+
+async def until(page, expr, timeout=60.0):
+    """Poll from outside: the page's own content policy forbids eval, which ``wait_for_function`` needs."""
+    for _ in range(int(timeout / 0.1)):
+        if await page.evaluate(expr):
+            return
+        await asyncio.sleep(0.1)
+    raise TimeoutError(f"{expr}; page says: {await page.evaluate('document.body.innerText')}")
+
+
+async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot=None, fps="4", finish_shot=None, link=None):
+    srv = LiveServer(ServerConfig(out=out, truth=synth["truth"], token="k1"))
+    port = await srv.start()
+    await srv.ready.wait()
+    net = BadNetwork(port, *link) if link else None
+    if net:
+        port = await net.start()
+    async with async_playwright() as pw:
+        b = await pw.chromium.launch(executable_path=CHROME, args=FLAGS + [f"--use-file-for-fake-video-capture={film}"])
+        ctx = await b.new_context(viewport={"width": 360, "height": 780}, device_scale_factor=2, is_mobile=True, has_touch=True, locale="ko-KR", permissions=["camera"])
+        page = await ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "favicon" not in m.text else None)
+        if init_js:
+            await page.add_init_script(init_js)
+        await page.goto(f"http://127.0.0.1:{port}/#k=k1")
+        await page.click("#opt")
+        await page.select_option("#fps", fps)
+        if mode != "gum":
+            await page.select_option("#mode", mode)
+        await page.click("#setclose")
+        await page.click("#go")
+        await until(page, "window.liveNet.maps >= 1")
+        await asyncio.sleep(seconds)
+        if shot:
+            await page.screenshot(path=shot)
+        drawn = await page.evaluate("""() => new Promise((ok) => requestAnimationFrame(() => { const c = document.getElementById('map'); const t = document.createElement('canvas');
+            t.width = c.width; t.height = c.height; window.dispatchEvent(new Event('resize')); requestAnimationFrame(() => { const g = t.getContext('2d'); g.drawImage(c, 0, 0);
+            const d = g.getImageData(0, 0, t.width, t.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; ok(n); }); }))""")
+        await page.click("#go")
+        await until(page, "window.liveNet.final !== null")
+        if finish_shot:
+            await page.screenshot(path=finish_shot)
+        info = await page.evaluate("({sent: liveNet.sent, dropped: liveNet.dropped, maps: liveNet.maps, src: liveNet.cameraTimeSource, text: document.getElementById('msg').textContent})")
+        await b.close()
+    await srv.stop()
+    if net:
+        await net.stop()
+    return srv.last_result, info, errors, drawn
+
+
+def test_page_round_trip_with_fake_camera(synth, tmp_path):
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    res, info, errors, drawn = asyncio.run(page_session(synth, tmp_path / "out", film, 4.0))
+    assert not errors, errors
+    assert res["error"] is None and info["maps"] >= 2 and res["source"]["released"] == info["sent"] >= 10
+    lat = res["latency"]
+    assert lat["n_shown"] == lat["n_keyframes"] >= 3 and lat["total_ms"]["median"] > 0 and lat["clock"]["n_pings"] >= 5
+    assert abs(lat["legs_ms"]["uplink"]["median"]) < 60 and drawn > 500  # localhost; points really on the canvas
+    assert "서버에 저장했습니다" in info["text"]
+    assert replay(res["session_dir"])["same"]
+
+
+def test_page_skips_frames_on_a_slow_uplink(synth, tmp_path):
+    """4 fps of about 12 kB need 0.4 Mbit/s; the link has 0.2: the page sends fewer frames instead of falling behind."""
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    res, info, errors, _ = asyncio.run(page_session(synth, tmp_path / "out", film, 5.0, link=(Link(20, mbps=0.2), Link(20))))
+    assert not errors and res["error"] is None
+    assert info["dropped"] >= 3 and res["source"]["lost"] == 0 and res["source"]["released"] == info["sent"]
+    assert res["latency"]["legs_ms"]["uplink"]["max"] < 6000
+
+
+FAKE_XR = """
+(() => { // stand-in for an ARCore phone: camera image = red on top, blue below; the camera moves along +x
+  const P = [1.5, 0, 0, 0, 0, 2.0, 0, 0, 0.02, -0.01, -1.0002, -1, 0, 0, -0.20002, 0];
+  class Session extends EventTarget {
+    updateRenderState(s) { this.renderState = s; } requestReferenceSpace(t) { return Promise.resolve({ t }); }
+    requestAnimationFrame(f) { return requestAnimationFrame((t) => { const x = t / 1000; f(t, { getViewerPose: () => ({ emulatedPosition: false, views: [{ camera: { width: 320, height: 240 },
+      projectionMatrix: new Float32Array(P), transform: { position: { x, y: 1.5, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } }] }) }); }); }
+    end() { this.dispatchEvent(new Event('end')); return Promise.resolve(); }
+  }
+  Object.defineProperty(navigator, 'xr', { value: { isSessionSupported: async () => true, requestSession: async () => { const s = new Session(); s.renderState = {}; return s; } } });
+  WebGL2RenderingContext.prototype.makeXRCompatible = async () => {};
+  window.XRWebGLLayer = class { constructor() { this.framebuffer = null; } };
+  window.XRWebGLBinding = class { constructor(s, gl) { this.gl = gl; } getCameraImage() { const gl = this.gl; if (!this.t) { this.t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 255, 255, 255, 0, 0, 255])); // GL rows: bottom first
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); } return this.t; } };
+})();
+"""
+
+
+def test_webxr_path_sends_pose_and_intrinsics(synth, tmp_path):
+    from PIL import Image
+
+    from contracts import conventions as cv
+    from recon.eval.session import load_session
+
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    res, info, errors, _ = asyncio.run(page_session(synth, tmp_path / "out", film, 2.0, mode="webxr", init_js=FAKE_XR))
+    assert not errors, errors
+    assert res["error"] is None and res["capture"]["mode"] == "webxr" and info["src"] == "xr_frame"
+    s = load_session(res["session_dir"], validate=False)
+    assert s.pose_source == "arcore" and s.meta["world_frame"]["type"] == "webxr_local_floor"
+    assert np.allclose(s.device_T[:, 1, 3], 1.5) and (np.diff(s.device_T[:, 0, 3]) > 0).all()
+    P = [1.5, 0, 0, 0, 0, 2.0, 0, 0, 0.02, -0.01, -1.0002, -1, 0, 0, -0.20002, 0]
+    K = cv.webxr_projection_to_intrinsics(P, 320, 240)
+    assert all(abs(s.intrinsics[k] - K[k]) < 1e-3 for k in K)
+    a = np.asarray(Image.open(s.rgb[s.frame_ids[0]]).convert("RGB"))
+    assert a.shape == (240, 320, 3) and a[20, 160, 0] > 200 and a[220, 160, 2] > 200  # upright
+    assert replay(res["session_dir"])["same"]

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0f1416">
+<link rel="icon" href="data:,">
+<title>실시간 3D 촬영</title>
+<style>
+:root { --bg:#0f1416; --panel:#1a2225; --ink:#eef3f2; --dim:#9fb0af; --go:#2fb67c; --stop:#e2574c; --warn:#f0b23e; }
+* { box-sizing:border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--ink); font:16px/1.4 system-ui, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; overscroll-behavior:none; }
+#app { position:fixed; inset:0; display:flex; flex-direction:column; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+#bar { display:flex; align-items:center; gap:8px; padding:10px 14px 6px; font-weight:600; }
+#dot { width:12px; height:12px; border-radius:50%; background:var(--dim); flex:none; }
+#dot.ok { background:var(--go); } #dot.warn { background:var(--warn); } #dot.bad { background:var(--stop); }
+#cam { position:relative; flex:0 0 34%; background:#000; overflow:hidden; }
+#cam video { width:100%; height:100%; object-fit:contain; display:block; }
+#mapbox { position:relative; flex:1 1 auto; min-height:0; }
+#map { position:absolute; inset:0; width:100%; height:100%; touch-action:none; display:block; }
+.tag { position:absolute; left:10px; top:8px; font-size:13px; color:var(--ink); background:rgba(15,20,22,.7); padding:2px 8px; border-radius:6px; pointer-events:none; }
+#empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; color:var(--dim); padding:24px; pointer-events:none; }
+#stats { display:grid; grid-template-columns:repeat(4,1fr); gap:1px; background:#2a3438; font-variant-numeric:tabular-nums; }
+#stats div { background:var(--panel); padding:6px 4px; text-align:center; }
+#stats b { display:block; font-size:18px; } #stats span { font-size:12px; color:var(--dim); }
+#msg { min-height:24px; padding:4px 14px; font-size:14px; color:var(--dim); }
+#msg.bad { color:#ffb0a8; }
+#keys { display:flex; gap:10px; padding:6px 14px 12px; }
+button { font:inherit; font-weight:700; color:#fff; background:#33444a; border:0; border-radius:14px; min-height:60px; padding:0 18px; }
+#go { flex:1; font-size:21px; background:var(--go); color:#06251a; } #go.on { background:var(--stop); color:#fff; } button:disabled { opacity:.5; }
+#set { position:absolute; inset:auto 0 0 0; background:var(--panel); border-radius:18px 18px 0 0; padding:18px 18px calc(18px + env(safe-area-inset-bottom)); display:none; z-index:5; }
+#set.open { display:block; }
+#set label { display:flex; justify-content:space-between; align-items:center; gap:12px; min-height:52px; }
+#set select, #set input[type=checkbox] { font:inherit; min-height:42px; min-width:42px; background:#26323a; color:var(--ink); border:1px solid #42545a; border-radius:10px; padding:0 10px; }
+#set button { width:100%; margin-top:8px; }
+body.xr, body.xr #app { background:transparent; } body.xr #cam { visibility:hidden; } body.xr #mapbox { background:rgba(15,20,22,.75); } body.xr #bar { background:rgba(15,20,22,.75); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar"><i id="dot"></i><span id="state">준비</span></div>
+  <div id="cam"><video id="video" playsinline muted autoplay></video><div class="tag">카메라</div></div>
+  <div id="mapbox"><canvas id="map"></canvas><div class="tag" id="maptag">3D 지도</div><div id="empty">시작을 누르고 천천히 걸으며 찍으면<br>여기에 3D 점이 쌓입니다</div></div>
+  <div id="stats">
+    <div><b id="s-total">–</b><span>촬영→화면</span></div>
+    <div><b id="s-link">–</b><span>전송 왕복</span></div>
+    <div><b id="s-sent">0</b><span>보낸 프레임</span></div>
+    <div><b id="s-drop">0</b><span>버린 프레임</span></div>
+  </div>
+  <div id="msg"></div>
+  <div id="keys"><button id="go">시작</button><button id="opt" aria-label="설정">설정</button></div>
+  <div id="set">
+    <label>촬영 방식<select id="mode"><option value="gum">카메라만 (모든 폰)</option><option value="webxr" disabled>AR 자세 포함 (안드로이드 크롬)</option></select></label>
+    <label>초당 장수<select id="fps"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+    <label>사진 긴 변<select id="side"><option value="518">518</option><option value="640" selected>640</option><option value="960">960</option></select></label>
+    <label>JPEG 품질<select id="quality"><option value="0.6">60</option><option value="0.75" selected>75</option><option value="0.9">90</option></select></label>
+    <label>위치(GPS) 함께 기록<input type="checkbox" id="gps"></label>
+    <button id="setclose">닫기</button>
+  </div>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -16,7 +16,8 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_ca
 LIVE_ALLOWED = {"contracts", "recon", "live", "numpy", "scipy", "PIL", "pytest"}
 # optional imports inside try/except, only where the module runs in a method environment (L-002 resident server:
 # seeding and cache release of torch when the wrapper uses it)
-LIVE_OPTIONAL = {"live/resident.py": {"torch"}}
+LIVE_OPTIONAL = {"live/resident.py": {"torch"},
+                 "live/tests/test_net_browser.py": {"playwright"}}  # L-006: headless check of the phone page, skipped without it
 
 
 def _imports(path: Path) -> set[str]:

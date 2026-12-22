@@ -1,0 +1,68 @@
+# 전송 프로토콜 `patchwork-live-net` 0.1
+
+폰과 서버는 웹소켓 하나(`/ws`)로 주고받는다. 구현은 `protocol.py`(서버·시험용 폰)와 `web/app.js`(폰 페이지)다.
+
+- **글 메시지**: JSON 객체 하나. `type`이 종류다. 모르는 `type`은 무시한다.
+- **이진 메시지**(`frame`, `map`): `머리 길이(u32, 리틀 엔디언)` + `머리(JSON)` + `본문`.
+- **시각**: 모두 밀리초. 폰이 적는 값은 폰 시계(`performance.now()`), 서버가 적는 값은 서버 시계(유닉스 시각, 뒤로 가지 않음)다. 환산은 서버의 `timing.py`가 한다.
+- **자세**: 계약의 정준 규약 `patchwork-gl-c2w-v1`(WebXR이 주는 그대로). 폰은 투영 행렬을 그대로 보내고, 초점 거리 환산은 서버가 `contracts.conventions`로 한다.
+- **버전**: `v`의 앞 두 자리가 같아야 접속된다(0.x에서는 둘째 자리가 바뀌면 호환되지 않는다).
+
+## 폰 → 서버
+
+| type | 언제 | 내용 |
+|---|---|---|
+| `hello` | 첫 메시지 | `protocol`, `v`, `token`(접속 열쇠), `device{id, model, platform, ua}`, `clock{t_ms, utc_ms}`, `pose_convention`, `capture{mode: gum·webxr·synthetic, fps, long_side, quality, reference_space}`. 다시 이을 때는 `resume`(열쇠)만 더 보낸다 |
+| `ping` | 연결 직후 8번, 이후 2초마다 | `t0` |
+| `clock` | `pong`을 받은 직후 | `samples: [[t0, t1, t2, t3], ...]` |
+| `frame`(이진) | 초당 2~5장 | 머리: `seq`(0부터, 보낸 것만 셈), `t_capture`, `t_capture_src`, `t_send`, `w`, `h`, `dropped`(폰이 건너뛴 수), 선택: `pose{p[3], q[xyzw]}`, `projection[16]` 또는 `intrinsics{fx,fy,cx,cy}`, `gps{t_utc_ms, lat, lon, alt, h_acc, v_acc, speed, heading}`. 본문: JPEG |
+| `shown` | 지도를 화면에 그린 뒤 | `map_id`, `t_recv`(메시지를 다 받은 때), `t_shown` |
+| `stop` | 정지 | `last_seq` |
+
+`t_capture_src`: `captureTime`(브라우저가 준 카메라 촬영 시각), `page`(페이지가 프레임을 받은 때: 카메라 내부 지연이 빠진다), `xr_frame`(WebXR 프레임 시각), `synthetic`.
+
+## 서버 → 폰
+
+| type | 언제 | 내용 |
+|---|---|---|
+| `welcome` | 접속 수락 | `session_id`, `resume`(다시 이을 열쇠), `resumed`, `next_seq`, `t_server`, `method`, `preset`, `window`, `stride`, `resume_timeout_s` |
+| `pong` | `ping`마다 | `t0`, `t1`(받은 때), `t2`(답한 때) |
+| `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`closed` |
+| `map`(이진) | 지도 갱신마다 | 아래 |
+| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed` |
+| `final` | 저장이 끝난 뒤 | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `legs_ms`, `error` |
+| `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`(`retry_s` 뒤 다시), `token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
+| `refined` | **예약**(L-005의 T2) | 구간 정제본 알림 자리. 제안하는 형: `segment`, `frame_range[2]`, `format`, `n_splats`, `bytes`, `url`. v0 서버는 보내지 않고, 페이지는 받아도 무시한다 |
+
+### `map` 메시지
+
+머리: `map_id`, `update`(파이프라인 갱신 번호), `covers`(이 메시지까지 받으면 다 보이는 갱신), `reset`(참이면 폰의 지도를 비우고 시작), `more`(같은 갱신의 점이 더 온다), `voxel`, `n`, `n_removed`, `n_total`, `origin[3]`, `step[3]`, `cams`(새 카메라: `[frame_id, x, y, z, qx, qy, qz, qw]`), `tracking`, `t_ready`, `t_send`.
+
+본문(이 순서): 지울 번호 `u32 × n_removed`, 번호 `u32 × n`, 위치 `u16 × 3n`(값 = `origin + 정수 × step`), 색 `u8 × 3n`, 신뢰도 `u8 × n`(255 = 1). **점 하나에 14바이트**다.
+
+- 처음 보이는 점과, 위치가 복셀의 1/4 넘게 움직였거나 신뢰도가 0.1 이상, 색이 16 이상 바뀐 점만 보낸다.
+- 한 메시지는 최대 4만 점(560 KB). 넘으면 나눠 보낸다.
+- 폰이 앞의 것을 그렸다고 알린 뒤(또는 3초 뒤)에 다음 것을 보낸다. 그 사이 갱신이 여러 번이면 마지막 상태와의 차이만 간다.
+- 지도 복셀이 커지거나(메모리 상한) 다시 접속하면 `reset`으로 전부 다시 보낸다.
+- 위치 좌표의 축척과 방향은 첫 창의 모델 세계다. 미터가 아니다.
+
+## 순서와 손실
+
+웹소켓은 한 연결 안에서 순서를 지키므로, 빠지거나 뒤바뀌는 일은 연결이 끊길 때 생긴다.
+
+- 서버는 `seq` 순서대로만 파이프라인에 넘긴다. 빈 번호가 있으면 0.4초 기다리고, 그래도 없으면 잃은 것으로 친다. 그 뒤에 온 프레임은 `late`로 버린다.
+- 폰은 `ack`를 받지 못한 프레임을 갖고 있다가, 다시 이으면 그것부터 보낸다. 서버는 중복을 버린다.
+- 연결이 끊겨도 세션은 30초 남는다. 그 안에 다시 잇지 못하면 받은 데까지로 끝내고 저장한다. 폰이 15초 동안 조용하면 끊긴 것으로 본다.
+- 회선이 느리면 폰이 덜 보낸다. 답을 받지 못한 프레임이 1.5초치를 넘으면 새 프레임을 건너뛴다(`dropped`).
+
+## 대역폭 (추정)
+
+JPEG 크기는 화소당 1.2비트로 **가정**했다(품질 75, 세로 4:3). 실제 사진은 장면에 따라 이 값의 절반에서 두 배까지 갈 수 있다. 폰에서 잰 값이 아니다.
+
+| 긴 변 | 한 장 | 2 fps | 3 fps(기본) | 5 fps |
+|---|---|---|---|---|
+| 518 px | 약 30 KB | 0.5 Mbit/s | 0.7 | 1.2 |
+| 640 px(기본) | 약 46 KB | 0.7 | 1.1 | 1.8 |
+| 960 px | 약 104 KB | 1.7 | 2.5 | 4.1 |
+
+모델 입력이 긴 변 518 px이므로 640 px보다 크게 보내도 지금은 정확도 이득을 기대하기 어렵다(추정). 내려오는 지도는 갱신 한 번에 5천~1만 점이면 70~150 KB, 2.5초마다면 0.2~0.5 Mbit/s다(합성 장면에서 잰 크기). 상한 4만 점이면 약 1.8 Mbit/s다.

@@ -1,0 +1,502 @@
+"""Live server: serves the phone page, receives camera frames, runs the unchanged pipeline, sends the map back.
+
+    python3 -m live.net.server --method SYN-PTS --truth <truth.npz> --out /tmp/pw_net          # CPU stand-in, localhost
+    python3 -m live.net.server --method FF-MA --runner resident --device cuda --host 0.0.0.0 --port 8000 --out <dir>
+
+One process, one port (HTTP + WebSocket ``/ws``), one capture session at a time (v0). The model is loaded once at
+start and stays loaded between sessions. Threads: the event loop (network, recording, clocks) and one pipeline thread.
+Phones need HTTPS for the camera: put a TLS proxy or tunnel in front, or pass --cert / --key (README section 3).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import json
+import secrets
+import ssl
+import sys
+import threading
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from live.controls import PRESETS, Settings, from_preset
+from live.net import PROTOCOL, PROTOCOL_VERSION, SCHEMA
+from live.net import protocol as P
+from live.net.observe import ObservedCaller, run_observed
+from live.net.recorder import SessionRecorder
+from live.net.source import NetworkSource
+from live.net.timing import ClockSync, LatencyLog, server_ms
+from live.net.ws import WebSocket, WsClosed, parse_headers, upgrade_response
+from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
+
+WEB = Path(__file__).resolve().parent / "web"
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/xr.js": ("xr.js", "text/javascript; charset=utf-8")}
+HEADERS = ("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+           "Permissions-Policy: camera=(self), geolocation=(self), xr-spatial-tracking=(self)\r\n"
+           "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; "
+           "connect-src 'self' ws: wss:\r\n")
+
+
+@dataclass
+class ServerConfig:
+    out: Path
+    method: str = "SYN-PTS"
+    runner: str = "inproc"
+    device: str = "cpu"
+    truth: Optional[Path] = None
+    weights: Optional[str] = None
+    settings: Settings = field(default_factory=lambda: from_preset("preview", warm_start=3))
+    host: str = "127.0.0.1"
+    port: int = 0  # 0 = any free port
+    token: Optional[str] = None
+    cert: Optional[Path] = None
+    key: Optional[Path] = None
+    reorder_wait_s: float = 0.4
+    resume_timeout_s: float = 30.0
+    idle_timeout_s: float = 15.0
+    max_points: int = 40_000  # points per map message
+    call_timeout_s: float = 120.0
+    load_timeout_s: float = 1800.0
+    warmup_size: tuple = (480, 640)
+    recorder: dict = field(default_factory=dict)  # scene_code, method_code, tz, area_id
+
+
+class LiveSession:
+    """One capture: outlives a dropped connection for ``resume_timeout_s``."""
+
+    def __init__(self, server: "LiveServer", hello: dict):
+        cfg = server.cfg
+        self.server, self.cfg, self.loop = server, cfg, asyncio.get_running_loop()
+        self.token = secrets.token_urlsafe(16)
+        self.rec = SessionRecorder(cfg.out, hello, **cfg.recorder)
+        self.clock = ClockSync()
+        self.log = LatencyLog(self.clock)
+        self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr)
+        self.enc = P.DeltaEncoder(cfg.max_points)
+        self.ws: Optional[WebSocket] = None
+        self.detached_at: Optional[float] = None
+        self.last_heard = server_ms()
+        self.n_connections = 0
+        self.snap: Optional[P.MapSnapshot] = None  # newest, set by the pipeline thread
+        self.new_map, self.shown = asyncio.Event(), asyncio.Event()
+        self.map_id = 0
+        self.covered = self.last_covers = -1  # newest update completely sent / on the wire now
+        self.state = self.error = None
+        self.phone_dropped = 0
+        self.failed_calls = 0
+        self.busy_since: Optional[float] = None
+        self.last_load: Optional[float] = None
+        self.done = asyncio.Event()
+        self.stopped_by = None
+        self.events: list = []
+        self.thread = threading.Thread(target=self._pipeline, name="live-pipeline", daemon=True)
+        self.tasks = [asyncio.create_task(c) for c in (self._ticker(), self._map_sender(), self._finisher())]
+        self.pipeline_done = asyncio.Event()
+        self.thread.start()
+
+    # ------------------------------------------------------------------ pipeline thread
+    def _pipeline(self) -> None:
+        c = self.server.caller
+        c.on_call = self._on_call
+        try:
+            self.state = run_observed(self.src, self.cfg.settings, c, self._on_update)
+        except BaseException as exc:  # noqa: BLE001 - the recording must still be saved
+            self.error = f"{type(exc).__name__}: {exc}"
+            traceback.print_exc()
+        finally:
+            c.on_call = None
+            self.loop.call_soon_threadsafe(self.pipeline_done.set)
+
+    def _on_call(self, what: str, index: int, t: float, res) -> None:
+        if what == "start":
+            self.busy_since = t
+            return
+        if self.busy_since is not None:
+            self.last_load = t - self.busy_since
+        self.busy_since = None
+        self.failed_calls = 0 if res.status == "OK" else self.failed_calls + 1
+        if res.status != "OK":
+            self.loop.call_soon_threadsafe(self.events.append, {"t": t, "event": "window_failed", "index": index, "status": res.status, "error": str(res.error)[:500]})
+
+    def _on_update(self, st, update: int) -> None:
+        rec, g, mp = st.windows[-1], st.gmap, st.settings.map
+        ready = server_ms()
+        if rec["status"] == "OK":
+            start = self.server.caller.last_start
+            self.loop.call_soon_threadsafe(self.log.update, update, rec["new_frames"], start, ready)
+        conf = g.confidence()
+        m = (conf >= mp.conf_min) & (g.n_views >= mp.min_views)
+        a = rec.get("alignment") or {}
+        state = "failed" if rec["status"] != "OK" else ("degraded" if a.get("degenerate") else "ok")
+        snap = P.MapSnapshot(update, g.keys[m].copy(), g.points()[m], g.colors()[m], conf[m], float(g.voxel), dict(st.glob_c2w),
+                             {"state": state, "n_keyframes": len(st.keyframes), "n_updates": len(st.windows), "newest_frame": max(st.glob_c2w)}, ready)
+
+        def put():
+            self.snap = snap
+            self.new_map.set()
+
+        self.loop.call_soon_threadsafe(put)
+
+    # ------------------------------------------------------------------ connection
+    async def attach(self, ws: WebSocket, resumed: bool) -> None:
+        old, self.ws = self.ws, ws
+        if old is not None and old is not ws:
+            old.abort()
+        self.detached_at = None
+        self.last_heard = server_ms()
+        self.n_connections += 1
+        self.enc.reset()  # the phone gets the whole map again: what was on the wire is unknown
+        self.covered = -1
+        self.shown.set()
+        await ws.send(P.dumps({"type": "welcome", "protocol": PROTOCOL, "v": PROTOCOL_VERSION, "session_id": self.rec.session_id, "resume": self.token,
+                               "resumed": resumed, "next_seq": self.src.next_seq, "t_server": server_ms(), "method": self.cfg.method,
+                               "preset": self.cfg.settings.preset, "window": self.cfg.settings.window.window, "stride": self.cfg.settings.window.stride,
+                               "resume_timeout_s": self.cfg.resume_timeout_s}))
+        if self.snap is not None:
+            self.new_map.set()
+
+    def detach(self, ws: WebSocket) -> None:
+        if self.ws is ws:
+            self.ws = None
+            self.detached_at = server_ms()
+            self.events.append({"t": self.detached_at, "event": "disconnected"})
+
+    async def _send(self, msg, ws: Optional[WebSocket] = None) -> bool:
+        ws = ws or self.ws
+        if ws is None:
+            return False
+        try:
+            await ws.send(msg)
+            return True
+        except WsClosed:
+            self.detach(ws)
+            return False
+
+    async def on_text(self, m: dict, t: float) -> None:
+        k = m["type"]
+        if k == "ping":
+            await self._send(P.dumps({"type": "pong", "t0": P.num(m, "t0"), "t1": t, "t2": server_ms()}))
+        elif k == "clock":
+            for s in (m.get("samples") or [])[:64]:
+                self.clock.add(*P._nums(s, 4, "clock.samples"))
+        elif k == "shown":
+            if self.log.shown(int(P.num(m, "map_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
+                self.shown.set()
+        elif k == "stop":
+            self.stopped_by = "phone"
+            last = m.get("last_seq")
+            self.src.finish(None if last is None else int(P.num(m, "last_seq", -1, P.MAX_SEQ)), t)
+        # unknown types: ignored (a newer phone page may send more)
+
+    async def on_binary(self, data: bytes, t: float) -> None:
+        h, payload = P.unpack(data)
+        f = P.parse_frame(h, payload)
+        n = len(data)
+        self.phone_dropped = max(self.phone_dropped, f.dropped)
+        verdict = self.src.push(f, t)
+        if verdict == "ok":
+            self.log.frame(f.seq, f.t_capture, f.t_send, t, n)
+        await self._send(P.dumps({"type": "ack", "seq": f.seq, "t_recv": t, "result": verdict}))
+
+    # ------------------------------------------------------------------ background tasks
+    async def _ticker(self) -> None:
+        k = 0
+        while True:
+            await asyncio.sleep(0.05)
+            now = server_ms()
+            self.src.tick(now)
+            if self.detached_at is not None and not self.src.closed and now - self.detached_at > self.cfg.resume_timeout_s * 1000:
+                self.stopped_by = "resume_timeout"
+                self.src.finish(None, now)
+            if self.ws is not None and now - self.last_heard > self.cfg.idle_timeout_s * 1000:
+                self.ws.abort()  # the phone is gone without closing (it pings every 2 s): its reader ends and detaches
+            k += 1
+            if k % 20 == 0:
+                await self._send(P.dumps(self.status(now)))
+
+    def status(self, now: float) -> dict:
+        s = self.src.stats
+        return {"type": "status", "t_server": now, "received": s["received"], "released": s["released"], "lost": s["lost"], "late": s["late"],
+                "rejected": s["rejected"], "backlog": self.src.backlog, "busy_ms": None if self.busy_since is None else now - self.busy_since,
+                "last_call_ms": self.last_load, "failed_calls": self.failed_calls,
+                "tracking": "failed" if self.failed_calls >= 2 else (self.snap.tracking["state"] if self.snap else "waiting")}
+
+    async def _map_sender(self) -> None:
+        """Newest snapshot only, one message at a time: the next one leaves when the last was shown (or after 3 s)."""
+        while True:
+            await self.new_map.wait()
+            self.new_map.clear()
+            while self.ws is not None and self.snap is not None and self.covered < self.snap.update:
+                try:
+                    await asyncio.wait_for(self.shown.wait(), 3.0)
+                except asyncio.TimeoutError:
+                    pass
+                s, ws = self.snap, self.ws
+                if ws is None:
+                    break
+                h, payload, complete = self.enc.encode(s)
+                self.map_id += 1
+                covers = s.update if complete else s.update - 1
+                h.update(map_id=self.map_id, covers=covers, t_ready=s.t_ready, t_send=server_ms())
+                msg = P.pack(h, payload)
+                self.log.sent(self.map_id, covers, h["t_send"], h["n"], len(msg))
+                self.shown.clear()
+                if not await self._send(msg, ws):
+                    break
+                if self.ws is ws and complete:
+                    self.covered = s.update
+
+    async def _finisher(self) -> None:
+        await self.pipeline_done.wait()
+        self.src.close()  # the pipeline may have died on its own
+        for _ in range(100):  # let the last map reach the screen
+            if self.ws is None or self.snap is None or (self.covered >= self.snap.update and self.shown.is_set()):
+                break
+            await asyncio.sleep(0.05)
+        try:
+            result = await self.loop.run_in_executor(None, self.save)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            result = {"error": f"{type(exc).__name__}: {exc}"}
+        lat = result.get("latency") or {}
+        await self._send(P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"),
+                                         "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
+                                         "total_ms": lat.get("total_ms"), "legs_ms": lat.get("legs_ms")})))
+        self.server.last_result = result
+        self.done.set()
+        self.server.session = None
+        for t in self.tasks[:2]:
+            t.cancel()
+
+    def save(self) -> dict:
+        st, cfg = self.state, self.cfg
+        folder = self.rec.finalize()
+        lat = self.log.result()
+        digest = run_digest(st) if st is not None else None
+        res = _clean({
+            "schema": SCHEMA, "session_id": self.rec.session_id, "session_dir": str(self.rec.dir), "stopped_by": self.stopped_by, "error": self.error,
+            "device": self.rec.hello.get("device"), "capture": self.rec.hello.get("capture"),
+            "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device},
+            "settings": cfg.settings.as_dict(), "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections,
+            "latency": lat, "events": self.events, "digest": digest,
+            "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
+            "windows": [] if st is None else st.windows,
+            "timing_dependent": ["latency", "server_virtual_clock", "events", "source.lost / late (which frames were released)"],
+            "deterministic_given_released_frames": ["digest"] if cfg.settings.window.late_policy == "wait" else [],
+        })
+        if folder is None:
+            return res
+        net = folder / "net"
+        (net / "latency.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+        c = self.server.caller
+        (net / "run.json").write_text(json.dumps(_clean({
+            "schema": SCHEMA, "digest": digest, "settings": cfg.settings.as_dict(),
+            "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device, "weights": cfg.weights,
+                       "truth": str(Path(cfg.truth).resolve()) if cfg.truth else None, "frame_grid_max": c.frame_grid_max}}), indent=1), encoding="utf-8")
+        (net / "clock.json").write_text(json.dumps({"columns": ["t0_phone", "t1_server", "t2_server", "t3_phone"], "samples": self.clock.samples}), encoding="utf-8")
+        if st is not None and st.gmap is not None:
+            ex = st.gmap.export()
+            np.savez_compressed(net / "map_final.npz", points=ex["points"].astype(np.float32), colors=ex["colors"], conf=ex["conf"].astype(np.float32),
+                                n_views=ex["n_views"])
+        return res
+
+
+class LiveServer:
+    def __init__(self, cfg: ServerConfig):
+        self.cfg = cfg
+        self.caller: Optional[ObservedCaller] = None
+        self.ready = asyncio.Event()
+        self.load_error: Optional[str] = None
+        self.session: Optional[LiveSession] = None
+        self.last_result: Optional[dict] = None
+        self._srv = None
+        self.port = 0
+        self._conns: set = set()
+
+    async def start(self) -> int:
+        c = self.cfg
+        Path(c.out).mkdir(parents=True, exist_ok=True)
+        ctx = None
+        if c.cert:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(c.cert, c.key)
+        self._srv = await asyncio.start_server(self._client, c.host, c.port, ssl=ctx, limit=2 ** 20)
+        self.port = self._srv.sockets[0].getsockname()[1]
+        self._loader = asyncio.create_task(self._load())
+        return self.port
+
+    async def _load(self) -> None:
+        c = self.cfg
+        s = c.settings
+        try:
+            self.caller = ObservedCaller(c.method, Path(c.out) / "_work", truth=c.truth, runner=c.runner, device=c.device,
+                                         frame_points_max=s.window.frame_points_max, timeout_s=c.call_timeout_s, weights=c.weights,
+                                         load_timeout_s=c.load_timeout_s, input_long_side=s.window.input_long_side,
+                                         frame_grid_max=GRID_POINTS_PER_FRAME if s.map.align == "points" else 0)
+            await asyncio.get_running_loop().run_in_executor(None, self.caller.open, c.warmup_size)
+            self.ready.set()
+        except Exception as exc:  # noqa: BLE001 - shown on the page
+            self.load_error = f"{type(exc).__name__}: {exc}"
+            print(f"[server] model load failed: {self.load_error}", file=sys.stderr, flush=True)
+
+    async def stop(self) -> None:
+        self._srv.close()
+        s = self.session
+        if s is not None:
+            s.stopped_by = s.stopped_by or "server"
+            s.src.close()
+            await asyncio.wait_for(s.done.wait(), 300)
+        for ws in list(self._conns):
+            await ws.close(1001, "server stops")
+        await asyncio.gather(self._loader, return_exceptions=True)
+        if self.caller is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self.caller.close)
+
+    # ------------------------------------------------------------------ HTTP
+    async def _client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 15)).decode("latin-1").split("\r\n")
+            parts = head[0].split(" ")
+            hdr = parse_headers(head[1:])
+            path = parts[1].split("?")[0] if len(parts) == 3 else ""
+            if path == "/ws":
+                up = upgrade_response(hdr)
+                if up is None or parts[0] != "GET":
+                    return await self._http(w, 400, b"websocket upgrade expected", "text/plain")
+                w.write(up)
+                await w.drain()
+                return await self._ws(WebSocket(r, w, client=False))
+            if parts[0] not in ("GET", "HEAD"):
+                return await self._http(w, 405, b"", "text/plain")
+            if path == "/healthz":
+                body = json.dumps({"ready": self.ready.is_set(), "busy": self.session is not None, "error": self.load_error, "v": PROTOCOL_VERSION}).encode()
+                return await self._http(w, 200, body, "application/json", parts[0] == "HEAD")
+            if path in STATIC:
+                name, ctype = STATIC[path]
+                return await self._http(w, 200, (WEB / name).read_bytes(), ctype, parts[0] == "HEAD")
+            await self._http(w, 404, b"not found", "text/plain")
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, OSError):
+            w.close()
+
+    async def _http(self, w, code: int, body: bytes, ctype: str, head_only: bool = False) -> None:
+        text = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}[code]
+        w.write(f"HTTP/1.1 {code} {text}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n{HEADERS}\r\n".encode()
+                + (b"" if head_only else body))
+        await w.drain()
+        w.close()
+
+    # ------------------------------------------------------------------ WebSocket
+    async def _refuse(self, ws: WebSocket, code: str, message: str, retry_s: Optional[float] = None) -> None:
+        await ws.send(P.dumps({"type": "error", "code": code, "message": message, "retry_s": retry_s}))
+        await ws.close(1008 if retry_s is None else 1013, code)
+
+    async def _ws(self, ws: WebSocket) -> None:
+        self._conns.add(ws)
+        sess: Optional[LiveSession] = None
+        try:
+            first = await asyncio.wait_for(ws.recv(), 15)
+            try:
+                hello = P.check_hello(P.parse_text(first if isinstance(first, str) else ""))
+            except P.ProtocolError as exc:
+                return await self._refuse(ws, "bad_hello", str(exc))
+            if self.cfg.token and not hmac.compare_digest(str(hello.get("token") or "").encode(), self.cfg.token.encode()):
+                return await self._refuse(ws, "token", "접속 열쇠가 틀립니다. 서버가 알려 준 주소를 그대로 여세요")
+            if self.load_error:
+                return await self._refuse(ws, "model", self.load_error)
+            if not self.ready.is_set():
+                return await self._refuse(ws, "loading", "모델을 준비하고 있습니다", 3)
+            cur = self.session
+            if hello.get("resume"):
+                if cur is None or not hmac.compare_digest(str(hello["resume"]).encode(), cur.token.encode()):
+                    return await self._refuse(ws, "resume", "이어서 할 세션이 없습니다")
+                sess = cur
+            elif cur is not None:
+                return await self._refuse(ws, "busy", "다른 세션이 진행 중입니다", 5)
+            else:
+                sess = self.session = LiveSession(self, hello)
+            await sess.attach(ws, bool(hello.get("resume")))
+            while True:
+                msg = await ws.recv()
+                t = sess.last_heard = server_ms()  # the whole message is in
+                try:
+                    if isinstance(msg, str):
+                        await sess.on_text(P.parse_text(msg), t)
+                    else:
+                        await sess.on_binary(msg, t)
+                except P.ProtocolError as exc:
+                    sess.events.append({"t": t, "event": "protocol_error", "error": str(exc)[:200]})
+                    if len(sess.events) > 1000:
+                        return await self._refuse(ws, "protocol", "잘못된 메시지가 너무 많습니다")
+                    await ws.send(P.dumps({"type": "error", "code": "message", "message": str(exc)[:200], "retry_s": None}))
+        except (WsClosed, asyncio.TimeoutError):
+            pass
+        finally:
+            self._conns.discard(ws)
+            if sess is not None:
+                sess.detach(ws)
+            if not ws.closed:
+                await ws.close()
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(prog="python3 -m live.net.server", description="PATCHWORK-LIVE L4 v0: phone camera -> pipeline -> phone")
+    ap.add_argument("--out", type=Path, required=True, help="recorded sessions go to <out>/zz-misc/<session_id>")
+    ap.add_argument("--method", default="SYN-PTS")
+    ap.add_argument("--runner", default="inproc", choices=("inproc", "resident", "worker"))
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--truth", type=Path, help="SYN-* methods only")
+    ap.add_argument("--weights")
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to be reachable from outside")
+    ap.add_argument("--port", type=int, default=8000, help="0 = any free port")
+    ap.add_argument("--token", help="access key in the page address (#k=...); made up when --host is not localhost")
+    ap.add_argument("--no-token", action="store_true", help="no access key even when reachable from outside")
+    ap.add_argument("--behind-proxy", action="store_true", help="a tunnel or proxy exposes this localhost port: use an access key")
+    ap.add_argument("--cert", type=Path), ap.add_argument("--key", type=Path)
+    ap.add_argument("--preset", default="preview", choices=sorted(PRESETS))
+    ap.add_argument("--warm-start", type=int, default=3)
+    ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"), help="drop: results cannot be replayed exactly")
+    ap.add_argument("--resume-timeout", type=float, default=30.0)
+    ap.add_argument("--reorder-wait", type=float, default=0.4)
+    ap.add_argument("--scene-code", default="S9", choices=[f"S{i}" for i in range(1, 13)], help="written to meta.json")
+    a = ap.parse_args(argv)
+    if a.token is None and not a.no_token and (a.host not in ("127.0.0.1", "localhost", "::1") or a.behind_proxy):
+        a.token = secrets.token_urlsafe(9)
+    return a
+
+
+async def amain(a) -> None:
+    import signal
+
+    cfg = ServerConfig(out=a.out, method=a.method, runner=a.runner, device=a.device, truth=a.truth, weights=a.weights, host=a.host, port=a.port, token=a.token,
+                       cert=a.cert, key=a.key, resume_timeout_s=a.resume_timeout, reorder_wait_s=a.reorder_wait, recorder={"scene_code": a.scene_code},
+                       settings=from_preset(a.preset, warm_start=a.warm_start, late_policy=a.late_policy))
+    srv = LiveServer(cfg)
+    port = await srv.start()
+    frag = f"#k={a.token}" if a.token else ""
+    print(f"[server] http{'s' if a.cert else ''}://{a.host}:{port}/{frag}", flush=True)
+    if a.token:
+        print(f"[server] phone address = <public https address>/{frag}", flush=True)
+    stop = asyncio.Event()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(s, stop.set)
+    waiter = asyncio.create_task(srv.ready.wait())
+    waiter.add_done_callback(lambda t: t.cancelled() or print("[server] model ready", flush=True))
+    await stop.wait()
+    waiter.cancel()
+    await srv.stop()
+
+
+def main(argv=None) -> int:
+    asyncio.run(amain(parse_args(argv)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
