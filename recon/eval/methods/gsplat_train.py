@@ -164,6 +164,7 @@ class GsplatTrainer(Method):
         self.sfm_dir = Path(sfm_dir) if sfm_dir else None
         self.steps = steps or (B_PARAMS[which]["steps"] if which in B_PARAMS else None)
         self.train_long_side = train_long_side
+        self.step_hook = None  # L-005: called with the step index before every step (live.refiner hands the GPU back there); None = off
 
     def load(self, device: str = "cuda") -> None:
         import torch
@@ -292,6 +293,8 @@ class GsplatTrainer(Method):
             t_loop = time.perf_counter()
             gen = torch.Generator(device="cpu").manual_seed(0)
             for step in range(steps):
+                if self.step_hook is not None:
+                    self.step_hook(step)
                 i = int(torch.randint(len(ids), (1,), generator=gen))
                 idx = torch.tensor([i], device=dev)
                 colors = torch.cat([params["sh0"], params["shN"]], 1)

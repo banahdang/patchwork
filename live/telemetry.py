@@ -6,6 +6,7 @@ Two clocks are kept side by side:
   lane (single worker) starts an update at max(arrival of the window's last keyframe,
   lane free) and is busy for the *measured* wall-clock compute of that update. So
   "latency" = when the update would be ready if this machine processed the stream live.
+  The T2 refinement (L-005) shares that lane: ``refine`` puts its pieces between the updates.
 * **wall** (``time.perf_counter`` from run start): what actually happened in this process.
 
 Timings are measurements on the machine that ran the replay; they are not deterministic
@@ -41,6 +42,7 @@ class Telemetry:
     t0_wall: float = field(default_factory=time.perf_counter)
     stream_t0: Optional[float] = None
     lane_free: float = -np.inf
+    lane_free_t1: float = -np.inf  # L-005: the same lane without the T2 work (what the T1 latency would have been)
     kf_wall_pending: float = 0.0
     n_packets: int = 0
     updates: list = field(default_factory=list)
@@ -60,12 +62,21 @@ class Telemetry:
         start = max(trigger_arrival, self.lane_free)
         ready = start + compute
         self.lane_free = ready
+        ready_t1 = max(trigger_arrival, self.lane_free_t1) + compute
+        self.lane_free_t1 = ready_t1
         rec = {"index": index, "trigger_arrival_v": trigger_arrival - self.stream_t0, "start_v": start - self.stream_t0,
                "ready_v": ready - self.stream_t0, "queue_wait_s": start - trigger_arrival, "latency_s": ready - trigger_arrival,
+               "latency_without_t2_s": ready_t1 - trigger_arrival, "t2_delay_s": ready - ready_t1,
                "compute_s": compute, "stages_s": st, "wall_done_s": time.perf_counter() - self.t0_wall,
                "n_points": int(n_points), "coverage_cells": int(coverage_cells), "map_mib": map_bytes / 2 ** 20, **(extra or {})}
         self.updates.append(rec)
         return rec
+
+    def refine(self, available: float, seconds: float) -> tuple[float, float]:
+        """L-005: one indivisible piece of T2 work on the same lane -> (start, end) in absolute virtual time."""
+        start = max(available, self.lane_free)
+        self.lane_free = start + seconds
+        return start, self.lane_free
 
     def summary(self, stream_end: float) -> dict:
         u = self.updates

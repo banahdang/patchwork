@@ -59,7 +59,9 @@ def session_path_length(session, ref: dict) -> Optional[float]:
 
 def run_batch(live: LiveState, caller: WindowCaller) -> LiveState:
     b = LiveState(live.settings, keep_points=live.keep_points)
-    b.keyframes = list(live.keyframes)
+    # L-005 (QA L-004 L1): exactly the keyframes the live map holds. After a failed window the live run has fewer than it picked;
+    # with all of them the offline path would start from more frames than the live one
+    b.keyframes = [p for p in live.keyframes if p.frame_id in live.glob_c2w]
     n_win = live.settings.window.window
     fp0 = caller.frame_points_max
     caller.frame_points_max = int(np.ceil(fp0 / n_win)) * len(b.keyframes)  # same per-frame point budget as the live calls
@@ -134,7 +136,11 @@ def _points_vs_truth(state: LiveState, truth: dict, vis_idx: np.ndarray, conf_mi
 def compare(live: LiveState, batch: LiveState, session, truth_path: Optional[Path] = None) -> dict:
     ref_name, ref = reference_poses(session)
     ms, sp = (min_spread_of(session, ref_name, ref, sorted(live.glob_c2w)), session_path_length(session, ref)) if ref else (0.0, None)
+    miss = [int(p.frame_id) for p in live.keyframes if p.frame_id not in live.glob_c2w]
     out = {"reference_poses": ref_name,
+           "frames": {"live": len(live.glob_c2w), "batch": len(batch.glob_c2w), "same": sorted(live.glob_c2w) == sorted(batch.glob_c2w),
+                      "keyframes_not_in_live_map": miss,
+                      "note": "the batch call gets the keyframes of the live map; keyframes lost with a failed window are in neither" if miss else None},
            "trajectory": {"live": trajectory_metrics(live.glob_c2w, ref, ms, sp) if ref else None,
                           "batch": trajectory_metrics(batch.glob_c2w, ref, ms, sp) if ref else None},
            "points": None, "batch_status": batch.windows[-1]["status"] if batch.windows else None,

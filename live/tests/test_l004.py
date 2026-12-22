@@ -135,7 +135,7 @@ s_live_refine() { case "$1" in aaaaaaaa) echo "no gsplat"; return 1 ;; esac; rea
     live = tmp_path / "home" / "run" / "reports" / "live"
     s = {n: json.loads((live / "ffffffff" / n / "live_run.json").read_text())["settings"] for n in ("main", "preview", "prevauto", "prevpose", "t2", "dense15")}
     assert {n: (x["window"]["window"], x["window"]["stride"], x["map"]["align"], x["sensitivity"]) for n, x in s.items()} == {
-        "main": (15, 7, "centres+depth", 0.3), "preview": (10, 5, "centres+depth", 0.5), "prevauto": (10, 5, "auto", 0.5),
+        "main": (10, 5, "centres+depth", 0.5), "preview": (10, 5, "centres+depth", 0.5), "prevauto": (10, 5, "auto", 0.5),
         "prevpose": (10, 5, "pose", 0.5), "t2": (10, 5, "centres+depth", 0.5), "dense15": (15, 7, "centres+depth", 0.5)}
     t2 = json.loads((live / "ffffffff" / "t2" / "t2.json").read_text())
     assert [x["steps"] for x in t2["rows"]] == [0, 0, 300, 300, 1000, 1000] and t2["stub"]

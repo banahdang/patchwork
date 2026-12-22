@@ -6,7 +6,8 @@ T1 (``live.run``) puts points into the map within seconds. After the segment (he
 starts from the live map's per-frame points and the live poses and runs the harness's X-REF ``lowop`` optimisation unchanged
 (``recon.eval.methods.gsplat_train``: opacity 0.3 start, poses refined too, 300 or 1000 steps).
 
-* Order: T2 runs AFTER the stream, never beside it: both need the same GPU. Running both at once is a later card.
+* Order: this module runs AFTER the stream, on the whole of it. L-005: ``live.run --t2-segments`` refines finished segments
+  beside the stream (``live.schedule``, ``live.refiner``, ``live.segments``); this one stays as the comparison.
 * Comparison: the *offline* path = the same frames in one feed-forward call (the batch call of ``live.run``), the same map
   filters and point budget, the same optimisation.
 * Evaluation views: ``live.run --t2`` leaves the harness's held-out frames (``recon.eval.splits``) out of the stream. They are
@@ -50,24 +51,44 @@ def held_out_ids(sess) -> list[int]:
 
 
 # --------------------------------------------------------------------------- hand-over (called by live.run)
-def _write_source(d: Path, st) -> dict:
-    """One source as a method_out folder that X-REF ``lowop`` can start from, + the displayed point map."""
+def write_initial(d: Path, st, ids: Optional[list] = None) -> int:
+    """Poses and per-frame points of ``ids`` (default: every frame of the map) as a method_out folder that X-REF ``lowop``
+    can start from. Returns the number of points."""
     from recon.eval.gaussians import from_points
     from recon.eval.methods.base import MethodOutput
 
-    t0 = time.perf_counter()
     if not st.kept:
         raise ValueError("no integrated per-frame points were kept")
-    ids = sorted(st.glob_c2w)
     fp = {k: np.concatenate([w[k] for w in st.kept]) for k in ("points", "colors", "frame", "radius")}
+    if ids is None:
+        ids = sorted(st.glob_c2w)
+    else:
+        ids = sorted(ids)
+        m = np.isin(fp["frame"], ids)
+        fp = {k: v[m] for k, v in fp.items()}
     placeholder = from_points(np.zeros((1, 3)), np.zeros((1, 3)), np.ones(1))  # X-REF loads gaussians.ply but lowop does not use it
     MethodOutput(ids, np.stack([st.glob_c2w[f] for f in ids]), [st.intrinsics[f] for f in ids], placeholder,
                  {"note": "initial state of live.refine; gaussians.ply is a placeholder"}, frame_points=fp).save(d)
+    return int(len(fp["points"]))
+
+
+def link_images(d: Path, sess, ids: list) -> None:
+    """The training images of ``ids`` (links), nothing else in the folder."""
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    for f in ids:
+        (d / f"{f:06d}{sess.rgb[f].suffix.lower()}").symlink_to(sess.rgb[f].resolve())
+
+
+def _write_source(d: Path, st) -> dict:
+    """One source for the refinement after the stream, + the displayed point map."""
+    t0 = time.perf_counter()
+    n = write_initial(d, st)
     dt = time.perf_counter() - t0
     mp = st.settings.map
     ex = st.gmap.export(mp.conf_min, mp.min_views)
     np.savez(d / "map.npz", points=ex["points"], colors=ex["colors"], voxel=st.gmap.voxel)
-    return {"write_s": dt, "n_points": int(len(fp["points"])), "n_map_points": int(len(ex["points"])), "n_frames": len(ids)}
+    return {"write_s": dt, "n_points": n, "n_map_points": int(len(ex["points"])), "n_frames": len(st.glob_c2w)}
 
 
 def write_t2_input(out: Path, live, batch, sess, telemetry: dict) -> dict:
@@ -242,14 +263,14 @@ def refine_run(run: Path, steps: list, device: str = "cpu", backend: str = "auto
     stub = backend == "stub"
     sess = load_session(Path(info["session"]))
     ids = MethodOutput.load(inp / "live").frame_ids
+    off = MethodOutput.load(inp / "offline").frame_ids
     if set(ids) & set(info["held_out"]):
         raise RuntimeError("held-out frames are among the training frames")
+    if set(ids) != set(off):  # L-005 (QA L-004 L1): the two paths must start from the same frames
+        raise RuntimeError(f"live and offline hold different frames ({len(ids)} and {len(off)}): not comparable")
     views = Views(sess, info["held_out"], ids, n_input_views)
     train = inp / "train"
-    shutil.rmtree(train, ignore_errors=True)
-    train.mkdir()
-    for f in ids:
-        (train / f"{f:06d}{sess.rgb[f].suffix.lower()}").symlink_to(sess.rgb[f].resolve())
+    link_images(train, sess, ids)
     doc = {"schema": SCHEMA, "backend": "stub (no optimisation)" if stub else "gsplat X-REF lowop", "stub": stub, "device": device,
            "session_id": sess.session_id, "n_train_frames": len(ids), "held_out": info["held_out"], "input_views_scored": views.inputs,
            "reference_poses": views.ref_name, "sources": info["sources"], "prewarm_s": None, "rows": [],

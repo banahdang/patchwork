@@ -31,10 +31,12 @@ COLUMNS = [  # key, Korean header, formatter
     ("map_median_pct", "지도 일치 중앙 (장면 %)", "f2"), ("map_p90_pct", "지도 일치 p90 (장면 %)", "f2"),
     ("map_p99_pct", "지도 일치 p99 (장면 %)", "f2"), ("map_within2_pct", "지도 2% 이내 (%)", "f1"), ("n_points", "지도 점", "d"),
     ("gpu_mem_gib", "GPU 메모리 (GiB)", "f1"), ("load_s", "모델 적재 (s)", "f1"), ("warmup_s", "워밍업 (s)", "f2"),
+    ("anchors", "닻(옛 키프레임)", "s"), ("t2_latency_s", "구간 T2 지연 중앙 (s)", "f1"), ("t2_t1_delay_max_s", "정제로 늘어난 T1 지연 최대 (s)", "f2"),
+    ("t2_asked", "T1+T2 요구량 ÷ 스트림", "f2"), ("t2_heldout_db", "정제본 보류 PSNR (dB)", "f1"),
     ("kf_dropped", "버린 키프레임", "d"), ("frames_dropped_late", "버린 늦은 프레임", "d"),
 ]
 CORE = ("run", "window", "input_px", "kf_interval_s", "update_wait_s", "first_map_s", "latency_median_s", "budget_ratio", "keep_up_state", "ate_live_pct", "ate_batch_pct",
-        "ate_ratio", "are_live_deg", "map_p90_pct", "n_points")
+        "ate_ratio", "are_live_deg", "map_p90_pct", "n_points", "anchors", "t2_latency_s", "t2_t1_delay_max_s", "t2_heldout_db")
 KEEP_UP_KO = {"yes": "예", "marginal": "한계", "behind": "아니오"}
 
 
@@ -44,6 +46,13 @@ def _g(d, *path):
             return None
         d = d.get(k)
     return d
+
+
+def _t2_cols(t: dict) -> dict:
+    lat = sorted(s["t2_latency_s"] for s in t.get("segments", []) if s.get("t2_latency_s") is not None)
+    ref = next((w for w in t.get("whole", []) if w["source"] == "live" and w["what"] == "refined"), {})
+    return {"t2_latency_s": lat[len(lat) // 2] if lat else None, "t2_t1_delay_max_s": _g(t, "t1_delay", "max_s"), "t2_asked": _g(t, "load", "asked_total"),
+            "t2_heldout_db": _g(ref, "heldout", "psnr_db")}
 
 
 def row_of(name: str, r: dict, scene: str = "") -> dict:
@@ -75,6 +84,7 @@ def row_of(name: str, r: dict, scene: str = "") -> dict:
         "map_median_pct": mg.get("live_to_batch_median_pct"), "map_p90_pct": mg.get("live_to_batch_p90_pct"), "map_p99_pct": mg.get("live_to_batch_p99_pct"), "map_within2_pct": mg.get("live_within_2pct"),
         "n_points": _g(r, "map", "n_points"), "gpu_mem_gib": tm.get("gpu_mem_peak_gib") or res.get("gpu_mem_peak_gib"),
         "load_s": res.get("load_s"), "warmup_s": res.get("warmup_s"),
+        "anchors": w.get("anchors") or "끔", **_t2_cols(r.get("t2_segments") or {}),
         "kf_dropped": _g(r, "late", "n_keyframes_dropped"), "frames_dropped_late": _g(r, "late", "n_frames_dropped_late"),
         "reference_poses": tr.get("reference_poses"), "failures": r.get("failures"),
         "timeline": (Path(scene) / name / "timeline.html").as_posix(),
@@ -104,6 +114,8 @@ def collect(runs: Path, order: Optional[list] = None, scene: str = "") -> tuple[
             rows.append(row_of(n, json.loads(found[n].read_text(encoding="utf-8")), scene))
             tj = found[n].with_name("t2.json")
             rows[-1]["t2"] = json.loads(tj.read_text(encoding="utf-8")) if tj.is_file() else None
+            sj = found[n].with_name("t2_segments.json")
+            rows[-1]["t2seg"] = json.loads(sj.read_text(encoding="utf-8")) if sj.is_file() else None
             rows[-1]["t2_picture"] = str(tj.with_name("t2_compare.png")) if tj.with_name("t2_compare.png").is_file() else None
             rows[-1]["has_timeline"] = found[n].with_name("timeline.html").is_file()
         except Exception as exc:  # noqa: BLE001 - one broken JSON must not hide the others
@@ -240,6 +252,33 @@ def _picture_uri(path: Optional[str], max_w: int = 1500) -> Optional[str]:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _segments_html(run: str, d: dict) -> str:
+    e = html.escape
+    st, dl, ld = d.get("settings") or {}, d.get("t1_delay") or {}, d.get("load") or {}
+    parts = [f"<h3>스트림 도중의 구간 정제: {e(run)}</h3>"]
+    if d.get("stub"):
+        parts.append("<p class='warn'><b>스텁</b>: 정제를 하지 않았고 정제 시간은 정해 둔 모형 값이다. 화질도 시간도 의미가 없다.</p>")
+    if d.get("error"):
+        parts.append(f"<p class='bad'>채점 실패: {e(str(d['error']))}</p>")
+    by = {(r["source"], r["segment"], r["what"]): r for r in d.get("rows", [])}
+    pq = lambda src, i, what, k="heldout": _g(by.get((src, i, what)) or {}, k, "psnr_db")  # noqa: E731
+    rows = [{"i": s["index"] + 1, "n": f"{len(s['new_ids'])}+{len(s['overlap_ids'])}", "c": s["closed_v"], "r": s["ready_v"], "l": s["t2_latency_s"], "w": s["work_s"],
+             "p": s["longest_piece_s"], "g": s.get("n_gaussians"), "a": pq("live", s["index"], "points"), "b": pq("live", s["index"], "refined"),
+             "o": pq("live", s["index"], "refined", "heldout_own_sim3"), "f": pq("offline", s["index"], "refined"), "error": s.get("error")} for s in d.get("segments", [])]
+    parts.append(_table([("i", "구간", "d"), ("n", "키프레임+겹침", "s"), ("c", "닫힘 (s)", "f1"), ("r", "정제본 준비 (s)", "f1"), ("l", "T2 지연 (s)", "f1"), ("w", "그중 정제 작업 (s)", "f1"),
+                         ("p", "가장 긴 조각 (s)", "f2"), ("g", "가우시안", "d"), ("a", "점, 보류 PSNR (dB)", "f1"), ("b", "정제, 보류 PSNR (dB)", "f1"),
+                         ("o", "정제, 구간만 맞춤 (dB)", "f1"), ("f", "오프라인 정제 (dB)", "f1"), ("error", "오류", "s")], rows))
+    k = ld.get("keep_up") or {}
+    parts.append(f"<p class='note'>{st.get('steps')}스텝, {('창 사이에 ' + str(st.get('chunk')) + '스텝씩') if st.get('chunk') else '중간에 멈추지 않음'}. 정제 때문에 늘어난 T1 지연: 중앙 {fmt(dl.get('median_s'), 'f2')} s, "
+                 f"최대 {fmt(dl.get('max_s'), 'f2')} s. 요구량 ÷ 스트림 시간: T1 {fmt(ld.get('asked_t1'), 'f2')} + T2 {fmt(ld.get('asked_t2'), 'f2')}. "
+                 f"끝없는 스트림에서 밀리지 않으려면 구간이 키프레임 {fmt(k.get('keyframes_needed_per_segment'), 'f1')}장 이상이어야 한다(이 실행의 시간으로 계산).</p>")
+    src = {"live": "라이브", "offline": "오프라인"}
+    if d.get("seams"):
+        parts.append(_table([("n", "이웃한 구간의 경계", "s"), ("a", "두 정제본 사이 PSNR (dB)", "f1"), ("b", "앞 구간과 사진", "f1"), ("c", "뒤 구간과 사진", "f1")],
+                            [{"n": f"{src[s['source']]} {s['segments'][0] + 1}–{s['segments'][1] + 1}", "a": s["psnr_between_db"], "b": s["psnr_first_vs_photo_db"], "c": s["psnr_second_vs_photo_db"]} for s in d["seams"]]))
+    return "".join(parts)
+
+
 def _t2_html(d: dict, picture: Optional[str]) -> str:
     e = html.escape
     src = {"live": "라이브", "offline": "오프라인"}
@@ -299,6 +338,7 @@ def build_html(scenes: list, main: str, title: str, probe: Optional[dict] = None
                      "<div class='cards'>" + "".join(f"<div class='card'>{e(k)}<b>{e(v)}</b></div>" for k, v in cards) + f"</div>{link}")
         parts += ["<h3>실행별 핵심 수치</h3>", _table(core, rows, link=True), "<details><summary>전체 수치</summary>",
                   _table([c for c in COLUMNS if c[0] != "scene"], rows, link=True), "</details>"]
+        parts += [_segments_html(str(r["run"]), r["t2seg"]) for r in rows if r.get("t2seg")]
         parts += [_t2_html(r["t2"], r.get("t2_picture")) for r in rows if r.get("t2")]
         parts += [f"<h3>진단: {e(str(r['run']))} (창 {e(str(r['window']))})</h3>" + _diagnosis_html(r["diagnosis"]) for r in rows if r.get("diagnosis")]
     if grid and grid.get("rows"):
@@ -322,7 +362,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m live.compare_page")
     ap.add_argument("--runs", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--order", default="main,preview,prevauto,t2,dense15,precise")
+    ap.add_argument("--order", default="main,seg,anchor,seg10,seg600,seg10x600,balseg")
     ap.add_argument("--main", default="main")
     ap.add_argument("--title", default="PATCHWORK-LIVE 실행 비교")
     ap.add_argument("--synthetic-note", help="banner text (example pages made with stand-ins)")
