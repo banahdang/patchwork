@@ -16,6 +16,9 @@ Legs of a frame whose points were integrated (keyframes), adding up to ``total``
     server_send_wait  server  -> map message handed to the socket (difference encoding, waiting for the previous one)
     downlink          link    -> the phone has the whole message
     display           phone   -> drawn (next animation frame after the draw call)
+
+L-008: the three server legs are also split into the parts of ``live.breakdown`` (``server_parts_ms``, the fields of the replay). Preview
+messages (provisional points) have their own stamps; ``first_seen_ms`` = captured -> first drawn, provisional or confirmed.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
+
+from live import breakdown
 
 LEGS = ("capture_to_send", "uplink", "server_wait", "server_process", "server_send_wait", "downlink", "display")
 _UNIX0, _PERF0 = time.time(), time.perf_counter()
@@ -88,15 +93,43 @@ class LatencyLog:
         self.frames: dict = {}  # seq -> {t_capture, t_send (phone), t_recv (server), bytes}
         self.updates: dict = {}  # update -> {new, start, ready, status (server)}
         self.sends: list = []  # {covers, t_send, n, bytes, t_recv, t_shown}
+        self.previews: dict = {}  # preview id -> {new, start, ready, parts, t_send, n, bytes, t_recv, t_shown}
 
     def frame(self, seq: int, t_capture: float, t_send: float, t_recv: float, nbytes: int) -> None:
         self.frames.setdefault(seq, {"t_capture": t_capture, "t_send": t_send, "t_recv": t_recv, "bytes": nbytes})
 
-    def update(self, index: int, new: list, start: float, ready: float) -> None:
-        self.updates[index] = {"new": [int(f) for f in new], "start": start, "ready": ready}
+    def update(self, index: int, new: list, start: float, ready: float, parts: Optional[dict] = None, build_s: float = 0.0, due: Optional[float] = None) -> None:
+        """``parts``: seconds from ``breakdown.compute_parts``; ``build_s``: copying the shown points; ``due``: when the window was complete
+        if not with its newest frame (end of the stream), server clock."""
+        self.updates[index] = {"new": [int(f) for f in new], "start": start, "ready": ready, "parts": parts or {}, "build": build_s, "due": due}
 
-    def sent(self, map_id: int, covers: int, t_send: float, n: int, nbytes: int) -> None:
-        self.sends.append({"map_id": map_id, "covers": covers, "t_send": t_send, "n": n, "bytes": nbytes, "t_recv": None, "t_shown": None})
+    def sent(self, map_id: int, covers: int, t_send: float, n: int, nbytes: int, encode_s: float = 0.0) -> None:
+        self.sends.append({"map_id": map_id, "covers": covers, "t_send": t_send, "n": n, "bytes": nbytes, "encode": encode_s, "t_recv": None, "t_shown": None})
+
+    def preview(self, k: int, new: list, start: float, ready: float) -> None:
+        self.previews[k] = {"new": [int(f) for f in new], "start": start, "ready": ready, "t_send": None, "t_shown": None}
+
+    def preview_sent(self, k: int, t_send: float, n: int, nbytes: int) -> None:
+        if k in self.previews:
+            self.previews[k].update(t_send=t_send, n=n, bytes=nbytes)
+
+    def preview_shown(self, k: int, t_recv: float, t_shown: float) -> bool:
+        p = self.previews.get(k)
+        if p is None or p["t_send"] is None or p["t_shown"] is not None:
+            return False
+        p.update(t_recv=t_recv, t_shown=t_shown)
+        return True
+
+    def _parts(self, fr: dict, u: dict, s: Optional[dict]) -> dict:
+        """The server legs of one frame, ms; the sum is server_wait + server_process (+ server_send_wait)."""
+        due = max([self.frames[f]["t_recv"] for f in u["new"] if f in self.frames] + ([u["due"]] if u["due"] else []))
+        due = min(max(due, fr["t_recv"]), u["start"])
+        p = {"fill_wait": due - fr["t_recv"], "queue_wait": u["start"] - due, **{k: 1000.0 * v for k, v in u["parts"].items()}}
+        p["other"] = u["ready"] - u["start"] - sum(1000.0 * v for k, v in u["parts"].items() if k != "other")
+        if s is not None:
+            p["publish"] = 1000.0 * (u["build"] + s["encode"])
+            p["send_wait"] = s["t_send"] - u["ready"] - p["publish"]
+        return p
 
     def shown(self, map_id: int, t_recv: float, t_shown: float) -> bool:
         for s in reversed(self.sends):
@@ -108,6 +141,7 @@ class LatencyLog:
     def rows(self) -> list:
         out = []
         upd = {f: (k, u) for k, u in self.updates.items() for f in u["new"]}
+        seen = sorted((p for p in self.previews.values() if p["t_shown"] is not None), key=lambda p: p["t_shown"])
         done = sorted((s for s in self.sends if s["t_shown"] is not None), key=lambda s: s["t_shown"])
         for seq in sorted(self.frames):
             fr = self.frames[seq]
@@ -127,6 +161,12 @@ class LatencyLog:
                     legs["downlink"] = None if o is None else s["t_recv"] - (s["t_send"] - o)
                     legs["display"] = s["t_shown"] - s["t_recv"]
                     row["total_ms"] = s["t_shown"] - fr["t_capture"]  # both stamps on the phone clock
+                row["server_parts_ms"] = self._parts(fr, u, s)
+            if self.previews:
+                p = next((p for p in seen if seq in p["new"]), None)
+                row["preview_ms"] = None if p is None else p["t_shown"] - fr["t_capture"]
+                both = [x for x in (row["preview_ms"], row["total_ms"]) if x is not None]
+                row["first_seen_ms"] = min(both) if both else None
             out.append(row)
         return out
 
@@ -135,12 +175,27 @@ class LatencyLog:
         full = [r for r in rows if r["total_ms"] is not None]
         newest: dict = {}
         for r in full:
-            newest[r["update"]] = r["total_ms"]  # rows are in seq order: the last one is the newest frame of the update
+            newest[r["update"]] = r  # rows are in seq order: the last one is the newest frame of the update
+        sec = lambda rs: [{k: v / 1000.0 for k, v in r["server_parts_ms"].items()} for r in rs]  # noqa: E731
+        extra = {}
+        if self.previews:
+            pv = [p for p in self.previews.values() if p["t_shown"] is not None]
+            fresh: dict = {}  # message -> its newest frame that was not on the screen before
+            for r in rows:
+                if r.get("first_seen_ms") is not None:
+                    fresh[round(r["first_seen_ms"] + self.frames[r["seq"]]["t_capture"], 3)] = r["first_seen_ms"]
+            extra = {"first_seen_ms": {"all_keyframes": _stats([r.get("first_seen_ms") for r in rows]), "newest_frame": _stats(fresh.values()),
+                                       "definition": "captured -> first drawn, provisional or confirmed"},
+                     "previews": {"n": len(self.previews), "n_shown": len(pv), "server_process_ms": _stats([p["ready"] - p["start"] for p in pv]),
+                                  "send_wait_ms": _stats([p["t_send"] - p["ready"] for p in pv]), "bytes": _stats([p["bytes"] for p in pv])}}
         return {
             "definition": "legs of the frames whose points were integrated (keyframes), ms; they add up to total_ms",
             "legs_ms": {k: _stats([r["legs_ms"][k] for r in (rows if k in LEGS[:2] else full)]) for k in LEGS},
             "total_ms": _stats([r["total_ms"] for r in full]),
-            "total_newest_frame_ms": _stats(newest.values()),
+            "total_newest_frame_ms": _stats([r["total_ms"] for r in newest.values()]),
+            "server_breakdown": {"unit": "s", "clock": "server clock, measured", "parts": list(breakdown.PARTS), "newest_frame": breakdown.summary(sec(newest.values())),
+                                 "all_keyframes": breakdown.summary(sec(full))},
+            **extra,
             "transport_ms": _stats([r["legs_ms"]["uplink"] + r["legs_ms"]["downlink"] for r in full if r["legs_ms"]["uplink"] is not None]),
             "n_frames": len(rows), "n_keyframes": sum(r["keyframe"] for r in rows), "n_shown": len(full),
             "bytes": {"frame": _stats([r["bytes"] for r in rows]), "map_message": _stats([s["bytes"] for s in self.sends]),

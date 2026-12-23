@@ -14,7 +14,8 @@ model libraries to stderr (fd 1 -> fd 2 before anything is imported), so stdout 
                                             <- {"id", "status": "OK"|"OOM"|"CRASH", "timing", "gpu_mem_peak_gib", "points_source", ...}
     {"op": "quit"}                          <- {"ok": true}
 
-``run`` / ``warmup`` also take ``input_long_side`` (px, 0 = wrapper default) and ``frame_grid_max`` (L-003). A reply repeats
+``run`` / ``warmup`` also take ``input_long_side`` (px, 0 = wrapper default), ``frame_grid_max`` (L-003) and ``accel`` (speed
+switches of the wrapper, L-008); a wrapper that measures it reports ``infer_split_s`` (network / edge mask) back. A reply repeats
 the request ``id``; the client skips replies to other ids (none can occur today: a timed-out server is killed).
 
 ``run`` calls ``wrapper.run(input_dir)`` exactly as the P0 worker does (same staging folder with the window's frames
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import Optional
 
 REPO = Path(__file__).resolve().parents[1]
-LIVE_ENV = {"PW_P2G_ALT": "none", "PW_WRAPPER_OUTPUT": "frame_points"}
+LIVE_ENV = {"PW_P2G_ALT": "none", "PW_WRAPPER_OUTPUT": "frame_points", "PW_INFER_SPLIT": "1"}  # split: L-008, two more clock reads per call
 
 
 # ====================================================================== server
@@ -167,6 +168,7 @@ def serve(argv=None) -> int:
             os.environ["PW_FRAME_POINTS_MAX"] = str(int(req.get("frame_points_max", 40_000)))
             os.environ["PW_INPUT_LONG_SIDE"] = str(int(req.get("input_long_side", 0)))  # L-003: per call, 0 = wrapper default
             os.environ["PW_FRAME_GRID_MAX"] = str(int(req.get("frame_grid_max", 0)))
+            os.environ["PW_MA_ACCEL"] = str(req.get("accel") or "")  # L-008: per call, "" = as before
             t0 = time.perf_counter()
             if op == "warmup":
                 import shutil
@@ -174,9 +176,10 @@ def serve(argv=None) -> int:
 
                 tmp = Path(tempfile.mkdtemp(prefix="live_warm_"))
                 _warm_frames(tmp, req["size"], req.get("n", 2))
-                _, timing, mem = _run_once(m, tmp)
+                mo, timing, mem = _run_once(m, tmp)
                 shutil.rmtree(tmp, ignore_errors=True)
-                send({"ok": True, "op": "warmup", "id": rid, "warmup_s": time.perf_counter() - t0, "timing": timing, "gpu_mem_peak_gib": mem})
+                send({"ok": True, "op": "warmup", "id": rid, "warmup_s": time.perf_counter() - t0, "timing": timing, "gpu_mem_peak_gib": mem,
+                      "infer_split_s": mo.extra.get("infer_split_s"), "accel": mo.extra.get("accel")})
                 continue
             mo, timing, mem = _run_once(m, Path(req["input"]), req.get("config", "C-img"))
             t1 = time.perf_counter()
@@ -184,7 +187,8 @@ def serve(argv=None) -> int:
             timing["write"] = time.perf_counter() - t1
             n_calls += 1
             send({"ok": True, "op": "run", "id": rid, "status": "OK", "call_index": n_calls, "timing": timing, "gpu_mem_peak_gib": mem,
-                  "frame_ids": [int(f) for f in mo.frame_ids], "model_hw": mo.extra.get("model_hw"), **info})
+                  "frame_ids": [int(f) for f in mo.frame_ids], "model_hw": mo.extra.get("model_hw"),
+                  "infer_split_s": mo.extra.get("infer_split_s"), "accel": mo.extra.get("accel"), **info})
         except BaseException as exc:  # noqa: BLE001 - one failed window must not kill the server
             st = _classify(exc)
             if st == "OOM":

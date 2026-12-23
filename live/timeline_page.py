@@ -244,6 +244,24 @@ def t2_html(t2: dict) -> str:
     return T2_HTML.format(stub=stub, rows=rows, chunk=f"창 사이 빈 시간에 {c}스텝씩 돈다." if c else "한 번 시작하면 끝까지 돈다.")
 
 
+def breakdown_html(res: dict) -> str:
+    from live import breakdown
+
+    b = res.get("server_breakdown")
+    if not b or not b.get("newest_frame"):
+        return ""
+    f = lambda v, k: "–" if v is None else f"{v:.{k}f}"  # noqa: E731
+    fp, m, q = b.get("first_points") or {}, b.get("message") or {}, res.get("preview_quality")
+    a, e = fp.get("newest_frame") or {}, fp.get("all_keyframes") or {}
+    more = ""
+    if q:
+        more = (f"<p>미리보기 {q['n_previews']}번(실패 {q['n_failed']}). 점이 처음 나가기까지 중앙값: 가장 새 프레임 <b>{f(a.get('median'), 2)}초</b>, 모든 키프레임 "
+                f"<b>{f(e.get('median'), 2)}초</b>. 확정될 때 카메라가 움직인 거리 중앙값 {f(q['centre_jump_median_pct_scene'], 2)} %(장면 크기 대비).</p>")
+    size = f" 갱신 한 번에 보내는 점 {f(m['points']['median'], 0)}개, {m['bytes']['median'] / 1000:.0f} KB(중앙값, 바뀐 점만)." if m.get("points") else ""
+    return (f"<section class='card'><h2>서버 구간 분해 (중앙값 / p90, 초)</h2>{breakdown.table_html(b)}{more}"
+            f"<p class='note'>프레임이 서버에 온 때부터 갱신 메시지가 나갈 때까지(재생에서는 메시지가 만들어질 때까지). 중앙값끼리는 더해도 합과 같지 않다. 스트림 끝의 마지막 호출은 뺐다.{size}</p></section>")
+
+
 def build_page(res: dict, st, path: Path, total_points: int = TOTAL_POINTS, views: list = ()) -> Path:
     t2, limit = res.get("t2_segments"), MAX_BYTES_T2 if res.get("t2_segments") else MAX_BYTES
     views = fit_views(list(views))
@@ -274,6 +292,7 @@ def build_page(res: dict, st, path: Path, total_points: int = TOTAL_POINTS, view
 <span style="background:#e76f51"></span>정렬<span style="background:#264653"></span>지도 갱신<span style="background:#8d99ae"></span>키프레임 선택</p>
 <p class="note">지연 = 창의 마지막 키프레임이 도착한 때부터 지도 갱신이 끝날 때까지. 처리기 1개(직렬) 가정.
 runner가 worker면 호출마다 프로세스를 새로 띄우므로 "모델 적재·프로세스"가 매번 들고, resident면 들지 않는다.</p></section>
+{breakdown_html(res)}
 <script type="application/json" id="data">{json.dumps(data, separators=(',', ':'))}</script>
 <script>{JS}</script></main></body></html>"""
     path = Path(path)

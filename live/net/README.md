@@ -69,6 +69,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | `PHONE_URL=` | 폰에서 열 주소(열쇠 포함). `SELFCHECK=ok` 뒤에만 나온다. 터널이 죽으면 새 주소가 다시 나온다 |
 | `SELFCHECK=ok` / `fail(단계: 이유)` | 작업 안에서 가짜 폰이 공개 주소(wss)로 짧은 세션을 끝까지 돌린 결과 |
 | `SESSION n:` | 끝난 세션의 요약 |
+| `SESSION n server parts:` | 그 서버 구간의 분해(L-008), 갱신 메시지 크기, 미리보기를 켰으면 첫 표시까지 |
 | `MODEL=` `TUNNEL=` `CLOUDFLARED=` `UPLOAD=` `SERVER_END=` `SERVE=` | 단계별 상태와 실패 이유 |
 
 - 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후, 올리기 전에 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 이름, 크기, 내용(그림 서명, base64, 배열의 형과 길이)을 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 사진을 숫자나 점 구름으로 바꿔 적은 것까지는 가려내지 못한다. `OUT_REPO`는 미리 만든 비공개 데이터셋이어야 하고, 없으면 만들지 않고 멈춘다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
@@ -103,6 +104,8 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | `downlink` | 회선 | → 폰이 다 받음 |
 | `display` | 폰 | → 그린 다음 화면 갱신 |
 
+- **서버 구간의 분해(L-008)**: 서버 쪽 세 구간의 합을 `live/breakdown.py`의 항목으로도 나눈다. 프레임마다 `server_parts_ms`(합이 세 구간의 합과 같다), 요약은 `latency.server_breakdown`(초). 재생 결과의 `server_breakdown`과 같은 항목이다. 재생에서는 `queue_wait`에 순서 맞추기와 키프레임 선택이 없고 `send_wait`가 0이다.
+- **미리보기(`--preview K`, L-008)**: 잠정 점이 먼저 간다(페이지에서 노란색을 섞어 그림). `first_seen_ms`는 잠정이든 확정이든 처음 그려질 때까지고, `total_ms`는 전처럼 확정된 점까지다.
 - **두 가지 전체 값**: `total_ms`는 모든 키프레임, `total_newest_frame_ms`는 갱신마다 가장 새로운 프레임. 뒤의 값이 L-002~L-004의 "지연 약 2초"와 견줄 수 있는 값이다. 폰 화면의 "촬영→화면*"과 로그의 `e2e_newest_median`이 이 값이다. 앞의 값에는 창이 차기를 기다린 시간이 들어간다.
 - **시계 차이**: 핑을 여러 번 보내 왕복이 가장 짧은 것을 쓴다(그 시각 앞뒤 60초 안에서). 올라가는 길과 내려오는 길의 지연이 다르면 **차이의 절반만큼 틀리고, 핑으로는 알 수 없다**. 틀려도 `uplink`와 `downlink` 사이의 몫만 바뀐다. 둘의 합(`transport_ms`)과 전체는 시계 차이를 쓰지 않으므로 그대로다. 오차 한계는 왕복의 절반(`uncertainty_ms`)이다.
 - **빠지는 시간**: `t_capture_src`가 `page`면 카메라 센서에서 페이지까지의 지연이 빠진다. `display`는 그린 뒤 다음 애니메이션 프레임까지라, 화면이 실제로 빛나는 시점보다 이르다.

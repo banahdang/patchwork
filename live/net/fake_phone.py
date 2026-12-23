@@ -48,6 +48,7 @@ class FakePhone:
         self.welcome: Optional[dict] = None
         self.final: Optional[dict] = None
         self.maps: list = []
+        self.previews: list = []  # L-008
         self.statuses: list = []
         self.acks: list = []
         self.errors: list = []
@@ -79,6 +80,11 @@ class FakePhone:
                 t = self.now()
                 if isinstance(m, bytes):
                     h, payload = P.unpack(m)
+                    if h["type"] == "preview":
+                        self.map.apply_preview(h, payload)
+                        self.previews.append({"preview_id": h["preview_id"], "frames": h["frames"], "bytes": len(m)})
+                        await ws.send(P.dumps({"type": "preview_shown", "preview_id": h["preview_id"], "t_recv": t, "t_shown": self.now()}))
+                        continue
                     self.map.apply(h, payload)
                     if self.draw_ms:
                         await asyncio.sleep(self.draw_ms / 1000.0)
@@ -206,7 +212,7 @@ class FakePhone:
         finally:
             pinger.cancel()
             await self.ws.close()
-        return {"final": self.final, "maps": self.maps, "sync": self.sync.summary(), "n_connects": self.n_connects}
+        return {"final": self.final, "maps": self.maps, "previews": self.previews, "sync": self.sync.summary(), "n_connects": self.n_connects}
 
 
 def session_frames(session_dir, limit: Optional[int] = None) -> list:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
+from recon.eval.methods import accel
 from recon.eval.methods.base import Method, MethodOutput, MethodSpec, input_long_side, list_inputs, resize_to_patch_grid
 from recon.eval.methods.common import frame_grid_max, k_from_matrix, opencv_c2w_list_to_gl, output_from_pointmaps, to_numpy
 
@@ -36,6 +38,8 @@ class MapAnythingMethod(Method):
 
     def __init__(self, weights: Optional[str] = None):
         self.weights = weights or SPEC.weights
+        self.cache = accel.FrameCache()
+        self.switches = None
 
     def load(self, device: str = "cuda") -> None:
         import torch
@@ -56,6 +60,10 @@ class MapAnythingMethod(Method):
 
         from mapanything.utils.image import preprocess_inputs
 
+        on = accel.from_env()  # L-008: () unless PW_MA_ACCEL is set
+        if self.switches is None:
+            self.switches = accel.ModelSwitches(self.torch, self.model)
+        self.switches.set(on)
         from contracts import conventions as cv
         from recon.eval.gaussians import K_matrix, scale_intrinsics
 
@@ -63,10 +71,19 @@ class MapAnythingMethod(Method):
         with st("preprocess"):
             files = list_inputs(input_dir)
             long_side = input_long_side(SPEC.input_long_side, SPEC.patch)  # L-003: per-call resolution, default = spec
-            prepped = [resize_to_patch_grid(f, long_side, SPEC.patch) for f in files]
+            cached = "prep" in on and config == "C-img"
+            if cached:
+                def view_of(p):
+                    a = p.array
+                    return preprocess_inputs([{"img": self.torch.from_numpy((a * 255).round().astype(np.uint8))}],
+                                             resize_mode="fixed_size", size=(a.shape[1], a.shape[0]))[0]
+
+                prepped, views = self.cache.get(files, long_side, SPEC.patch, view_of)
+            else:
+                prepped = [resize_to_patch_grid(f, long_side, SPEC.patch) for f in files]
+                views = []
             h, w = prepped[0].array.shape[:2]
-            views = []
-            for p in prepped:
+            for p in [] if cached else prepped:
                 v = {"img": self.torch.from_numpy((p.array * 255).round().astype(np.uint8))}
                 if config == "C-pose":
                     if not poses_in or not intr_in:
@@ -76,10 +93,11 @@ class MapAnythingMethod(Method):
                     v["camera_poses"] = self.torch.tensor(cv.gl_c2w_to_cv_c2w(poses_in[p.frame_id]), dtype=self.torch.float32)
                     v["is_metric_scale"] = self.torch.tensor([True])
                 views.append(v)
-            views = preprocess_inputs(views, resize_mode="fixed_size", size=(w, h))
-        with st("infer"):
-            preds = self.model.infer(views, memory_efficient_inference=True, use_amp=True, amp_dtype="bf16",
-                                     apply_mask=True, mask_edges=True, apply_confidence_mask=False, confidence_percentile=10)
+            if not cached:
+                views = preprocess_inputs(views, resize_mode="fixed_size", size=(w, h))
+        split = {}
+        with st("infer"), accel.timed_forward(self.torch, self.model, accel.split_wanted(), split):
+            preds = self._infer(views, on, split)
         with st("postprocess"):
             pts = np.stack([to_numpy(p["pts3d"])[0] for p in preds])
             c2w_cv = np.stack([to_numpy(p["camera_poses"])[0] for p in preds])
@@ -95,4 +113,34 @@ class MapAnythingMethod(Method):
             out = output_from_pointmaps(prepped, pts, opencv_c2w_list_to_gl(c2w_cv), ks, mask,
                                         {"metric_scaling_factor": float(scale), "model_hw": [h, w], "config": config},
                                         model_input=views[0].get("img"), conf=conf)
+        if split or on:
+            out.extra["infer_split_s"] = split
+            out.extra["accel"] = {"on": list(on), "frames_reused": self.cache.hits, "frames_decoded": self.cache.misses, "threads": accel.n_threads(),
+                                  "compile_error": self.switches.compile_error}
         return out
+
+    def _infer(self, views, on: tuple, split: dict):
+        """``model.infer`` with the settings of the spec; L-008 switches change how, not what is asked for."""
+        own_mask = "mask_threads" in on or "mask_gpu" in on
+        kw = dict(memory_efficient_inference="direct" not in on, use_amp=True, amp_dtype="fp16" if "fp16" in on else "bf16",
+                  apply_mask=not own_mask, mask_edges=not own_mask, apply_confidence_mask=False, confidence_percentile=10)
+        try:
+            preds = self.model.infer(views, **kw)
+        except Exception as exc:
+            if "compile" not in self.switches.state or "out of memory" in str(exc).lower():
+                raise
+            self.switches.drop_compile(exc)
+            preds = self.model.infer(views, **kw)
+        if own_mask:  # upstream computes this one after the other on the CPU, inside infer()
+            t = time.perf_counter()
+            torch = self.torch
+            valid = torch.cat([p["non_ambiguous_mask"] for p in preds]).bool()
+            pts, depth = torch.cat([p["pts3d"] for p in preds]), torch.cat([p["depth_z"] for p in preds])[..., 0]
+            if "mask_gpu" in on:
+                m = accel.edge_masks_torch(torch, pts, depth, valid).cpu()
+            else:
+                m = torch.from_numpy(np.stack(accel.edge_masks_threads(list(pts.cpu().numpy()), list(depth.cpu().numpy()), list(valid.cpu().numpy()))))
+            for p, one in zip(preds, m):
+                p["mask"] = one[None, ..., None]
+            split["mask"] = time.perf_counter() - t
+        return preds

@@ -215,7 +215,74 @@ def encode_points(points: np.ndarray, colors: np.ndarray, conf: np.ndarray, ids:
     return {"n": n, "n_removed": int(len(removed)), "origin": [float(v) for v in lo], "step": [float(v) for v in step]}, payload
 
 
+def _quantise(points: np.ndarray) -> tuple:
+    n = len(points)
+    lo = points.min(0) if n else np.zeros(3)
+    step = (points.max(0) - lo) / 65535.0 if n else np.zeros(3)
+    q = np.rint((points - lo) / np.where(step > 0, step, 1.0)).astype("<u2") if n else np.zeros((0, 3), "<u2")
+    return {"origin": [float(v) for v in lo], "step": [float(v) for v in step]}, q
+
+
+def _conf8(conf: np.ndarray) -> bytes:
+    return np.rint(np.clip(conf, 0, 1) * 255).astype(np.uint8).tobytes()
+
+
+def encode_compact(points: np.ndarray, colors: np.ndarray, conf: np.ndarray, first_id: int, n_new: int, changed: np.ndarray, removed: np.ndarray) -> tuple:
+    """L-008, ``fmt: compact``: 9 bytes per point (xyz 3 x u16, rgb 5-6-5 bits, confidence u8). The first ``n_new`` points are new and
+    get the ids ``first_id``, ``first_id + 1``, ...; only the changed ones behind them carry an id (u32)."""
+    h, q = _quantise(points)
+    c = np.asarray(colors, np.uint16).reshape(-1, 3)
+    rgb = ((c[:, 0] >> 3) << 11 | (c[:, 1] >> 2) << 5 | c[:, 2] >> 3).astype("<u2")
+    return ({"fmt": "compact", "n": len(points), "n_removed": int(len(removed)), "n_new": int(n_new), "first_id": int(first_id), **h},
+            b"".join((np.asarray(removed, "<u4").tobytes(), np.asarray(changed, "<u4").tobytes(), q.tobytes(), rgb.tobytes(), _conf8(conf))))
+
+
+def _rgb565(v: np.ndarray) -> np.ndarray:
+    r, g, b = v >> 11, (v >> 5) & 63, v & 31
+    return np.stack([r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2], 1).astype(np.uint8)
+
+
+def encode_preview(layer: dict, max_points: int = 12_000) -> tuple:
+    """L-008: every provisional point there is, replacing the phone's provisional points. ``layer``: frame_id -> {points, colors, conf,
+    c2w}. 10 bytes per point: xyz 3 x u16, rgb 3 x u8, confidence u8, in the order of ``frames`` = [[frame_id, points], ...]."""
+    ids = sorted(layer)
+    k = max(1, math.ceil(sum(len(layer[f]["points"]) for f in ids) / max_points))
+    cut = {f: {x: layer[f][x][::k] for x in ("points", "colors", "conf")} for f in ids}
+    cat = lambda x, empty: np.concatenate([cut[f][x] for f in ids]) if ids else empty  # noqa: E731
+    P = cat("points", np.zeros((0, 3)))
+    h, q = _quantise(P)
+    cams = []
+    for f in ids:
+        t, r = cv.matrix_to_pose(layer[f]["c2w"])
+        cams.append([int(f)] + [round(float(v), 6) for v in (*t, *r)])
+    return ({"type": "preview", "state": "provisional", "frames": [[int(f), len(cut[f]["points"])] for f in ids], "n": len(P), "cams": cams, **h},
+            q.tobytes() + np.asarray(cat("colors", np.zeros((0, 3))), np.uint8).tobytes() + _conf8(cat("conf", np.zeros(0))))
+
+
+def decode_preview(h: dict, payload: bytes) -> dict:
+    n = int(h["n"])
+    if len(payload) != 10 * n or sum(k for _, k in h["frames"]) != n:
+        raise ProtocolError("preview payload does not fit its header")
+    q = np.frombuffer(payload, "<u2", 3 * n).reshape(-1, 3)
+    P = np.asarray(h["origin"]) + q.astype(float) * np.asarray(h["step"])
+    c, conf = np.frombuffer(payload, np.uint8, 3 * n, 6 * n).reshape(-1, 3), np.frombuffer(payload, np.uint8, n, 9 * n) / 255.0
+    out, o = {}, 0
+    for f, k in h["frames"]:
+        out[int(f)] = {"points": P[o: o + k], "colors": c[o: o + k], "conf": conf[o: o + k]}
+        o += k
+    return out
+
+
 def decode_points(h: dict, payload: bytes) -> dict:
+    if h.get("fmt") == "compact":
+        n, r, new = int(h["n"]), int(h["n_removed"]), int(h["n_new"])
+        if len(payload) != 4 * r + 4 * (n - new) + 9 * n:
+            raise ProtocolError("map payload does not fit its header")
+        a, b = 4 * r, 4 * r + 4 * (n - new)
+        q = np.frombuffer(payload, "<u2", 3 * n, b).reshape(-1, 3)
+        return {"removed": np.frombuffer(payload, "<u4", r), "ids": np.concatenate([int(h["first_id"]) + np.arange(new), np.frombuffer(payload, "<u4", n - new, a)]),
+                "colors": _rgb565(np.frombuffer(payload, "<u2", n, b + 6 * n)), "conf": np.frombuffer(payload, np.uint8, n, b + 8 * n) / 255.0,
+                "points": np.asarray(h["origin"]) + q.astype(float) * np.asarray(h["step"])}
     n, r = int(h["n"]), int(h["n_removed"])
     if len(payload) != 4 * r + 14 * n:
         raise ProtocolError(f"map payload is {len(payload)} bytes, header says {4 * r + 14 * n}")
@@ -248,8 +315,8 @@ class MapSnapshot:
 class DeltaEncoder:
     """Difference between what the phone has and the newest snapshot. One instance per phone connection state."""
 
-    def __init__(self, max_points: int = 40_000):
-        self.max_points = int(max_points)
+    def __init__(self, max_points: int = 40_000, fmt: str = "full"):
+        self.max_points, self.fmt = int(max_points), fmt
         self.reset()
 
     def reset(self) -> None:
@@ -285,7 +352,11 @@ class DeltaEncoder:
         ids[~is_new] = self.ids[pos[todo[~is_new]]]
         ids[is_new] = self.next_id + np.arange(int(is_new.sum()))
         self.next_id += int(is_new.sum())
-        h, payload = encode_points(s.points[todo], s.colors[todo], s.conf[todo], ids, removed)
+        if self.fmt == "compact":  # todo holds the new points first
+            n_new = int(is_new.sum())
+            h, payload = encode_compact(s.points[todo], s.colors[todo], s.conf[todo], self.next_id - n_new, n_new, ids[~is_new], removed)
+        else:
+            h, payload = encode_points(s.points[todo], s.colors[todo], s.conf[todo], ids, removed)
         old, new = todo[~is_new], todo[is_new]
         for name in ("points", "colors", "conf"):
             getattr(self, name)[pos[old]] = getattr(s, name)[old]
@@ -312,6 +383,10 @@ class MapMirror:
     def __init__(self):
         self.pts: dict = {}
         self.cams: dict = {}
+        self.provisional: dict = {}  # L-008: frame_id -> points, colours, confidence
+
+    def apply_preview(self, h: dict, payload: bytes) -> None:
+        self.provisional = decode_preview(h, payload)
 
     def apply(self, h: dict, payload: bytes) -> None:
         d = decode_points(h, payload)
@@ -323,6 +398,8 @@ class MapMirror:
             self.pts[int(i)] = (p, c, f)
         for c in h["cams"]:
             self.cams[int(c[0])] = c[1:]
+        if not h["more"]:  # confirmed (or passed over): the provisional version goes
+            self.provisional = {f: v for f, v in self.provisional.items() if f > h["tracking"]["newest_frame"]}
 
     def points(self) -> np.ndarray:
         return np.array([v[0] for v in self.pts.values()]).reshape(-1, 3)

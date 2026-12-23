@@ -40,6 +40,7 @@ from typing import Optional
 
 import numpy as np
 
+from live import options
 from live.controls import from_preset
 from live.net.fake_phone import FakePhone, client_tls, session_frames, split_url
 from live.net.server import LiveServer, LiveSession, ServerConfig
@@ -222,7 +223,9 @@ def newest_numbers(lat: dict) -> dict:
             newest[r["update"]] = r
     med = lambda v: statistics.median(v) if v else None  # noqa: E731
     leg = lambda *k: med([sum(r["legs_ms"][x] for x in k) for r in newest.values() if all(r["legs_ms"][x] is not None for x in k)])  # noqa: E731
-    return {"n_updates_shown": len(newest), "e2e_newest_median_ms": med([r["total_ms"] for r in newest.values()]), "capture_to_send_ms": leg("capture_to_send"),
+    srv = (lat.get("server_breakdown") or {}).get("newest_frame") or {}
+    seen = (lat.get("first_seen_ms") or {}).get("newest_frame") or {}
+    return {"server_parts_ms": {k: 1000.0 * v["median"] for k, v in srv.items() if v}, "first_seen_ms": seen.get("median"), "n_updates_shown": len(newest), "e2e_newest_median_ms": med([r["total_ms"] for r in newest.values()]), "capture_to_send_ms": leg("capture_to_send"),
             "uplink_ms": leg("uplink"), "server_ms": leg("server_wait", "server_process", "server_send_wait"), "downlink_ms": leg("downlink"), "display_ms": leg("display")}
 
 
@@ -235,6 +238,14 @@ def session_line(name: str, res: dict) -> str:
             f"updates={len(res['windows'])} failed_windows={sum(w.get('status') != 'OK' for w in res['windows'])} lost={res['source']['lost']} "
             f"skipped_by_phone={res['phone_dropped']} connections={res['n_connections']} mode={(res.get('capture') or {}).get('mode')} "
             f"phone={re.sub(r'[^A-Za-z0-9 _.()-]', '', str(dev.get('model')))[:30].strip().replace(' ', '_')} ended_by={res['stopped_by']} error={str(res.get('error'))[:200]}")
+
+
+def parts_line(name: str, res: dict) -> str:
+    """L-008: the server share of ``session_line`` in its parts (medians over the newest frame of every update)."""
+    n = newest_numbers(res.get("latency") or {})
+    msg = ((res.get("latency") or {}).get("bytes") or {}).get("map_message") or {}
+    return (f"{name} server parts: " + " ".join(f"{k}={v:.0f}ms" for k, v in n["server_parts_ms"].items() if k != "server") +
+            f" map_message={msg.get('median', 0) / 1000:.0f}KB" + (f" first_seen_newest={n['first_seen_ms']:.0f}ms" if n["first_seen_ms"] is not None else ""))
 
 
 def short_text(o, n: int = 400):
@@ -264,7 +275,7 @@ def write_public(dst: Path, sess: LiveSession, res: dict) -> None:
         gm, mp = st.gmap, st.settings.map
         page = _clean({"schema": SCHEMA, "session": {"session_id": res["session_id"], "n_frames_emitted": res["source"]["released"], "n_frames_session": res["source"]["received"]},
                        "method": {"code": res["method"]["code"], "runner": res["method"]["runner"]}, "settings": st.settings.as_dict(),
-                       "keyframes": st.keyframe_summary, "windows": st.windows, "telemetry": st.telemetry.summary(st.stream_end),
+                       "server_breakdown": (res.get("latency") or {}).get("server_breakdown"), "keyframes": st.keyframe_summary, "windows": st.windows, "telemetry": st.telemetry.summary(st.stream_end),
                        "map": {"n_points": len(gm), "n_exported": len(gm.export(mp.conf_min, mp.min_views)["points"])}})
         build_page(page, st, dst / "timeline.html", views=())  # points and times only
 
@@ -357,7 +368,8 @@ class Serve:
         a, loop = self.a, asyncio.get_running_loop()
         syn = await loop.run_in_executor(None, synthetic, self.run_dir / "live" / "_synthetic", 2000)
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
-                           weights=a.weights, settings=from_preset(a.preset, warm_start=3), token=self.key, port=a.port, max_session_s=a.max_session_s,
+                           weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, **options.settings_kw(a, net=True)),
+                           max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
                            max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2)
         self.srv = LiveServer(cfg)
         port = await self.srv.start()
@@ -568,6 +580,7 @@ class Serve:
             self.log(f"{name}: saving failed: {res.get('error')}")
             return
         self.log(session_line(name, res))
+        self.log(parts_line(name, res))
         if self.checked:
             self.lines.append({"n": self.n, "session_id": res["session_id"], **newest_numbers(res.get("latency") or {}), "frames": res["source"]["released"], "error": res.get("error")})
         await asyncio.get_running_loop().run_in_executor(None, write_public, dst, sess, res)
@@ -644,6 +657,8 @@ def parse_args(argv=None):
     ap.add_argument("--upload-timeout", type=float, default=180.0)
     ap.add_argument("--call-timeout", type=float, default=300.0)
     ap.add_argument("--load-timeout", type=float, default=600.0)
+    ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"))
+    options.add(ap, net=True)
     a = ap.parse_args(argv)
     a.method = a.method or ("SYN-PTS" if a.mode == "cpu" else "FF-MA")
     a.device = a.device or ("cpu" if a.mode == "cpu" else "cuda")

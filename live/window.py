@@ -79,6 +79,7 @@ class WindowCaller:
         self.load_timeout_s = load_timeout_s
         self.input_long_side, self.frame_grid_max = int(input_long_side), int(frame_grid_max)  # L-003, both per call
         self.resident = None  # live.resident.ResidentWorker
+        self.accel = ""  # L-008: speed switches of the wrapper (live.controls), set by run_live
         self.startup: dict = {}  # resident: spawn / import / load / warm-up seconds (before the stream)
         self.restarts = 0
 
@@ -110,6 +111,24 @@ class WindowCaller:
                 self.startup["warmup_error"] = r.get("error")
         return self.startup
 
+    def warm(self, ws, size: tuple) -> Optional[dict]:
+        """L-008: before the stream, calls on grey frames with the speed switches of ``ws`` (WindowSettings). With ``compile`` once per
+        number of frames the stream will ask for: every new number costs a compilation. Nothing without switches."""
+        if self.runner != "resident" or not ws.accel:
+            return None
+        first = ws.warm_start or ws.window
+        ns = sorted({*range(first, ws.window, ws.stride), ws.window, *([ws.preview] if ws.preview else [])}) if "compile" in ws.accel else [ws.window]
+        rec = {"accel": ws.accel, "calls": []}
+        for n in ns:
+            for _ in range(2 if "compile" in ws.accel else 1):  # the second call shows the time after the compilation
+                r = self.resident.request({"op": "warmup", "size": list(size), "n": n, "frame_points_max": self.frame_points_max,
+                                           "input_long_side": self.input_long_side, "frame_grid_max": self.frame_grid_max, "accel": ws.accel}, self.timeout_s)
+                rec["calls"].append({"n": n, "s": r.get("warmup_s"), "infer_s": (r.get("timing") or {}).get("infer"), "error": r.get("error"),
+                                     "compile_error": (r.get("accel") or {}).get("compile_error")})
+        rec["total_s"] = float(sum(c["s"] or 0.0 for c in rec["calls"]))
+        self.startup["accel_warmup"] = rec
+        return rec
+
     def close(self) -> None:
         if self.resident is not None:
             self.resident.stop()
@@ -132,7 +151,7 @@ class WindowCaller:
         return inp
 
     def call_env(self) -> dict:
-        return {"PW_INPUT_LONG_SIDE": str(self.input_long_side), "PW_FRAME_GRID_MAX": str(self.frame_grid_max)}
+        return {"PW_INPUT_LONG_SIDE": str(self.input_long_side), "PW_FRAME_GRID_MAX": str(self.frame_grid_max), "PW_MA_ACCEL": self.accel}
 
     def env(self, resident: bool = False) -> dict:
         e = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""),
@@ -205,7 +224,7 @@ class WindowCaller:
                 timing["load"] = float(self.resident.start()["wall_s"])
             r = self.resident.request({"op": "run", "id": index, "input": str(inp), "out": str(out),
                                        "frame_points_max": self.frame_points_max, "input_long_side": self.input_long_side,
-                                       "frame_grid_max": self.frame_grid_max}, self.timeout_s)
+                                       "frame_grid_max": self.frame_grid_max, "accel": self.accel}, self.timeout_s)
         except WorkerError as exc:
             return self._failed(index, exc.status, exc.message)
         if not r.get("ok"):
@@ -215,7 +234,8 @@ class WindowCaller:
                       postprocess=float(wt.get("postprocess", 0.0)) + float(wt.get("finalize", 0.0)))
         res = self._read_out(out, index, timing)
         res.model_input = {"input_long_side": self.input_long_side, "model_hw": r.get("model_hw")}
-        res.info = {"gpu_mem_peak_gib": r.get("gpu_mem_peak_gib"), "call_index": r.get("call_index"), "worker_timing_s": wt,
+        _add_split(res.timing, r.get("infer_split_s"))
+        res.info = {"gpu_mem_peak_gib": r.get("gpu_mem_peak_gib"), **({"accel": r["accel"]} if r.get("accel") else {}), "call_index": r.get("call_index"), "worker_timing_s": wt,
                     "pid": self.resident.hello.get("pid")}
         return res
 
@@ -225,8 +245,9 @@ class WindowCaller:
 
         timing = {"load": 0.0}
         old = {k: os.environ.get(k) for k in ("PW_FRAME_POINTS_MAX", "PW_P2G_ALT", "PW_WRAPPER_OUTPUT", "PW_INPUT_LONG_SIDE",
-                                              "PW_FRAME_GRID_MAX")}
-        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", PW_WRAPPER_OUTPUT="frame_points", **self.call_env())
+                                              "PW_FRAME_GRID_MAX", "PW_MA_ACCEL", "PW_INFER_SPLIT")}
+        os.environ.update(PW_FRAME_POINTS_MAX=str(self.frame_points_max), PW_P2G_ALT="none", PW_WRAPPER_OUTPUT="frame_points", PW_INFER_SPLIT="1",
+                          **self.call_env())
         try:
             if self._model is None:
                 t = time.perf_counter()
@@ -238,6 +259,7 @@ class WindowCaller:
             mo.finalize()
             for k in ("preprocess", "infer", "postprocess"):
                 timing[k] = float(timer.stages.get(k, 0.0))
+            _add_split(timing, mo.extra.get("infer_split_s"))
         except Exception as exc:  # noqa: BLE001 - recorded like the worker does
             return self._failed(index, "CRASH", f"{type(exc).__name__}: {exc}")
         finally:
@@ -288,6 +310,12 @@ class WindowCaller:
         g = mo.gaussians
         col = (np.clip(g.sh0 * SH_C0 + 0.5, 0, 1) * 255).round().astype(np.uint8)
         return WindowResult(index, ids, c2w, K, g.means.astype(np.float64), col, np.full(len(g), -1, np.int64), "OK", timing, "gaussians")
+
+
+def _add_split(timing: dict, split: Optional[dict]) -> None:
+    """Parts of ``infer`` a wrapper measured itself (L-008): ``infer_forward`` (network), ``infer_mask`` (edge mask, when a switch moved it)."""
+    for k, v in (split or {}).items():
+        timing[f"infer_{k}"] = float(v)
 
 
 def _radius(f: dict) -> Optional[np.ndarray]:

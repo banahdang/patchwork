@@ -49,8 +49,8 @@ async def until(page, expr, timeout=60.0):
     raise TimeoutError(f"{expr}; page says: {await page.evaluate('document.body.innerText')}")
 
 
-async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot=None, fps="4", finish_shot=None, link=None, intro_shot=None):
-    srv = LiveServer(ServerConfig(out=out, truth=synth["truth"], token="k1"))
+async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot=None, fps="4", finish_shot=None, link=None, intro_shot=None, server_kw=None):
+    srv = LiveServer(ServerConfig(out=out, truth=synth["truth"], token="k1", **(server_kw or {})))
     port = await srv.start()
     await srv.ready.wait()
     net = BadNetwork(port, *link) if link else None
@@ -107,6 +107,20 @@ def test_page_round_trip_with_fake_camera(synth, tmp_path):
     assert "계산을 마쳤습니다" in info["text"] and "가장 새 프레임" in info["text"]
     assert f"{info['sent']}장" in info["done"] and "다시 찍기" in info["done"] and "가짜 건물" in info["done"] and info["newest"] >= 2
     assert "/ 5:00" in info["clock"]  # running time and limit
+    assert replay(res["session_dir"])["same"]
+
+
+def test_page_shows_previews_and_reads_compact_messages(synth, tmp_path):
+    """L-008: provisional points reach the page before their window, and the 9-byte points give the same picture."""
+    from live.controls import from_preset
+
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    kw = {"settings": from_preset("preview", warm_start=3, preview=4, kf_interval_s=0.25), "send_format": "compact"}
+    res, info, errors, drawn = asyncio.run(page_session(synth, tmp_path / "out", film, 5.0, server_kw=kw, shot=tmp_path / "page.png"))
+    assert not errors, errors
+    lat = res["latency"]
+    assert res["error"] is None and drawn > 500 and lat["previews"]["n_shown"] >= 2 and info["maps"] >= 2
+    assert lat["first_seen_ms"]["all_keyframes"]["median"] < lat["total_ms"]["median"]
     assert replay(res["session_dir"])["same"]
 
 

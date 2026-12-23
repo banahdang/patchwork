@@ -13,7 +13,7 @@ Fields marked ``applied=False`` in ``PLACEHOLDERS`` are recorded but have no eff
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 
 def lerp(a: float, b: float, s: float) -> float:
@@ -57,6 +57,10 @@ class WindowSettings:
     late_frame_s: float = 1.0  # drop: a frame that arrives more than this after its capture time is discarded
     anchors: int = 0  # L-005: of the N frames, this many are much older keyframes that see the same place (live.anchors); 0 = off
     input_long_side: int = 0  # L-003: model input long side (px, multiple of 14); 0 = the wrapper's own size (518 for FF-MA)
+    preview: int = 0  # L-008: frames of the quick preview call between two windows (live.preview); 0 = off
+    preview_anchors: int = 2  # of these, the newest keyframes of the map (the preview is aligned on them)
+    preview_every: int = 1  # preview when this many keyframes have not been shown yet
+    accel: str = ""  # L-008: speed switches of the wrapper (recon.eval.methods.accel), "" = as before
 
 
 @dataclass(frozen=True)
@@ -92,7 +96,9 @@ PRESET_ALIASES = {"default": "preview", "fast": "preview"}  # "preview" is a ful
 def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custom", window: int | None = None,
              stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
              align: str = "centres+depth", warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0,
-             input_long_side: int | None = None, anchors: int = 0) -> Settings:
+             input_long_side: int | None = None, anchors: int = 0, preview: int = 0, preview_anchors: int = 2, preview_every: int = 1,
+             accel: str = "", kf_interval_s: float = 0.0) -> Settings:
+    """``kf_interval_s`` (L-008): a keyframe every so many seconds whatever the picture shows (the pace of the phone test, 0.5)."""
     s, d = _clip01(sensitivity), _clip01(degree)
     kf = KeyframeSettings(
         min_dt_s=lerp(0.75, 0.125, s),
@@ -101,6 +107,10 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
         rot_deg=lerp(15.0, 2.0, s),
         img_diff=lerp(0.10, 0.01, s),
     )
+    if kf_interval_s:
+        if not 0.05 <= kf_interval_s <= 10:
+            raise ValueError(f"kf_interval_s must be 0 (off) or 0.05..10 s, got {kf_interval_s}")
+        kf = replace(kf, min_dt_s=0.9 * kf_interval_s, max_dt_s=0.9 * kf_interval_s)  # 0.9: capture times are not exact
     n = int(window) if window else int(round(lerp(4, 16, d)))
     st = int(stride) if stride else max(1, n // 2)
     if n < 2 or not 1 <= st < n:
@@ -131,8 +141,16 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
     side = int(round(lerp(504, 518, d) / 14)) * 14 if input_long_side is None else int(input_long_side)
     if side and (side % 14 or not 112 <= side <= 1036):
         raise ValueError(f"input_long_side must be 0 (wrapper default) or a multiple of 14 in 112..1036, got {side}")
+    pv, pa, pe = int(preview or 0), int(preview_anchors), int(preview_every)
+    if pv and not (1 <= pa < pv <= n and pe >= 1):
+        raise ValueError(f"preview needs 1 <= preview_anchors < preview <= window and preview_every >= 1 (got {pa}, {pv}, {n}, {pe})")
+    if accel:
+        from recon.eval.methods.accel import canonical
+
+        accel = canonical(accel)
     ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
-                        late_policy=late_policy, late_frame_s=float(late_frame_s), anchors=an, input_long_side=side)
+                        late_policy=late_policy, late_frame_s=float(late_frame_s), anchors=an, input_long_side=side,
+                        preview=pv, preview_anchors=pa, preview_every=pe, accel=accel or "")
     ph = {
         "representation": {"value": "points" if d < 0.5 else ("points+gaussians" if d < 0.85 else "gaussians"), "applied": False,
                            "note": "L3 (incremental splats)"},

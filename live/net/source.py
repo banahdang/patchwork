@@ -106,6 +106,11 @@ class NetworkSource(StreamSource):
         elif self._gap_since is None or min(self._buf) != self._gap_head:
             self._gap_since, self._gap_head = now, min(self._buf)
 
+    @property
+    def end_since(self) -> Optional[float]:
+        """When the phone said stop (server clock, ms), or None."""
+        return self._end_since or None
+
     _gap_head = -1
 
     def _release(self, f: FrameIn, t_recv: float, now: float) -> None:

@@ -62,6 +62,15 @@
 #   LIVE_GRID_TIMEOUT_S=900  LIVE_RUN_EST_USD=0.05  UPLOAD_TIMEOUT_S=180 (each upload)
 #   DEADLINE_MIN: default 40 for this stage. No step starts after it, so the job ends before DEADLINE_MIN + 15 (the longest step)
 #   + 1 (kill) + 2 x 3 (uploads) min: keep the platform timeout at DEADLINE_MIN + 25 or more.
+# L-008 settings (latency). For every live.run of STAGE=live and for the server of STAGE=serve; empty = as before:
+#   LIVE_ACCEL=fast (recon.eval.methods.accel)  LIVE_PREVIEW=4 LIVE_PREVIEW_ANCHORS=2 LIVE_PREVIEW_EVERY=1 (quick preview between windows)
+#   LIVE_LATE_POLICY=wait|drop  LIVE_KF_S=0.5 (a keyframe every so many seconds)  LIVE_SEND_FORMAT=full|compact  LIVE_SEND_MAX_POINTS=40000
+#   (LIVE_WINDOW / LIVE_STRIDE above also reach the server)
+# STAGE=live only, the comparison (live.lat_grid: many settings, one model load per scene; the first setting is the baseline):
+#   LIVE_LAT_GRID=10:5,10:5+fast,8:4+fast+pv4,...   every scene; empty = no comparison
+#   LIVE_LAT_FIRST=10:5+fast+compile                 more settings for the first scene only
+#   LIVE_LAT_CURVE=3,4,6,8,10  frames per call of the inference time curve, first scene (empty string = none)
+#   LIVE_LAT_KF_S=0.5  LIVE_LAT_TIMEOUT_S=900 (each scene)
 #   LIVE_SESSION / LIVE_TRUTH   test seams (default: the converted session; no truth)
 #
 # T-016b: the first scene is fetched and converted BEFORE bootstrap (CPU only, hub venv), so a failed download stops the job
@@ -187,6 +196,19 @@ LIVE_LOAD_TIMEOUT_S="${LIVE_LOAD_TIMEOUT_S:-600}"
 LIVE_RUN_TIMEOUT_S="${LIVE_RUN_TIMEOUT_S:-480}"
 LIVE_GRID_TIMEOUT_S="${LIVE_GRID_TIMEOUT_S:-900}"
 LIVE_RUN_EST_USD="${LIVE_RUN_EST_USD:-0.05}"
+LIVE_ACCEL="${LIVE_ACCEL:-}"
+LIVE_PREVIEW="${LIVE_PREVIEW:-}"
+LIVE_PREVIEW_ANCHORS="${LIVE_PREVIEW_ANCHORS:-}"
+LIVE_PREVIEW_EVERY="${LIVE_PREVIEW_EVERY:-}"
+LIVE_LATE_POLICY="${LIVE_LATE_POLICY:-}"
+LIVE_KF_S="${LIVE_KF_S:-}"
+LIVE_SEND_FORMAT="${LIVE_SEND_FORMAT:-}"
+LIVE_SEND_MAX_POINTS="${LIVE_SEND_MAX_POINTS:-}"
+LIVE_LAT_GRID="${LIVE_LAT_GRID:-}"
+LIVE_LAT_FIRST="${LIVE_LAT_FIRST:-}"
+LIVE_LAT_CURVE="${LIVE_LAT_CURVE-3,4,6,8,10}"
+LIVE_LAT_KF_S="${LIVE_LAT_KF_S:-0.5}"
+LIVE_LAT_TIMEOUT_S="${LIVE_LAT_TIMEOUT_S:-900}"
 if [ "$STAGE" = compare ] || { [ "$STAGE" = dry ] && [ "${DRY_COMPARE:-0}" = 1 ]; }; then PHASE2="${PHASE2:-1}"; else PHASE2="${PHASE2:-0}"; fi
 SOFT_FAILED=""
 BOOT_ARGS=(--no-selftest)
@@ -219,7 +241,29 @@ case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY m
 [[ "$COMPARE_FF" =~ ^FF-[A-Z0-9]+(,FF-[A-Z0-9]+)*$ ]] || { echo "ERROR: COMPARE_FF must be a comma list of FF-* codes (got '$COMPARE_FF')" >&2; exit 2; }
 [[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
 if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
+LIVE_OPTS=()   # L-008: the latency settings as arguments of live.run / live.net.serve; empty when none is set
+if [ "$LIVE_PLAN" = 1 ] || [ "$SERVE_PLAN" = 1 ]; then
+  [ -z "$LIVE_ACCEL" ] || [[ "$LIVE_ACCEL" =~ ^[a-z0-9_]+(\+[a-z0-9_]+)*$ ]] || { echo "ERROR: LIVE_ACCEL must be switches joined with + like fast or prep+direct (got '$LIVE_ACCEL')" >&2; exit 2; }
+  for _v in LIVE_PREVIEW LIVE_PREVIEW_ANCHORS LIVE_PREVIEW_EVERY LIVE_SEND_MAX_POINTS; do
+    [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
+  done
+  for _v in LIVE_KF_S LIVE_LAT_KF_S; do
+    [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: $_v must be seconds like 0.5 (got '${!_v}')" >&2; exit 2; }
+  done
+  case "$LIVE_LATE_POLICY" in ""|wait|drop) ;; *) echo "ERROR: LIVE_LATE_POLICY must be wait or drop (got '$LIVE_LATE_POLICY')" >&2; exit 2 ;; esac
+  case "$LIVE_SEND_FORMAT" in ""|full|compact) ;; *) echo "ERROR: LIVE_SEND_FORMAT must be full or compact (got '$LIVE_SEND_FORMAT')" >&2; exit 2 ;; esac
+  for _v in "accel $LIVE_ACCEL" "preview $LIVE_PREVIEW" "preview-anchors $LIVE_PREVIEW_ANCHORS" "preview-every $LIVE_PREVIEW_EVERY" "late-policy $LIVE_LATE_POLICY" \
+            "kf-interval $LIVE_KF_S" "send-format $LIVE_SEND_FORMAT" "send-max-points $LIVE_SEND_MAX_POINTS"; do
+    [ -z "${_v#* }" ] || LIVE_OPTS+=("--${_v%% *}" "${_v#* }")
+  done
+fi
 if [ "$LIVE_PLAN" = 1 ]; then
+  for _v in LIVE_LAT_GRID LIVE_LAT_FIRST; do
+    [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+:[0-9]+(:[0-9]+)?(\+[a-z0-9_.]+)*(,[0-9]+:[0-9]+(:[0-9]+)?(\+[a-z0-9_.]+)*)*$ ]] \
+      || { echo "ERROR: $_v must be empty or window:stride[:side][+switch...],... like 10:5,8:4+fast+pv4 (got '${!_v}')" >&2; exit 2; }
+  done
+  [ -z "$LIVE_LAT_FIRST" ] || [ -n "$LIVE_LAT_GRID" ] || { echo "ERROR: LIVE_LAT_FIRST needs LIVE_LAT_GRID" >&2; exit 2; }
+  [ -z "$LIVE_LAT_CURVE" ] || [[ "$LIVE_LAT_CURVE" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "ERROR: LIVE_LAT_CURVE must be empty or frame counts like 3,4,6,8,10 (got '$LIVE_LAT_CURVE')" >&2; exit 2; }
   _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor)'
   [[ "$LIVE_RUNS" =~ ^$_names(,$_names)*$ ]] \
     || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor (got '$LIVE_RUNS')" >&2; exit 2; }
@@ -238,7 +282,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   for _v in LIVE_WINDOW LIVE_STRIDE; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
-  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S LIVE_T2_TIMEOUT_S UPLOAD_TIMEOUT_S; do
+  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S LIVE_LAT_TIMEOUT_S LIVE_T2_TIMEOUT_S UPLOAD_TIMEOUT_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] && [ "${!_v}" -ge 10 ] || { echo "ERROR: $_v must be whole seconds >= 10 (got '${!_v}')" >&2; exit 2; }
   done
   FRAMES="${FRAMES%%,*}"
@@ -365,6 +409,8 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "heldout_pose=$HELDOUT_POSE (diagnostic columns only) heldout_primary=$HELDOUT_PRIMARY (scored placement, T-019; the other one is reported beside it)"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
   [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM anchors=$LIVE_ANCHORS drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
+  [ "$LIVE_PLAN" = 1 ] && [ -n "$LIVE_LAT_GRID" ] && echo "live latency grid: every scene $LIVE_LAT_GRID first scene ${LIVE_LAT_FIRST:-nothing more} curve=${LIVE_LAT_CURVE:-none} keyframe every ${LIVE_LAT_KF_S} s timeout $LIVE_LAT_TIMEOUT_S s"
+  [ "${#LIVE_OPTS[@]}" -gt 0 ] && echo "live latency options: ${LIVE_OPTS[*]}"
   [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
@@ -639,6 +685,7 @@ live_args() {  # $1 = run name -> LIVE_ARGS[]
   esac
   [ -n "$LIVE_WINDOW" ] && LIVE_ARGS+=(--window "$LIVE_WINDOW")
   [ -n "$LIVE_STRIDE" ] && LIVE_ARGS+=(--stride "$LIVE_STRIDE")
+  LIVE_ARGS+=("${LIVE_OPTS[@]}")
   [ -n "$LIVE_WEIGHTS" ] && LIVE_ARGS+=(--weights "$LIVE_WEIGHTS")
   [ -n "${LIVE_TRUTH:-}" ] && LIVE_ARGS+=(--truth "$LIVE_TRUTH")
   return 0
@@ -672,6 +719,18 @@ s_live_grid() {  # LIVE_GRID on the current LIVE_SESSION, one model load -> repo
   live_cleanup "$out/_work" "$rc" "live.grid" "$LIVE_GRID_TIMEOUT_S"
   return $rc
 }
+s_live_lat() {  # L-008: $1 = scene folder name, $2 = settings, $3 = curve: one model load, many settings -> reports/live/lat/<scene>/lat_grid.json
+  live_env
+  local rc=0 out="$PW_REPORTS/live/lat/$1" extra=()
+  [ -n "${LIVE_TRUTH:-}" ] && extra+=(--truth "$LIVE_TRUTH")
+  [ -n "$LIVE_WEIGHTS" ] && extra+=(--weights "$LIVE_WEIGHTS")
+  [ -n "$3" ] && extra+=(--curve "$3")
+  timeout --kill-after=30 "$LIVE_LAT_TIMEOUT_S" "$FFPY" -m live.lat_grid --session "$LIVE_SESSION" --method "$LIVE_METHOD" --device "$LIVE_DEVICE" \
+    --out "$out" --points "$2" --kf-interval "$LIVE_LAT_KF_S" --warm-start "$LIVE_WARM" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
+    --deadline-s "$(( LIVE_LAT_TIMEOUT_S * 85 / 100 ))" "${extra[@]}" || rc=$?
+  live_cleanup "$out/_work" "$rc" "live.lat_grid" "$LIVE_LAT_TIMEOUT_S"
+  return $rc
+}
 live_scene_json() {  # $1 = hash, $2 = position, $3 = runs: reports/live/<hash8>/scene.json with the public label of the scene
   mkdir -p "$PW_REPORTS/live/${1:0:8}"
   awk -F, -v h="$1" -v n="$2" -v runs="$3" 'NR>1 && $1==h {env=$5; cat=$9; dev=$11}
@@ -685,6 +744,10 @@ s_live_summary() {
   [ -x "$py" ] || py="$(command -v python3)"
   "$py" -m live.compare_page --runs "$PW_REPORTS/live" --out "$PW_REPORTS/live" --order "$LIVE_RUNS" --main main
   cp "$PW_REPORTS/live/live_summary.md" "$LOGS/live_summary.md"   # hf_upload keeps *.md only under logs/
+  if [ -n "$LIVE_LAT_GRID" ]; then
+    "$py" -m live.lat_page --lat "$PW_REPORTS/live/lat" --out "$PW_REPORTS/live" --scenes "$PW_REPORTS/live" || return 1
+    cp "$PW_REPORTS/live/lat_compare.md" "$LOGS/lat_compare.md"
+  fi
 }
 
 over_budget_or_time() {  # 0 = stop before the next scene
@@ -778,6 +841,9 @@ if [ "$SERVE_PLAN" = 1 ]; then
     [ "$SERVE_MODE" = gpu ] || cd "$PW_REPO" || return 1
     [ "$SERVE_MODE" = gpu ] && [ -n "$LIVE_WEIGHTS" ] && args+=(--weights "$LIVE_WEIGHTS")
     [ "$SERVE_T2" = 1 ] && args+=(--t2)
+    args+=("${LIVE_OPTS[@]}")
+    [ -n "$LIVE_WINDOW" ] && args+=(--window "$LIVE_WINDOW")
+    [ -n "$LIVE_STRIDE" ] && args+=(--stride "$LIVE_STRIDE")
     [ "$NO_UPLOAD" = 1 ] || args+=(--repo "$OUT_REPO")
     PYTHONPATH="$PW_REPO" PYTHONUNBUFFERED=1 "$py" -m live.net.serve "${args[@]}" &
     SERVE_PID=$!
@@ -886,6 +952,12 @@ live_scene_runs() {  # $1 = hash8, $2 = runs, $3 = T2 steps: every run is a soft
     [ "$STAGE" != dry ] && do_upload "running:after_live_$1_$r"
   done
 }
+live_scene_lat() {  # L-008: $1 = hash8, $2 = settings, $3 = curve
+  [ -n "$2" ] || return 0
+  live_stop "live_lat_$1" && return 0
+  soft_step "live_lat_$1" s_live_lat "$1" "$2" "$3" || true
+  [ "$STAGE" = dry ] || do_upload "running:after_live_lat_$1"
+}
 if [ "$LIVE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; then
   _session_seam="${LIVE_SESSION:-}"   # LIVE_SESSION / LIVE_TRUTH = test seams (first scene)
   _h0="${SCENE_LIST[0]}"
@@ -901,15 +973,17 @@ if [ "$LIVE_PLAN" = 1 ] && [ "$SCENE_RUN" = 1 ] && [ -z "${STOPPED_FIRST:-}" ]; 
     for _r in "${_live_runs[@]}"; do skip_step "live_${_h0:0:8}_$_r" "live_probe failed (see logs/live_probe.log, reports/live/probe.json)"; done
   else
     live_scene_runs "${_h0:0:8}" "$LIVE_RUNS" "$LIVE_T2_STEPS"
+    live_scene_lat "${_h0:0:8}" "$LIVE_LAT_GRID${LIVE_LAT_FIRST:+,$LIVE_LAT_FIRST}" "$LIVE_LAT_CURVE"
     for _i in "${!SCENE_LIST[@]}"; do
-      { [ "$_i" = 0 ] || [ -z "$LIVE_RUNS_MORE" ]; } && continue
+      { [ "$_i" = 0 ] || [ -z "$LIVE_RUNS_MORE$LIVE_LAT_GRID" ]; } && continue
       _h="${SCENE_LIST[$_i]}"; _s="${_h:0:8}"; _q=$(( _i + 1 ))
       live_stop "fetch_$_s" && continue
       # a further scene that cannot be prepared is reported and skipped; the others and the grid still run
       if soft_step "fetch_$_s" s_fetch "$_h" && soft_step "convert_$_s" s_convert "$_h" "$_q" && soft_step "guard_$_s" s_guard; then
         scene_sessions "$_q"; LIVE_SESSION="${SESSIONS[0]}"
         [ -n "$_truth0" ] && LIVE_TRUTH="$(dirname "$_truth0")/$(basename "$LIVE_SESSION").npz"
-        live_scene_runs "$_s" "$LIVE_RUNS_MORE" "$LIVE_T2_STEPS_MORE"
+        [ -z "$LIVE_RUNS_MORE" ] || live_scene_runs "$_s" "$LIVE_RUNS_MORE" "$LIVE_T2_STEPS_MORE"
+        live_scene_lat "$_s" "$LIVE_LAT_GRID" ""
       else
         say "scene $_s could not be prepared: its runs are skipped"
       fi

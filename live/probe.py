@@ -20,6 +20,37 @@ import traceback
 from pathlib import Path
 
 
+def infer_curve(caller, frames: list, ns, accels, repeats: int = 3, per_frame: int = 11_250) -> list:
+    """L-008: seconds of one call against the number of frames, for every set of speed switches; medians over ``repeats`` calls after
+    one that is not counted (with ``compile`` that one holds the compilation). Real frames of the session, same model."""
+    import numpy as np
+
+    rows = []
+    old = caller.accel, caller.frame_points_max
+    try:
+        for accel in accels:
+            for n in ns:
+                if n > len(frames):
+                    continue
+                caller.accel, caller.frame_points_max = accel, per_frame * n
+                t, err, info = [], None, {}
+                for k in range(repeats + 1):
+                    r = caller.call(frames[:n], 200_000 + len(rows))
+                    if r.status != "OK":
+                        err = f"{r.status}: {r.error}"
+                        break
+                    t.append(r.timing)
+                    info = r.info
+                med = lambda key: float(np.median([x.get(key, 0.0) for x in t[1:]])) if len(t) > 1 else None  # noqa: E731
+                rows.append({"accel": accel, "n": n, "first_call_s": t[0]["wall"] if t else None, "wall_s": med("wall"), "infer_s": med("infer"),
+                             "forward_s": med("infer_forward") if t and "infer_forward" in t[0] else None, "mask_s": med("infer_mask") if t and "infer_mask" in t[0] else None,
+                             "preprocess_s": med("preprocess"), "postprocess_s": med("postprocess"), "gpu_mem_peak_gib": (info.get("gpu_mem_peak_gib") or {}).get("torch"),
+                             "compile_error": (info.get("accel") or {}).get("compile_error"), "error": err})
+    finally:
+        caller.accel, caller.frame_points_max = old
+    return rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m live.probe")
     ap.add_argument("--method", required=True)

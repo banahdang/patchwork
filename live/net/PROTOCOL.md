@@ -17,6 +17,7 @@
 | `clock` | `pong`을 받은 직후 | `samples: [[t0, t1, t2, t3], ...]` |
 | `frame`(이진) | 초당 2~5장 | 머리: `seq`(0부터, 보낸 것만 셈), `t_capture`, `t_capture_src`, `t_send`, `w`, `h`, `dropped`(폰이 건너뛴 수), 선택: `pose{p[3], q[xyzw]}`, `projection[16]` 또는 `intrinsics{fx,fy,cx,cy}`, `gps{t_utc_ms, lat, lon, alt, h_acc, v_acc, speed, heading}`. 본문: JPEG |
 | `shown` | 지도를 화면에 그린 뒤 | `map_id`, `t_recv`(메시지를 다 받은 때), `t_shown` |
+| `preview_shown` | 잠정 점을 그린 뒤(L-008) | `preview_id`, `t_recv`, `t_shown` |
 | `stop` | 정지 | `last_seq` |
 
 `t_capture_src`: `captureTime`(브라우저가 준 카메라 촬영 시각), `page`(페이지가 프레임을 받은 때: 카메라 내부 지연이 빠진다), `xr_frame`(WebXR 프레임 시각), `synthetic`.
@@ -29,6 +30,7 @@
 | `pong` | `ping`마다 | `t0`, `t1`(받은 때), `t2`(답한 때) |
 | `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`bad_image`·`bad_time`·`closed` |
 | `map`(이진) | 지도 갱신마다 | 아래 |
+| `preview`(이진) | 서버를 `--preview`로 켰을 때, 미리보기 호출마다 | 아래(L-008). 모르는 페이지는 무시해도 된다 |
 | `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed` |
 | `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error` |
 | `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
@@ -45,6 +47,18 @@
 - 폰이 앞의 것을 그렸다고 알린 뒤(또는 3초 뒤)에 다음 것을 보낸다. 그 사이 갱신이 여러 번이면 마지막 상태와의 차이만 간다.
 - 지도 복셀이 커지거나(메모리 상한) 다시 접속하면 `reset`으로 전부 다시 보낸다.
 - 위치 좌표의 축척과 방향은 첫 창의 모델 세계다. 미터가 아니다.
+
+**작은 형식**(`fmt: "compact"`, L-008, `--send-format compact`): 점 하나에 9바이트. 머리에 `n_new`, `first_id`가 더 있다. 앞의 `n_new`개는 새 점이고 번호는 `first_id`부터 차례다. 본문: 지울 번호 `u32 × n_removed`, 바뀐 점의 번호 `u32 × (n − n_new)`, 위치 `u16 × 3n`, 색 `u16 × n`(5-6-5비트), 신뢰도 `u8 × n`.
+
+### `preview` 메시지 (L-008)
+
+아직 창이 확정하지 않은 키프레임의 **잠정** 점 전부. 올 때마다 폰의 잠정 점을 통째로 바꾼다.
+
+머리: `preview_id`, `state: "provisional"`, `frames`(`[[frame_id, 점 수], ...]`), `n`, `origin[3]`, `step[3]`, `cams`, `t_send`. 본문: 위치 `u16 × 3n`, 색 `u8 × 3n`, 신뢰도 `u8 × n`(점당 10바이트, `frames` 순서, 최대 약 1만 2천 점).
+
+- `more`가 거짓인 `map`을 받으면 번호가 `tracking.newest_frame` 이하인 프레임의 잠정 점을 지운다(확정됐거나 건너뛴 것).
+- 창이 실패하면 서버가 빈 `preview`를 보내 잠정 점을 지운다.
+- `map`과 따로 간다. 폰이 앞의 잠정 점을 그렸다고 알린 뒤(또는 3초 뒤)에 다음 것을 보낸다.
 
 ## 순서와 손실
 

@@ -22,12 +22,14 @@ from typing import Optional
 
 import numpy as np
 
-from live import SCHEMA
+from live import SCHEMA, breakdown, options
 from live.controls import DEFAULT_PRESET, PRESET_ALIASES, PRESETS, from_preset, settings as make_settings
 from live.diagnose import diagnose
-from live.evaluate import compare, map_agreement, reference_poses, run_batch, timing_metrics
+from live.evaluate import compare, map_agreement, min_spread_of, reference_poses, run_batch, session_path_length, timing_metrics, trajectory_metrics
 from live.map import ALIGN_MODES
 from live.pipeline import LiveState, run_live
+from live.preview import quality
+from live.publish import Publisher
 from live.refine import held_out_ids, write_t2_input
 from live.refiner import STUB_MODEL, RefineWorker
 from live.schedule import SegmentSettings
@@ -95,7 +97,9 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
         call_timeout_s: float = 900.0, load_timeout_s: float = 1800.0, label: Optional[str] = None,
         input_long_side: Optional[int] = None, diag: bool = False, caller: Optional[WindowCaller] = None,
         batch_state: Optional[LiveState] = None, t2: bool = False, anchors: int = 0, segments: Optional[SegmentSettings] = None,
-        t2_backend: str = "auto", t2_model: str = STUB_MODEL, t1_model_s: Optional[float] = None, export_gaussians: bool = False) -> dict:
+        t2_backend: str = "auto", t2_model: str = STUB_MODEL, t1_model_s: Optional[float] = None, export_gaussians: bool = False,
+        accel: str = "", preview: int = 0, preview_anchors: int = 2, preview_every: int = 1, kf_interval_s: float = 0.0,
+        send_max_points: int = 40_000, send_format: str = "full") -> dict:
     """``segments`` (L-005): refine finished segments beside the stream (``live.schedule``); holds the same frames out as ``t2``.
     ``t2_model`` / ``t1_model_s``: modelled seconds for the CPU stub / for a full window call (examples and tests).
     ``t2`` (L-004): the harness's held-out frames never enter the stream, and the inputs of the refinement after the stream
@@ -105,7 +109,8 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s,
-                 input_long_side=input_long_side, anchors=anchors)
+                 input_long_side=input_long_side, anchors=anchors, accel=accel, preview=preview, preview_anchors=preview_anchors,
+                 preview_every=preview_every, kf_interval_s=kf_interval_s)
     if preset in PRESETS or preset in PRESET_ALIASES:
         cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:
@@ -134,7 +139,8 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
                          realtime=realtime, truth=Path(truth).name if truth else None, max_frames=max_frames, warm_start=warm_start,
                          late_policy=late_policy, runner=runner, prewarm=prewarm, label=label, align=align, diag=diag,
                          input_long_side=input_long_side, t2=t2, anchors=anchors, segments=segments and asdict(segments), t2_backend=t2_backend,
-                         t2_model=t2_model if seg and seg.modelled else None, t1_model_s=t1_model_s), diag, batch_state, own, t2, seg, t1_model_s,
+                         t2_model=t2_model if seg and seg.modelled else None, t1_model_s=t1_model_s, accel=cfg.window.accel, preview=preview,
+                         kf_interval_s=kf_interval_s, send_max_points=send_max_points, send_format=send_format), diag, batch_state, own, t2, seg, t1_model_s,
                     export_gaussians, keep_outputs)
     finally:
         if seg:
@@ -164,7 +170,11 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
          seg: Optional[SegmentRunner] = None, t1_model_s: Optional[float] = None, export: bool = False, keep_outputs: bool = False) -> dict:
     if runner == "resident" and own_caller:
         caller.open(warmup_size=src.session.image_size() if prewarm else None)
-    st = run_live(src, cfg, caller, keep_points=t2 or seg is not None, scheduler=seg.scheduler if seg else None, t1_model_s=t1_model_s)
+    if prewarm:
+        caller.warm(cfg.window, src.session.image_size())
+    st = run_live(src, cfg, caller, keep_points=t2 or seg is not None, scheduler=seg.scheduler if seg else None, t1_model_s=t1_model_s,
+                  publisher=Publisher(args.get("send_max_points", 40_000), args.get("send_format", "full")))
+    caller.accel = ""  # everything after the stream is evaluation: always the plain model
     tel = st.telemetry.summary(st.stream_end)
     res = {
         "schema": SCHEMA,
@@ -182,12 +192,17 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
                                              "cap_events": [e.__dict__ for e in st.gmap.events],
                                              "n_exported": int(len(st.gmap.export(cfg.map.conf_min, cfg.map.min_views)["points"]))},
         "telemetry": tel,
+        "server_breakdown": breakdown.of_run(st),
+        "previews": st.previews,
         "failures": st.failures,
         "determinism": {"digest": run_digest(st), "covers": "keyframe ids, global poses (1e-6), map voxels / points / colours / views / confidence"},
         "environment": {"python": platform.python_version(), "platform": platform.platform(), "numpy": np.__version__},
         "args": args,
     }
     sess = src.session
+    if cfg.window.preview:
+        ref_name, ref = reference_poses(sess)
+        res["preview_quality"] = quality(st, ref, lambda poses, r: trajectory_metrics(poses, r, min_spread_of(sess, ref_name, r, sorted(poses)), session_path_length(sess, r)))
     dur = float(np.ptp(np.asarray(sess.t, float))) if len(sess.t) > 1 else 0.0
     input_fps = (len(sess.t) - 1) / dur if dur > 0 else None
     res["metrics"] = {"timing": timing_metrics(st, tel, input_fps), "trajectory": None, "map_agreement": None,
@@ -325,6 +340,7 @@ def parse_args(argv=None):
     ap.add_argument("--export-gaussians", action="store_true", help="write the refined segments as .ply / .spz to <out>/_stage_gaussians (never uploaded)")
     ap.add_argument("--no-page", action="store_true", help="no timeline.html")
     ap.add_argument("--label", help="free label stored in the result (GPU stage: run name)")
+    options.add(ap)
     return ap.parse_args(argv)
 
 
@@ -337,13 +353,19 @@ def main(argv=None) -> int:
     r = run(a.session, a.method, a.out, a.preset, a.sensitivity, a.degree, a.window, a.stride, a.truth, a.drop, a.spike_prob, a.spike_s,
             a.seed, a.realtime, a.runner, a.device, not a.no_batch, not a.no_page, a.max_frames, a.overflow, a.max_points, a.keep_outputs, a.align,
             a.warm_start, a.late_policy, a.late_frame_s, not a.no_prewarm, a.weights, a.call_timeout, a.load_timeout, a.label,
-            a.input_long_side, a.diag, t2=a.t2, anchors=a.anchors,
+            a.input_long_side, a.diag, **options.settings_kw(a), send_max_points=a.send_max_points, send_format=a.send_format, t2=a.t2, anchors=a.anchors,
             segments=SegmentSettings(keyframes=a.seg_keyframes, overlap=a.seg_overlap, steps=a.t2_steps, max_s=a.seg_max_s, chunk=a.t2_chunk) if a.t2_segments else None,
             t2_backend=a.t2_backend, t2_model=a.t2_model, t1_model_s=a.t1_model_s, export_gaussians=a.export_gaussians)["result"]
     t = r["telemetry"]
     print(f"[live] {r['keyframes']['n_keyframes']} keyframes, {t.get('n_updates', 0)} updates, map {r['map'] and r['map']['n_points']} points")
     if t.get("n_updates"):
         print(f"[live] first map {t['first_map_s']['virtual']:.2f} s (virtual), latency median {t['latency_s']['median']:.2f} s")
+        b = r["server_breakdown"]["newest_frame"]
+        if b:
+            print("[live] server share, newest frame, median s: " + " ".join(f"{k}={b[k]['median']:.2f}" for k in ("server", *breakdown.PARTS) if b[k]["median"] >= 0.005))
+        if r["previews"]:
+            q, fp = r["preview_quality"], r["server_breakdown"]["first_points"]
+            print(f"[live] previews: {q['n_previews']} ({q['n_failed']} failed), first points of the newest frame after {fp['newest_frame']['median']:.2f} s (median)")
     if r.get("resident"):
         rs = r["resident"]
         print(f"[live] resident: load {rs.get('load_s')} s, warm-up {rs.get('warmup_s')} s, first infer {rs.get('first_call_infer_s')} s, "

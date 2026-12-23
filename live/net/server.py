@@ -26,6 +26,8 @@ from typing import Optional
 
 import numpy as np
 
+from live import options
+from live.breakdown import compute_parts
 from live.controls import PRESETS, Settings, from_preset
 from live.net import PROTOCOL, PROTOCOL_VERSION, SCHEMA
 from live.net import protocol as P
@@ -34,6 +36,8 @@ from live.net.recorder import SessionRecorder
 from live.net.source import NetworkSource
 from live.net.timing import ClockSync, LatencyLog, server_ms
 from live.net.ws import WebSocket, WsClosed, parse_headers, upgrade_response
+from live.preview import PREVIEW_INDEX, quality
+from live.publish import map_snapshot
 from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
 from live.schedule import IdleScheduler, SegmentSettings, job_of
 
@@ -65,6 +69,7 @@ class ServerConfig:
     resume_timeout_s: float = 30.0
     idle_timeout_s: float = 15.0
     max_points: int = 40_000  # points per map message
+    send_format: str = "full"  # full | compact (live.net.protocol)
     call_timeout_s: float = 120.0
     load_timeout_s: float = 1800.0
     warmup_size: tuple = (480, 640)
@@ -132,7 +137,7 @@ class LiveSession:
         self.clock = ClockSync()
         self.log = LatencyLog(self.clock)
         self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr, t_hello=server_ms())
-        self.enc = P.DeltaEncoder(cfg.max_points)
+        self.enc = P.DeltaEncoder(cfg.max_points, cfg.send_format)
         self.ws: Optional[WebSocket] = None
         self.detached_at: Optional[float] = None
         self.last_heard = self.t_start = self.last_frame = server_ms()
@@ -142,6 +147,10 @@ class LiveSession:
         self.snap: Optional[P.MapSnapshot] = None  # newest, set by the pipeline thread
         self.new_map, self.shown = asyncio.Event(), asyncio.Event()
         self.map_id = 0
+        self.layer: Optional[tuple] = None  # L-008: (preview id, provisional points), newest, set by the pipeline thread
+        self.preview_id = 0
+        self.new_preview, self.preview_shown = asyncio.Event(), asyncio.Event()
+        self.preview_shown.set()
         self.covered = self.last_covers = -1  # newest update completely sent / on the wire now
         self.state = self.error = None
         self.phone_dropped = 0
@@ -153,6 +162,8 @@ class LiveSession:
         self.events: list = []
         self.thread = threading.Thread(target=self._pipeline, name="live-pipeline", daemon=True)
         self.tasks = [asyncio.create_task(c) for c in (self._ticker(), self._map_sender(), self._finisher())]
+        if cfg.settings.window.preview:
+            self.tasks.insert(0, asyncio.create_task(self._preview_sender()))
         self.pipeline_done = asyncio.Event()
         self.thread.start()
 
@@ -164,6 +175,8 @@ class LiveSession:
             kw = {}
             if self.server.refiner is not None:
                 kw = {"keep_points": True, "scheduler": self._t2}
+            if self.cfg.settings.window.preview:
+                kw["on_preview"] = self._on_preview
             self.state = run_observed(self.src, self.cfg.settings, c, self._on_update, **kw)
         except BaseException as exc:  # noqa: BLE001 - the recording must still be saved
             self.error = f"{type(exc).__name__}: {exc}"
@@ -185,11 +198,13 @@ class LiveSession:
             write_initial(d / "init", st, seg.ids)
             link_images(d / "train", sess, seg.ids)
 
-        sched = IdleScheduler(cfg, st.telemetry, w, write, job_of(root, cfg), w.ready.get("backend") == "stub")
-        self.src.idle = sched.idle
-        return sched
+        return IdleScheduler(cfg, st.telemetry, w, write, job_of(root, cfg), w.ready.get("backend") == "stub")
 
     def _on_call(self, what: str, index: int, t: float, res) -> None:
+        if index >= PREVIEW_INDEX:  # an extra: a failed one says nothing about the map
+            if what == "end" and res.status != "OK":
+                self.loop.call_soon_threadsafe(self.events.append, {"t": t, "event": "preview_failed", "index": index - PREVIEW_INDEX, "status": res.status, "error": str(res.error)[:500]})
+            return
         if what == "start":
             self.busy_since = t
             return
@@ -201,23 +216,35 @@ class LiveSession:
             self.loop.call_soon_threadsafe(self.events.append, {"t": t, "event": "window_failed", "index": index, "status": res.status, "error": str(res.error)[:500]})
 
     def _on_update(self, st, update: int) -> None:
-        rec, g, mp = st.windows[-1], st.gmap, st.settings.map
-        ready = server_ms()
+        rec, ready = st.windows[-1], server_ms()
+        snap = map_snapshot(st, update, ready)
         if rec["status"] == "OK":
-            start = self.server.caller.last_start
-            self.loop.call_soon_threadsafe(self.log.update, update, rec["new_frames"], start, ready)
-        conf = g.confidence()
-        m = (conf >= mp.conf_min) & (g.n_views >= mp.min_views)
-        a = rec.get("alignment") or {}
-        state = "failed" if rec["status"] != "OK" else ("degraded" if a.get("degenerate") else "ok")
-        snap = P.MapSnapshot(update, g.keys[m].copy(), g.points()[m], g.colors()[m], conf[m], float(g.voxel), dict(st.glob_c2w),
-                             {"state": state, "n_keyframes": len(st.keyframes), "n_updates": len(st.windows), "newest_frame": max(st.glob_c2w)}, ready)
+            due = self.src.end_since if rec.get("flush") else None
+            self.loop.call_soon_threadsafe(self.log.update, update, rec["new_frames"], self.server.caller.last_start, ready,
+                                           compute_parts(rec["telemetry"]["stages_s"], keyframe=False), (server_ms() - ready) / 1000.0, due)
+        elif st.settings.window.preview:
+            self._put_layer({})  # its keyframes will never be confirmed
 
         def put():
             self.snap = snap
             self.new_map.set()
 
         self.loop.call_soon_threadsafe(put)
+
+    def _on_preview(self, st, rec: dict) -> None:
+        k = self._put_layer(st.provisional)
+        self.loop.call_soon_threadsafe(self.log.preview, k, rec["new_frames"], self.server.caller.last_start, server_ms())
+
+    def _put_layer(self, layer: dict) -> int:
+        self.preview_id += 1
+        k = self.preview_id
+
+        def put():
+            self.layer = (k, layer)
+            self.new_preview.set()
+
+        self.loop.call_soon_threadsafe(put)
+        return k
 
     # ------------------------------------------------------------------ connection
     async def attach(self, ws: WebSocket, resumed: bool) -> None:
@@ -230,12 +257,15 @@ class LiveSession:
         self.enc.reset()  # the phone gets the whole map again: what was on the wire is unknown
         self.covered = -1
         self.shown.set()
+        self.preview_shown.set()
         await ws.send(P.dumps({"type": "welcome", "protocol": PROTOCOL, "v": PROTOCOL_VERSION, "session_id": self.rec.session_id, "resume": self.token,
                                "resumed": resumed, "next_seq": self.src.next_seq, "t_server": server_ms(), "method": self.cfg.method,
                                "preset": self.cfg.settings.preset, "window": self.cfg.settings.window.window, "stride": self.cfg.settings.window.stride,
                                "resume_timeout_s": self.cfg.resume_timeout_s, "max_session_s": self.cfg.max_session_s}))
         if self.snap is not None:
             self.new_map.set()
+        if self.layer is not None:
+            self.new_preview.set()
 
     def detach(self, ws: WebSocket) -> None:
         if self.ws is ws:
@@ -268,6 +298,9 @@ class LiveSession:
         elif k == "shown":
             if self.log.shown(int(P.num(m, "map_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
                 self.shown.set()
+        elif k == "preview_shown":
+            if self.log.preview_shown(int(P.num(m, "preview_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
+                self.preview_shown.set()
         elif k == "stop":
             self.stopped_by = "phone"
             last = m.get("last_seq")
@@ -341,17 +374,38 @@ class LiveSession:
                 s, ws = self.snap, self.ws
                 if ws is None:
                     break
+                t0 = server_ms()
                 h, payload, complete = self.enc.encode(s)
                 self.map_id += 1
                 covers = s.update if complete else s.update - 1
                 h.update(map_id=self.map_id, covers=covers, t_ready=s.t_ready, t_send=server_ms())
                 msg = P.pack(h, payload)
-                self.log.sent(self.map_id, covers, h["t_send"], h["n"], len(msg))
+                self.log.sent(self.map_id, covers, h["t_send"], h["n"], len(msg), (h["t_send"] - t0) / 1000.0)
                 self.shown.clear()
                 if not await self._send(msg, ws):
                     break
                 if self.ws is ws and complete:
                     self.covered = s.update
+
+    async def _preview_sender(self) -> None:
+        """L-008: the newest provisional points, one message at a time; not those that a window has confirmed in the meantime."""
+        while True:
+            await self.new_preview.wait()
+            self.new_preview.clear()
+            try:
+                await asyncio.wait_for(self.preview_shown.wait(), 3.0)
+            except asyncio.TimeoutError:
+                pass
+            (k, layer), ws = self.layer, self.ws
+            if ws is None or (layer and self.snap is not None and max(layer) <= self.snap.tracking["newest_frame"]):
+                continue
+            h, payload = P.encode_preview(layer)
+            h.update(preview_id=k, t_send=server_ms())
+            msg = P.pack(h, payload)
+            self.log.preview_sent(k, h["t_send"], h["n"], len(msg))
+            if layer:
+                self.preview_shown.clear()
+            await self._send(msg, ws)
 
     async def _finisher(self) -> None:
         await self.pipeline_done.wait()
@@ -368,14 +422,15 @@ class LiveSession:
         lat = result.get("latency") or {}
         final = P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
                                 "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
-                                "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms")}))
+                                "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms"),
+                                **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {})}))
         self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
         await self._send(final)
         self.server.last_result = result
         self.server.session = None
         self.server.results.put_nowait((self, result))
         self.done.set()
-        for t in self.tasks[:2]:
+        for t in self.tasks[:-1]:
             t.cancel()
 
     def save(self) -> dict:
@@ -392,6 +447,7 @@ class LiveSession:
             "t2_segments": None if st is None or st.scheduler is None else st.scheduler.report(st.stream_end),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
+            **({"previews": st.previews, "preview_quality": quality(st)} if st is not None and cfg.settings.window.preview else {}),
             "timing_dependent": ["latency", "server_virtual_clock", "events", "source.lost / late (which frames were released)"],
             "deterministic_given_released_frames": ["digest"] if cfg.settings.window.late_policy == "wait" else [],
         })
@@ -459,6 +515,7 @@ class LiveServer:
                                          load_timeout_s=c.load_timeout_s, input_long_side=s.window.input_long_side,
                                          frame_grid_max=GRID_POINTS_PER_FRAME if s.map.align == "points" else 0)
             await asyncio.get_running_loop().run_in_executor(None, self.caller.open, c.warmup_size)
+            await asyncio.get_running_loop().run_in_executor(None, self.caller.warm, s.window, c.warmup_size)
             if c.t2:
                 await asyncio.get_running_loop().run_in_executor(None, self._start_refiner)
             self.ready.set()
@@ -667,6 +724,7 @@ def parse_args(argv=None):
     ap.add_argument("--resume-timeout", type=float, default=30.0)
     ap.add_argument("--reorder-wait", type=float, default=0.4)
     ap.add_argument("--scene-code", default="S9", choices=[f"S{i}" for i in range(1, 13)], help="written to meta.json")
+    options.add(ap, net=True)
     a = ap.parse_args(argv)
     if a.token is None and not a.no_token and (a.host not in ("127.0.0.1", "localhost", "::1") or a.behind_proxy):
         a.token = secrets.token_urlsafe(9)
@@ -678,7 +736,8 @@ async def amain(a) -> None:
 
     cfg = ServerConfig(out=a.out, method=a.method, runner=a.runner, device=a.device, truth=a.truth, weights=a.weights, host=a.host, port=a.port, token=a.token,
                        cert=a.cert, key=a.key, resume_timeout_s=a.resume_timeout, reorder_wait_s=a.reorder_wait, recorder={"scene_code": a.scene_code},
-                       settings=from_preset(a.preset, warm_start=a.warm_start, late_policy=a.late_policy))
+                       settings=from_preset(a.preset, warm_start=a.warm_start, late_policy=a.late_policy, **options.settings_kw(a, net=True)),
+                       max_points=a.send_max_points, send_format=a.send_format)
     srv = LiveServer(cfg)
     port = await srv.start()
     frag = f"#t={a.token}" if a.token else ""

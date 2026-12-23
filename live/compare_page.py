@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from live.breakdown import KO, PARTS
+
 COLUMNS = [  # key, Korean header, formatter
     ("scene", "장면", "s"), ("run", "실행", "s"), ("window", "창/보폭", "s"), ("kf_interval_s", "키프레임 간격 (s)", "f2"), ("update_wait_s", "점이 붙기까지 최대 (s)", "f1"), ("input_px", "입력 긴 변 (px)", "s"), ("align", "정렬", "s"), ("preset", "프리셋", "s"), ("warm_start", "첫 창(키프레임)", "s"), ("drop", "프레임 탈락", "pct0"),
     ("late_policy", "늦은 프레임", "s"), ("status", "창 성공/전체", "s"), ("keyframes", "키프레임", "d"), ("updates", "지도 갱신", "d"),
@@ -34,10 +36,15 @@ COLUMNS = [  # key, Korean header, formatter
     ("anchors", "닻(옛 키프레임)", "s"), ("t2_latency_s", "구간 T2 지연 중앙 (s)", "f1"), ("t2_t1_delay_max_s", "정제로 늘어난 T1 지연 최대 (s)", "f2"),
     ("t2_asked", "T1+T2 요구량 ÷ 스트림", "f2"), ("t2_heldout_db", "정제본 보류 PSNR (dB)", "f1"),
     ("kf_dropped", "버린 키프레임", "d"), ("frames_dropped_late", "버린 늦은 프레임", "d"),
+    ("server_newest_s", "서버 구간, 가장 새 프레임 (s)", "f2"), ("first_points_s", "첫 점, 가장 새 프레임 (s)", "f2"), ("accel", "추론 가속", "s"), ("previews", "미리보기", "d"),
 ]
 CORE = ("run", "window", "input_px", "kf_interval_s", "update_wait_s", "first_map_s", "latency_median_s", "budget_ratio", "keep_up_state", "ate_live_pct", "ate_batch_pct",
         "ate_ratio", "are_live_deg", "map_p90_pct", "n_points", "anchors", "t2_latency_s", "t2_t1_delay_max_s", "t2_heldout_db")
 KEEP_UP_KO = {"yes": "예", "marginal": "한계", "behind": "아니오"}
+
+
+PART_COLS = [("run", "실행", "s"), ("server_newest_s", "서버 구간", "f2"), *[(f"part_{k}", KO[k], "f2") for k in PARTS if k not in ("fill_wait", "send_wait")],
+             ("split_forward", "추론 중 신경망", "f2"), ("split_mask", "추론 중 가장자리 마스크", "f2"), ("split_rest", "추론 중 나머지", "f2"), ("message_points", "보낸 점", "d"), ("message_kb", "메시지 (KB)", "f0")]
 
 
 def _g(d, *path):
@@ -86,6 +93,10 @@ def row_of(name: str, r: dict, scene: str = "") -> dict:
         "load_s": res.get("load_s"), "warmup_s": res.get("warmup_s"),
         "anchors": w.get("anchors") or "끔", **_t2_cols(r.get("t2_segments") or {}),
         "kf_dropped": _g(r, "late", "n_keyframes_dropped"), "frames_dropped_late": _g(r, "late", "n_frames_dropped_late"),
+        "server_newest_s": _g(r, "server_breakdown", "newest_frame", "server", "median"), "first_points_s": _g(r, "server_breakdown", "first_points", "newest_frame", "median"),
+        "accel": w.get("accel") or "끔", "previews": len(r.get("previews") or []),
+        **{f"part_{k}": _g(r, "server_breakdown", "newest_frame", k, "median") for k in PARTS}, **{f"split_{k}": _g(r, "server_breakdown", "infer_split", k, "median") for k in ("forward", "mask", "rest")},
+        "message_kb": (_g(r, "server_breakdown", "message", "bytes", "median") or 0) / 1000 or None, "message_points": _g(r, "server_breakdown", "message", "points", "median"),
         "reference_poses": tr.get("reference_poses"), "failures": r.get("failures"),
         "timeline": (Path(scene) / name / "timeline.html").as_posix(),
     }
@@ -338,6 +349,8 @@ def build_html(scenes: list, main: str, title: str, probe: Optional[dict] = None
                      "<div class='cards'>" + "".join(f"<div class='card'>{e(k)}<b>{e(v)}</b></div>" for k, v in cards) + f"</div>{link}")
         parts += ["<h3>실행별 핵심 수치</h3>", _table(core, rows, link=True), "<details><summary>전체 수치</summary>",
                   _table([c for c in COLUMNS if c[0] != "scene"], rows, link=True), "</details>"]
+        if any(r.get("server_newest_s") is not None for r in rows):
+            parts += ["<h3>서버 구간 분해 (가장 새 프레임, 중앙값, s)</h3>", _table(PART_COLS, rows)]
         parts += [_segments_html(str(r["run"]), r["t2seg"]) for r in rows if r.get("t2seg")]
         parts += [_t2_html(r["t2"], r.get("t2_picture")) for r in rows if r.get("t2")]
         parts += [f"<h3>진단: {e(str(r['run']))} (창 {e(str(r['window']))})</h3>" + _diagnosis_html(r["diagnosis"]) for r in rows if r.get("diagnosis")]
@@ -353,6 +366,7 @@ def build_html(scenes: list, main: str, title: str, probe: Optional[dict] = None
 <li><b>ATE</b>: 키프레임 자세를 기준 자세(DL3DV 제공)에 Sim3로 맞춘 뒤 위치 오차 RMSE ÷ <b>기준 궤적 길이</b>. P0 하네스와 같은 함수다. L-002의 수치는 분포 폭으로 나눈 값이라 여기 값보다 크다("폭 %" 열이 예전 정의).</li>
 <li><b>ARE</b>: 회전 오차. 배치 = 라이브와 같은 키프레임을 한 번에 넣은 것.</li>
 <li><b>지도 일치</b>: 라이브 지도를 배치 지도에 맞춘 뒤 최근접 거리(장면 크기 = 배치의 카메라–점 거리 중앙값 대비 %). <b>정확도가 아니다</b>(DL3DV에는 기하 정답이 없다). 중앙값과 2 % 안 비율은 부분적·작은 어긋남에 둔하고 중앙값의 바닥은 복셀 크기의 절반 안팎이다. 2 % 안 비율의 1~2 %p 차이는 차이로 읽지 않는다. 일부만 어긋난 지도는 p90·p99에서 먼저 드러난다.</li>
+<li><b>서버 구간</b>: 지연 + 기록(커버리지, 페이지용 스냅숏) + 갱신 메시지 만들기. 폰 시험의 server 값과 같은 범위다. 스트림 끝의 마지막 호출은 뺐다.</li>
 <li>모든 시간은 이 실행이 돈 기계의 측정값이고, 실행마다 조금씩 달라진다.</li></ul>""")
     parts.append("</main></body></html>")
     return "\n".join(parts)

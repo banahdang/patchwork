@@ -38,6 +38,10 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | `segments.py` | 구간 넘겨주기, 스트림 뒤 채점(보류 프레임, 오프라인 비교, 경계 차이), 페이지 그림, 가우시안 내보내기(L-005) |
 | `anchors.py` | 창에 섞을 옛 키프레임 고르기(L-005, 기본 꺼짐) |
 | `pipeline.py` | 위를 잇는 루프. `on_update`로 갱신마다 알림을 받을 수 있다(L-007) |
+| `breakdown.py` | 서버 구간을 같은 항목으로 나눔(L-008): 재생과 네트워크 경로 공용 |
+| `preview.py` | 창 사이의 짧은 미리보기 호출, 잠정 점(L-008, 기본 꺼짐) |
+| `publish.py` · `options.py` | 재생에서도 폰에 보낼 메시지를 만들어 시간·크기를 잼 · 지연 옵션(`live.run`과 서버 공용) (L-008) |
+| `lat_grid.py` · `lat_page.py` | 지연 설정 비교: 장면마다 모델 적재 1회로 여러 설정 → 표(json, html, md) (L-008) |
 | `net/` | 실제 카메라 연결(L-006)과 빌린 서버에서 띄우기(L-007). `net/README.md` |
 | `run.py` | CLI, 결과 JSON(`live-run/0.2-draft`) |
 | `timeline_page.py` | 외부 CDN 없는 단일 HTML(재생·슬라이더·궤적·신뢰도 색·감도 슬라이더·지연 그래프·요약), 4시점 PNG |
@@ -147,6 +151,43 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 
 겹침 ≤ 보폭(10 / 5 포함)에서 창 하나가 실패하면 다음 창이 지도와 겹치지 않아 실행 전체가 죽었다. 이제 지도에 있는 마지막 N−S장과 최신 S장으로 창을 다시 만들고, 사이에 낀 키프레임은 버린다(`windows[].recovery`). 배치는 라이브 지도에 든 키프레임만 쓴다(`offline_comparison.frames`).
 
+### 서버 구간 분해와 단축 (L-008)
+
+**서버 구간이 무엇의 합인가.** 폰 시험 로그의 `server`는 네트워크 경로의 `server_wait + server_process + server_send_wait`다(가장 새 프레임). 재생의 `latency_s`보다 넓다: 지도 갱신 뒤의 기록(커버리지 계산, 페이지용 스냅숏)과 메시지 만들기가 더 들어 있다. 이제 두 경로 모두 같은 항목으로 낸다(`server_breakdown`, 정의는 `breakdown.py`).
+
+| 항목 | 내용 |
+|---|---|
+| `fill_wait` | 창이 찰 때까지 기다림. 가장 새 프레임은 0, 모든 키프레임 기준에만 들어간다 |
+| `queue_wait` | 창은 찼는데 앞 계산이 끝나기를 기다림(네트워크 경로에서는 순서 맞추기와 키프레임 선택 포함) |
+| `preprocess` | 입력 폴더, JPEG 디코드, 크기 조정 |
+| `infer` | 모델 호출. `infer_split` = 신경망(`forward`) / 옮겨 계산한 가장자리 마스크(`mask`) / 나머지(`rest`) |
+| `postprocess` | 모델 출력 → 점, 프로세스 사이 전달 |
+| `map` | Sim3 정렬, 일치 필터, 지도 갱신 |
+| `other` | 갱신 뒤 기록, 모델 재시작 |
+| `publish` | 보낼 점 복사 + 차이 계산 + 묶기(점 수·바이트는 `message`) |
+| `send_wait` | 네트워크 경로만: 폰이 앞의 메시지를 그리기를 기다림 |
+
+더하면 서버 구간과 정확히 같다(중앙값끼리는 아니다). 스트림 끝의 자투리 호출은 뺀다. 가상 처리기는 전처럼 `latency_s`만큼만 바쁘다고 친다. 실제 서버에서는 `other`와 메시지용 점 복사도 같은 스레드를 쓴다.
+
+**추론 단계에는 CPU 계산이 들어 있다.** MapAnything의 `infer()`는 신경망 뒤에 프레임마다 가장자리 마스크를 numpy로 하나씩 계산한다. 이 작업 공간 CPU에서 294×518 10장에 약 1.0~1.2 s였다. GPU 기계에서 얼마인지는 `infer_split.rest`가 알려 준다(아직 모름). autocast는 원래 켜져 있다(bf16).
+
+옵션(모두 기본 꺼짐. 끄면 L-007까지와 digest가 같다):
+
+| 옵션 | 하는 일 |
+|---|---|
+| `--window N --stride S` | 창과 보폭(원래 있음). 부하율이 1을 넘으면 `wait`는 줄이 길어진다 |
+| `--late-policy drop` | 원래 있던 "늦으면 최신으로 건너뛰기"(L-002). 실제 카메라에서는 이제 앞 계산이 끝나는 즉시 가장 새 키프레임으로 시작한다(전에는 다음 프레임이 올 때까지 기다렸다) |
+| `--accel fast` | 래퍼 가속(`recon/eval/methods/accel.py`): `prep`(겹치는 프레임의 디코드 재사용) + `mask_gpu`(가장자리 마스크를 GPU에서) + `direct`(헤드의 메모리 절약 경로 끄기). `safe` = `prep` + `mask_threads`(원래 함수를 여러 스레드로, 숫자가 같다). 그 밖에 `fp16`, `channels_last`, `compile` |
+| `--preview K` | 미리보기: 지도의 최신 키프레임 `--preview-anchors`장(기본 2)과 새 키프레임으로 K장짜리 작은 호출을 먼저 돌려 **잠정** 점을 낸다. 다음 창이 끝나면 확정된 점으로 바뀐다 |
+| `--send-format compact` | 점당 14 → 9바이트. `--send-max-points`는 메시지 하나의 점 상한(나머지는 다음 메시지) |
+| `--kf-interval 0.5` | 화면 변화와 상관없이 0.5초마다 키프레임(폰 시험과 같은 속도) |
+
+- **미리보기는 확정 결과를 바꾸지 않는다**: 잠정 점은 지도와 따로 두며, `wait`에서는 미리보기를 켜도 digest가 같다(시험).
+- **우선순위**: 창 > 미리보기 > T2. 창이 기다리면 미리보기를 시작하지 않는다. 시작한 것은 끝까지 가므로, 다음 창이 찰 시각보다 0.1 s 넘게 늦게 끝날 것 같으면 시작하지 않는다.
+- 그래서 부하율이 높으면 미리보기가 낄 틈이 없다. 창 10/5, 창당 1.98 s로 모의하면(합성, 30초) 미리보기는 3번뿐이고 가장 새 프레임의 첫 점은 1.99 s 그대로다. 추론을 먼저 줄여야 효과가 난다. 창당 1.0 s로 가정하면 36번, 첫 점 0.40 s다(모형 시간, 시간이 장수에 비례한다고 가정).
+- 갱신 메시지는 원래 바뀐 점만 보낸다(증분).
+- 커버리지 계산을 같은 값이 나오는 빠른 식으로 바꿨다(20만 점에서 0.26 → 0.02 s, 이 CPU).
+
 ## 4. 실행
 
 ```bash
@@ -158,6 +199,7 @@ python3 -m live.run --session /tmp/pw_syn/export/zz-misc/20261207_iph13mini_001 
 # 선택: --drop 0.1 --spike-prob 0.1 --spike-s 2 --seed 0 --realtime --runner resident|inproc --align centres --overflow evict_low_conf --max-points 50000
 #       --t2-segments --t2-backend stub --t1-model-s 1.98 --export-gaussians --anchors 1
 #       --align points --input-long-side 420 --diag --no-page --syn-warp 0.03,0.05
+#       --accel fast --preview 4 --kf-interval 0.5 --send-format compact
 #       --warm-start 3 --late-policy drop --late-frame-s 1 --syn-world per_call --no-prewarm --call-timeout 600 --load-timeout 1800
 python3 -m pytest -q live
 ```
@@ -179,6 +221,7 @@ python3 -m pytest -q live
 | `metrics` (L-002) | 실데이터 비교: `trajectory`(기준 자세 대비 라이브·배치 ATE·ARE), `map_agreement`(라이브 지도 ↔ 배치 지도: 키프레임 중심 Sim3 후 최근접 거리 중앙값, 장면 크기 대비 %, 1·2·5 % 안 비율, 양방향), `timing`(첫 지도, 지연 중앙·p90, 창당 추론 첫/이후, 부하율, 입력 따라감, GPU 메모리), `limits`(기하 정답 없음) |
 | `resident` (L-002) | 상주 worker: 파이썬 경로, 시작·import·적재·워밍업 시간, 첫 창 추론, 이후 창 추론 중앙·최대, 재시작 수, GPU 메모리 최대 |
 | `diagnosis` (L-003, `--diag`) | `loss_split`(연쇄 정렬 = 라이브 − 오라클, 작은 창 = 오라클 − 배치), `align_replay`(정렬 방식별), `windows[]`(창별 오차·축척 비·회전 변화·잔차), `harness_equivalent` |
+| `server_breakdown`, `previews`, `preview_quality` (L-008) | 서버 구간 분해(`newest_frame`·`all_keyframes`·`previews`별 항목의 중앙값·p90·평균, `infer_split`, `first_points`, `message`), 미리보기 호출 기록, 잠정 자세와 확정 자세의 차이. 창마다 `fill_wait_s`, `book_s`, `publish`, 끝의 자투리는 `flush` |
 | `late` (L-002) | 늦은 프레임 정책과 버린 프레임·키프레임 수 |
 | `determinism.digest` | 키프레임·전역 자세·지도 해시(같은 세션·설정·씨앗 → 같은 값; 시간은 제외) |
 
@@ -230,6 +273,8 @@ env → unpack → base → 첫 장면 fetch·convert·guard(zz-misc 공개 데�
 - 상주 worker는 래퍼에 `PW_WRAPPER_OUTPUT=frame_points`를 준다: MapAnything 래퍼의 `run()`(같은 전처리·`infer` 인자·`pred['mask']`)은 그대로이고, 후처리에서 점→가우시안 규칙과 진단만 건너뛴다. 프레임별 점 배열은 기존 `frame_points.npz`와 같다(시험으로 비트 단위 확인).
 - 실행마다 상주 worker가 새로 떠서 모델을 다시 적재한다(실행 사이 공유 없음). 적재·워밍업은 스트림 전이라 가상 시계 지연에 넣지 않고 따로 기록한다.
 - 결과: `reports/live/<장면 앞 8자리>/<실행>/live_run.json`, `_work/resident_worker.log`, `main`과 `seg`는 `timeline.html`, T2 실행은 `t2_segments.json`, `--diag` 실행은 `window_poses.json`, `t2`는 `t2.json`·`t2_compare.png`; `reports/live/grid/grid.json`, `reports/live/probe.json`, `live_compare.html`, `live_summary.csv`; `logs/live_summary.md`(업로더가 .md는 logs 아래만 올림), 단계별 `logs/live_*.log`. `map_final.npz`는 올리지 않는다.
+- **지연 비교(L-008)**: `LIVE_LAT_GRID=10:5,10:5+fast,8:4+fast+pv4,...`를 주면 장면마다 `live_lat_<장면>` 단계가 생긴다(모델 적재 1회, 설정 하나가 끝날 때마다 `lat_grid.json` 갱신, 장면이 끝나면 업로드). 첫 설정이 기준이다. `LIVE_LAT_FIRST`는 첫 장면에만 더할 설정, `LIVE_LAT_CURVE`는 입력 장수별 추론 시간(첫 장면), `LIVE_LAT_KF_S`는 키프레임 간격(기본 0.5초). 요약은 `lat_compare.json/.html`과 `logs/lat_compare.md`. 배치 비교는 가속을 끈 모델로 한 번만 계산한다. 문법은 `live/lat_grid.py`.
+- `LIVE_ACCEL`, `LIVE_PREVIEW`, `LIVE_PREVIEW_ANCHORS`, `LIVE_PREVIEW_EVERY`, `LIVE_LATE_POLICY`, `LIVE_KF_S`, `LIVE_SEND_FORMAT`, `LIVE_SEND_MAX_POINTS`는 모든 `live.run` 실행과 `STAGE=serve`의 서버에 그대로 전해진다(비우면 예전 동작). `LIVE_WINDOW`·`LIVE_STRIDE`도 이제 서버에 전해진다.
 - CPU 사전 검증: `live/tests/test_gpu_stage.py`가 GPU 전용 단계(env·base·bootstrap)와 내려받기만 스텁으로 바꾸고, 합성 DL3DV 장면의 실제 변환·guard·probe·장면 2개·격자(SYN-PTS, resident, cpu)·요약·업로드 스테이징까지 끝까지 돌린다. `DRY_LIVE=1 STAGE=dry`는 단계 목록만 찍는다.
 - 실데이터 지표의 한계: DL3DV에는 기하 정답(라이다 등)이 없다. 궤적은 DL3DV 제공 자세 대비, 지도는 같은 키프레임을 한 번에 처리한 배치 지도와의 일치도일 뿐 정확도가 아니다.
 

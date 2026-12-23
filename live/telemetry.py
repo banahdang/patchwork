@@ -78,6 +78,8 @@ class Telemetry:
         self.lane_free = start + seconds
         return start, self.lane_free
 
+    preview = refine  # L-008: a preview call is other work on the same lane; ``t2_delay_s`` of an update then holds both
+
     def summary(self, stream_end: float) -> dict:
         u = self.updates
         if not u:
@@ -109,4 +111,10 @@ class Telemetry:
 def coverage_cells(points: np.ndarray, cell: float) -> int:
     if len(points) == 0:
         return 0
+    c = np.floor(points / cell)
+    lo = c.min(0)
+    size = c.max(0) - lo + 1
+    if np.isfinite(size).all() and size.prod() < 2 ** 53:  # one number per cell: the same count, about 10 x faster (L-008)
+        k = c - lo
+        return int(len(np.unique((k[:, 0] * size[1] + k[:, 1]) * size[2] + k[:, 2])))
     return int(len(np.unique(np.floor(points / cell).astype(np.int64), axis=0)))
