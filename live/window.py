@@ -79,7 +79,8 @@ class WindowCaller:
         self.load_timeout_s = load_timeout_s
         self.input_long_side, self.frame_grid_max = int(input_long_side), int(frame_grid_max)  # L-003, both per call
         self.resident = None  # live.resident.ResidentWorker
-        self.accel = ""  # L-008: speed switches of the wrapper (live.controls), set by run_live
+        self.accel = ""  # L-008: speed switches the wrapper is asked for with every call (live.controls), set by run_live
+        self.accel_off: Optional[str] = None  # why they are not asked for any more: a call with them took the worker process down
         self.startup: dict = {}  # resident: spawn / import / load / warm-up seconds (before the stream)
         self.restarts = 0
 
@@ -116,18 +117,33 @@ class WindowCaller:
         number of frames the stream will ask for: every new number costs a compilation. Nothing without switches."""
         if self.runner != "resident" or not ws.accel:
             return None
+        from live.resident import WorkerError
+
+        self.accel_off = None
         first = ws.warm_start or ws.window
         ns = sorted({*range(first, ws.window, ws.stride), ws.window, *([ws.preview] if ws.preview else [])}) if "compile" in ws.accel else [ws.window]
         rec = {"accel": ws.accel, "calls": []}
         for n in ns:
             for _ in range(2 if "compile" in ws.accel else 1):  # the second call shows the time after the compilation
-                r = self.resident.request({"op": "warmup", "size": list(size), "n": n, "frame_points_max": self.frame_points_max,
-                                           "input_long_side": self.input_long_side, "frame_grid_max": self.frame_grid_max, "accel": ws.accel}, self.timeout_s)
-                rec["calls"].append({"n": n, "s": r.get("warmup_s"), "infer_s": (r.get("timing") or {}).get("infer"), "error": r.get("error"),
-                                     "compile_error": (r.get("accel") or {}).get("compile_error")})
+                try:
+                    r = self.resident.request({"op": "warmup", "size": list(size), "n": n, "frame_points_max": self.frame_points_max,
+                                               "input_long_side": self.input_long_side, "frame_grid_max": self.frame_grid_max, "accel": self.asked(ws.accel)}, self.timeout_s)
+                except WorkerError as exc:  # the process is gone: the plain wrapper from here on; request() starts a new one
+                    r = {"error": str(exc)}
+                    self.accel_off = self.accel_off or str(exc)[:300]
+                rec["calls"].append({"n": n, "s": r.get("warmup_s"), "infer_s": (r.get("timing") or {}).get("infer"), "error": r.get("error"), "accel": r.get("accel")})
+        if self.accel_off and not self.resident.alive:
+            self.restarts += 1
+            self.resident.start()  # now, not during the stream
         rec["total_s"] = float(sum(c["s"] or 0.0 for c in rec["calls"]))
         self.startup["accel_warmup"] = rec
         return rec
+
+    def asked(self, accel: str) -> str:
+        return "" if self.accel_off else accel
+
+    def use_accel(self, accel: str) -> None:
+        self.accel = self.asked(accel)
 
     def close(self) -> None:
         if self.resident is not None:
@@ -226,6 +242,9 @@ class WindowCaller:
                                        "frame_points_max": self.frame_points_max, "input_long_side": self.input_long_side,
                                        "frame_grid_max": self.frame_grid_max, "accel": self.accel}, self.timeout_s)
         except WorkerError as exc:
+            if self.accel:
+                self.accel_off, self.accel = f"{exc.status}: {exc.message}"[:300], ""
+                print(f"[accel] off from now on: a call with {self.accel_off}", file=sys.stderr, flush=True)
             return self._failed(index, exc.status, exc.message)
         if not r.get("ok"):
             return self._failed(index, r.get("status", "CRASH"), r.get("error"))
@@ -304,12 +323,32 @@ class WindowCaller:
             f = mo.frame_points
             return WindowResult(index, ids, c2w, K, np.asarray(f["points"], np.float64), np.asarray(f["colors"], np.uint8),
                                 np.asarray(f["frame"], np.int64), "OK", timing, "frame_points", grid=_grid(f), radius=_radius(f),
-                                model_input={"input_long_side": self.input_long_side, "model_hw": mo.extra.get("model_hw")})
+                                model_input={"input_long_side": self.input_long_side, "model_hw": mo.extra.get("model_hw")},
+                                info={"accel": mo.extra["accel"]} if mo.extra.get("accel") else {})
         from recon.eval.gaussians import SH_C0
 
         g = mo.gaussians
         col = (np.clip(g.sh0 * SH_C0 + 0.5, 0, 1) * 255).round().astype(np.uint8)
         return WindowResult(index, ids, c2w, K, g.means.astype(np.float64), col, np.full(len(g), -1, np.int64), "OK", timing, "gaussians")
+
+
+def accel_report(asked: str, windows: list, off: Optional[str] = None) -> dict:
+    """What became of the speed switches of a run: ``asked`` (settings), ``on`` (at its last call), ``dropped`` {switch: why}. ``reported``
+    False = the wrapper of this method has no such switches (they changed nothing)."""
+    info = [a for w in windows if (a := (w.get("worker") or {}).get("accel")) and a.get("asked")]
+    dropped = {k: v for a in info for k, v in a["dropped"].items()}
+    if off:
+        dropped.update({s: off for s in asked.split("+") if s not in dropped})
+    return {"asked": asked, "reported": bool(info) or bool(off), "on": [] if off or not info else info[-1]["on"], "dropped": dropped}
+
+
+def accel_text(r: dict) -> str:
+    """For logs: on(...) | off | unused | fell_back(switch: why; ...)."""
+    if not r["asked"]:
+        return "off"
+    if r["dropped"]:
+        return f"fell_back(on={'+'.join(r['on']) or 'none'}; " + "; ".join(f"{k}: {v}" for k, v in r["dropped"].items())[:300] + ")"
+    return f"on({'+'.join(r['on'])})" if r["reported"] else "unused(this method has no speed switches)"
 
 
 def _add_split(timing: dict, split: Optional[dict]) -> None:

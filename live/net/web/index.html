@@ -75,9 +75,11 @@ body.xr, body.xr #app { background:transparent; } body.xr #cam { visibility:hidd
     <p id="donemsg"></p>
     <table>
       <tr><td>보낸 프레임<small id="d-kept"></small></td><td id="d-sent">–</td></tr>
+      <tr><td>첫 점까지<small id="d-prov"></small></td><td id="d-first">–</td></tr>
       <tr><td>촬영→화면<small>갱신마다 가장 새 프레임, 중앙값</small></td><td id="d-total">–</td></tr>
-      <tr><td>촬영→화면, 모든 키프레임<small>계산에 모이기를 기다린 시간 포함, 중앙값</small></td><td id="d-all">–</td></tr>
+      <tr><td>촬영→화면, 모든 키프레임<small>모이기를 기다린 시간 포함</small></td><td id="d-all">–</td></tr>
       <tr><td>전송 왕복<small>중앙값</small></td><td id="d-link">–</td></tr>
+      <tr><td>서버 부하율<small id="d-skip"></small></td><td id="d-load">–</td></tr>
     </table>
     <div class="grow"></div>
     <div class="row"><button id="again" class="main">다시 찍기</button><button id="look">3D 보기</button></div>

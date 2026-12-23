@@ -37,12 +37,15 @@
 #   JOB_TIMEOUT_MIN=60     the platform timeout of this job: everything ends 6 min before it
 #   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments while no frame waits (one more GPU process, untried on a GPU)
 #   CLOUDFLARED_VERSION / CLOUDFLARED_SHA256 / CLOUDFLARED_URL   CLOUDFLARED_BIN = a binary that is already there
+#   SERVE_PREVIEW=4        quick preview of 4 frames between two windows (provisional points, yellow on the phone); empty / 0 = off
+#   When the windows cannot keep up the server skips to the newest keyframes (LIVE_LATE_POLICY=drop is the default of this stage only;
+#   wait = queue them); load and skipped windows are in the SESSION lines and on the phone's last screen
 #   SERVE_PUBLIC=cloudflared   local = test path without a tunnel (only with NO_UPLOAD=1)
 #
 # L-002 settings (STAGE=live):
 #   LIVE_RUNS=main,seg,anchor,seg10,seg600,seg10x600,balseg   runs of the first scene, any subset of (all at the wrapper's own
 #       input size)
-#       main = the default preset preview (10/5) + warm start + --diag (oracle, per-window errors, alignment replay,
+#       main = the default preset preview (10/2, accel fast; before L-008 r2: 10/5 without) + warm start + --diag (oracle, per-window errors, alignment replay,
 #              harness-equivalent call) + timeline
 #       seg = preview + T2 beside the stream (segments of 20 keyframes or 12 s, 300 steps, L-005) + timeline with the segment pictures;
 #       seg10 = seg with 10 keyframes, seg600 = seg with 600 steps, seg10x600 = both, balseg = seg on the balanced preset,
@@ -62,8 +65,9 @@
 #   LIVE_GRID_TIMEOUT_S=900  LIVE_RUN_EST_USD=0.05  UPLOAD_TIMEOUT_S=180 (each upload)
 #   DEADLINE_MIN: default 40 for this stage. No step starts after it, so the job ends before DEADLINE_MIN + 15 (the longest step)
 #   + 1 (kill) + 2 x 3 (uploads) min: keep the platform timeout at DEADLINE_MIN + 25 or more.
-# L-008 settings (latency). For every live.run of STAGE=live and for the server of STAGE=serve; empty = as before:
-#   LIVE_ACCEL=fast (recon.eval.methods.accel)  LIVE_PREVIEW=4 LIVE_PREVIEW_ANCHORS=2 LIVE_PREVIEW_EVERY=1 (quick preview between windows)
+# L-008 settings (latency). For every live.run of STAGE=live and for the server of STAGE=serve; empty = the preset (10/2, accel fast).
+# The run before that default: LIVE_WINDOW=10 LIVE_STRIDE=5 LIVE_ACCEL=off. All of them are checked before the first step (live.options):
+#   LIVE_ACCEL=fast|off|... (recon.eval.methods.accel)  LIVE_PREVIEW=4 LIVE_PREVIEW_ANCHORS=2 LIVE_PREVIEW_EVERY=1 (quick preview between windows)
 #   LIVE_LATE_POLICY=wait|drop  LIVE_KF_S=0.5 (a keyframe every so many seconds)  LIVE_SEND_FORMAT=full|compact  LIVE_SEND_MAX_POINTS=40000
 #   (LIVE_WINDOW / LIVE_STRIDE above also reach the server)
 # STAGE=live only, the comparison (live.lat_grid: many settings, one model load per scene; the first setting is the baseline):
@@ -241,9 +245,15 @@ case "$HELDOUT_PRIMARY" in ref_sim3|interp) ;; *) echo "ERROR: HELDOUT_PRIMARY m
 [[ "$COMPARE_FF" =~ ^FF-[A-Z0-9]+(,FF-[A-Z0-9]+)*$ ]] || { echo "ERROR: COMPARE_FF must be a comma list of FF-* codes (got '$COMPARE_FF')" >&2; exit 2; }
 [[ ",$COMPARE_FF," == *",FF-AS,"* ]] && { echo "ERROR: COMPARE_FF: FF-AS is the B path (PHASE2), not a direct-fusion run of A" >&2; exit 2; }
 if [ "$SAMPLING" = contig ]; then SESSION_DATE=20240102; else SESSION_DATE=20240101; fi
+SERVE_PREVIEW="${SERVE_PREVIEW:-}"
+if [ "$SERVE_PLAN" = 1 ] && [ -n "$SERVE_PREVIEW" ]; then
+  [[ "$SERVE_PREVIEW" =~ ^[0-9]+$ ]] || { echo "ERROR: SERVE_PREVIEW must be empty or a whole number of frames like 4 (got '$SERVE_PREVIEW')" >&2; exit 2; }
+  [ -z "$LIVE_PREVIEW" ] || [ "$LIVE_PREVIEW" = "$SERVE_PREVIEW" ] || { echo "ERROR: SERVE_PREVIEW=$SERVE_PREVIEW and LIVE_PREVIEW=$LIVE_PREVIEW differ: set one of them" >&2; exit 2; }
+  LIVE_PREVIEW="$SERVE_PREVIEW"
+fi
 LIVE_OPTS=()   # L-008: the latency settings as arguments of live.run / live.net.serve; empty when none is set
 if [ "$LIVE_PLAN" = 1 ] || [ "$SERVE_PLAN" = 1 ]; then
-  [ -z "$LIVE_ACCEL" ] || [[ "$LIVE_ACCEL" =~ ^[a-z0-9_]+(\+[a-z0-9_]+)*$ ]] || { echo "ERROR: LIVE_ACCEL must be switches joined with + like fast or prep+direct (got '$LIVE_ACCEL')" >&2; exit 2; }
+  [ -z "$LIVE_ACCEL" ] || [[ "$LIVE_ACCEL" =~ ^[a-z0-9_]+(\+[a-z0-9_]+)*$ ]] || { echo "ERROR: LIVE_ACCEL must be off or switches joined with + like fast or prep+direct (got '$LIVE_ACCEL')" >&2; exit 2; }
   for _v in LIVE_PREVIEW LIVE_PREVIEW_ANCHORS LIVE_PREVIEW_EVERY LIVE_SEND_MAX_POINTS; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
@@ -316,6 +326,25 @@ if [ "$SERVE_PLAN" = 1 ]; then
   SELFTEST=none
   PW_BOOT_ENVS=ff
   BOOT_ARGS+=(--no-weights)
+fi
+if [ "$LIVE_PLAN" = 1 ] || [ "$SERVE_PLAN" = 1 ]; then   # the values themselves, by the code that will read them (standard library only)
+  _root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  [ -f "$_root/live/options.py" ] || _root="$PW_REPO"
+  _chk=("${LIVE_OPTS[@]}" ${LIVE_WINDOW:+--window "$LIVE_WINDOW"} ${LIVE_STRIDE:+--stride "$LIVE_STRIDE"})
+  if [ "$LIVE_PLAN" = 1 ]; then
+    _presets=preview
+    [[ ",$LIVE_RUNS,$LIVE_RUNS_MORE," =~ ,(balanced|balseg|dense15), ]] && _presets+=,balanced
+    [[ ",$LIVE_RUNS,$LIVE_RUNS_MORE," == *,precise,* ]] && _presets+=,precise
+    _chk+=(--presets "$_presets" --warm "$LIVE_WARM" --l003-grid "$LIVE_GRID" --grid "$LIVE_LAT_GRID${LIVE_LAT_FIRST:+,$LIVE_LAT_FIRST}" --grid-kf "$LIVE_LAT_KF_S" --curve "$LIVE_LAT_CURVE")
+    [[ ",$LIVE_RUNS,$LIVE_RUNS_MORE," == *,anchor,* ]] && _chk+=(--anchors "$LIVE_ANCHORS")
+  else
+    _chk+=(--warm 3); [ -n "$LIVE_LATE_POLICY" ] || _chk+=(--late-policy drop)
+  fi
+  if [ ! -f "$_root/live/options.py" ]; then
+    LIVE_CHECK="NOT checked: no code next to this script yet"; echo "WARNING: live settings $LIVE_CHECK" >&2
+  elif ! LIVE_CHECK="$(cd "$_root" && PYTHONPATH="$_root" PYTHONDONTWRITEBYTECODE=1 python3 -m live.options "${_chk[@]}" 2>&1)"; then
+    echo "ERROR: live settings: $(tail -1 <<< "$LIVE_CHECK")" >&2; exit 2
+  fi
 fi
 dedup_csv() { awk -v RS=',' 'NF && !seen[$1]++ {printf "%s%s", (n++ ? "," : ""), $1}' <<< "$1" | tr -d '\n'; }
 has_code() { [[ ",$1," == *",$2,"* ]]; }
@@ -410,6 +439,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   echo "sampling=$SAMPLING segment_start=$SEGMENT_START session_date=$SESSION_DATE compare_ff=$COMPARE_FF"
   [ "$LIVE_PLAN" = 1 ] && echo "live: runs=$LIVE_RUNS runs_more=${LIVE_RUNS_MORE:-none} grid=${LIVE_GRID:-none} t2_steps=$LIVE_T2_STEPS/$LIVE_T2_STEPS_MORE method=$LIVE_METHOD device=$LIVE_DEVICE warm=$LIVE_WARM anchors=$LIVE_ANCHORS drop=$LIVE_DROP window=${LIVE_WINDOW:-preset} stride=${LIVE_STRIDE:-preset} weights=${LIVE_WEIGHTS:-default} timeouts call/load/run=$LIVE_CALL_TIMEOUT_S/$LIVE_LOAD_TIMEOUT_S/$LIVE_RUN_TIMEOUT_S s grid=$LIVE_GRID_TIMEOUT_S s t2=$LIVE_T2_TIMEOUT_S s upload=$UPLOAD_TIMEOUT_S s"
   [ "$LIVE_PLAN" = 1 ] && [ -n "$LIVE_LAT_GRID" ] && echo "live latency grid: every scene $LIVE_LAT_GRID first scene ${LIVE_LAT_FIRST:-nothing more} curve=${LIVE_LAT_CURVE:-none} keyframe every ${LIVE_LAT_KF_S} s timeout $LIVE_LAT_TIMEOUT_S s"
+  [ -n "${LIVE_CHECK:-}" ] && echo "live settings: $LIVE_CHECK"
   [ "${#LIVE_OPTS[@]}" -gt 0 ] && echo "live latency options: ${LIVE_OPTS[*]}"
   [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
@@ -934,9 +964,9 @@ if [ -z "${STOPPED_FIRST:-}" ] && { [ "$STAGE" = install ] || [ "$STAGE" = one ]
   fi
 fi
 # ------------------------------------------------------------------ L-002 / L-003 live: scenes x runs, then the grid; steps independent
-live_stop() {  # $1 = step name: 0 = do not start it (budget / deadline)
+live_stop() {  # $1 = step name, $2 = its estimated cost: 0 = do not start it (budget / deadline)
   [ "$STAGE" = dry ] && return 1
-  over_budget_or_time "$LIVE_RUN_EST_USD" || return 1
+  over_budget_or_time "${2:-$LIVE_RUN_EST_USD}" || return 1
   STOPPED="${STOPPED:-budget_or_deadline_before_$1}"; skip_step "$1" "budget / deadline"; return 0
 }
 live_scene_runs() {  # $1 = hash8, $2 = runs, $3 = T2 steps: every run is a soft step and is uploaded as soon as it ends
@@ -954,7 +984,8 @@ live_scene_runs() {  # $1 = hash8, $2 = runs, $3 = T2 steps: every run is a soft
 }
 live_scene_lat() {  # L-008: $1 = hash8, $2 = settings, $3 = curve
   [ -n "$2" ] || return 0
-  live_stop "live_lat_$1" && return 0
+  # many runs in one step: what its timeout can cost, or LIVE_RUN_EST_USD if that is more
+  live_stop "live_lat_$1" "$(awk -v t="$LIVE_LAT_TIMEOUT_S" -v p="$PRICE_PER_H" -v e="$LIVE_RUN_EST_USD" 'BEGIN{c=t*p/3600; printf "%.2f", (c>e ? c : e)}')" && return 0
   soft_step "live_lat_$1" s_live_lat "$1" "$2" "$3" || true
   [ "$STAGE" = dry ] || do_upload "running:after_live_lat_$1"
 }

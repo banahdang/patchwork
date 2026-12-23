@@ -211,7 +211,7 @@ window.liveNet = S; // for the headless test and remote debugging
 function reset() {
   Object.assign(S, { ws: null, resume: null, seq: 0, sent: 0, dropped: 0, lost: 0, unacked: new Map(), capT: new Map(), rtt: [], offset: null, maps: 0, previews: 0, nTotal: 0, seen: -1, final: null,
     last: null, tries: 0, wantStop: false, encoding: false, capture: null, gps: null, gpsWatch: null, timers: [], cameraTimeSource: null,
-    lasts: [], newest: null, tStart: null, maxS: null, hiddenAt: null, offAt: null, why: '' });
+    lasts: [], firsts: [], prov: new Set(), provPoints: 0, newest: null, tStart: null, maxS: null, hiddenAt: null, skips: 0, skipAt: null, offAt: null, why: '' });
 }
 reset();
 
@@ -293,13 +293,15 @@ async function offline() {
   abort(h ? '서버는 켜져 있지만 실시간 연결이 되지 않습니다. 와이파이와 이동통신을 바꿔 보세요' : '서버에 닿지 않습니다. 인터넷 연결을 확인하세요. 서버가 꺼졌거나 주소가 바뀌었을 수 있으니 새 주소를 받으세요');
 }
 
+function skipping(m) { if (m.skipped_windows > S.skips) { S.skips = m.skipped_windows; S.skipAt = now(); } return S.skipAt != null && now() - S.skipAt < 5000; }
 function onStatus(m) {
   S.lost = m.lost + m.late + Object.values(m.rejected).reduce((a, b) => a + b, 0);
   if (S.phase !== 'running') return;
   if (m.tracking === 'failed') state('서버에서 3D 계산이 실패하고 있습니다', 'bad');
   else if (m.tracking === 'waiting') state('첫 지도를 만드는 중', 'warn');
   else if (m.tracking === 'degraded') state('정렬이 불안정합니다. 옆으로 조금 움직이세요', 'warn');
-  else if (m.backlog > 20) state('서버가 밀리고 있습니다', 'warn');
+  else if (m.behind_s > 3) state(`서버가 약 ${Math.round(m.behind_s)}초 밀리고 있습니다`, 'warn');
+  else if (skipping(m)) state(`서버가 밀려 최신 사진부터 계산합니다 (건너뜀 ${m.skipped_windows}번)`, 'warn');
   else state('촬영 중', 'ok');
   counters();
 }
@@ -316,7 +318,8 @@ function onPreview(h, payload, tRecv) {
     const t = now(), f = h.frames.length ? h.frames[h.frames.length - 1][0] : null, c = S.capT.get(f);
     text({ type: 'preview_shown', preview_id: h.preview_id, t_recv: tRecv, t_shown: t });
     S.previews++;
-    if (c != null) { S.last = t - c; S.seen = f; counters(); }
+    for (const [k, n] of h.frames) if (n && !S.prov.has(k)) { S.prov.add(k); S.provPoints += n; }
+    if (c != null && f > S.seen && h.frames[h.frames.length - 1][1]) { S.last = t - c; S.seen = f; S.firsts.push(t - c); counters(); }
   }); });
 }
 
@@ -334,7 +337,7 @@ function onMap(buf, tRecv) {
     S.maps++;
     text({ type: 'shown', map_id: h.map_id, t_recv: tRecv, t_shown: t });
     const c = S.capT.get(h.tracking.newest_frame);
-    if (c != null && h.covers === h.update) { const ms = t - c; if (h.tracking.newest_frame > S.seen) S.last = ms; /* else: already seen as a preview */ if (S.newest !== h.tracking.newest_frame) { S.newest = h.tracking.newest_frame; S.lasts.push(ms); } }
+    if (c != null && h.covers === h.update) { const ms = t - c; if (h.tracking.newest_frame > S.seen) { S.last = ms; S.seen = h.tracking.newest_frame; S.firsts.push(ms); } /* else: already seen as a preview */ if (S.newest !== h.tracking.newest_frame) { S.newest = h.tracking.newest_frame; S.lasts.push(ms); } }
     for (const k of S.capT.keys()) if (k < h.tracking.newest_frame - 50) S.capT.delete(k);
     counters();
   }); });
@@ -478,6 +481,11 @@ function summary(m) {
   $('d-sent').textContent = `${S.sent}장`; $('d-kept').textContent = `서버가 받은 것 ${m.n_frames}장, 건너뛴 것 ${S.dropped}장`;
   $('d-total').textContent = S.lasts.length ? sec(median(S.lasts)) : med(m.total_newest_frame_ms);
   $('d-all').textContent = med(m.total_ms);
+  $('d-first').textContent = S.firsts.length ? sec(median(S.firsts)) : '–';
+  $('d-prov').textContent = S.previews ? `노란 잠정 점 ${S.provPoints.toLocaleString('ko-KR')}개` : '중앙값, 미리보기 꺼짐';
+  const ln = m.lane || {};
+  $('d-load').textContent = ln.load == null ? '–' : ln.load.toFixed(2);
+  $('d-skip').textContent = `건너뛴 계산 ${ln.skipped_windows || 0}번 (1 넘으면 밀림)`;
   $('d-link').textContent = S.rtt.length ? sec(median(S.rtt.map((r) => r[0]))) : '–';
   show('done', true);
 }

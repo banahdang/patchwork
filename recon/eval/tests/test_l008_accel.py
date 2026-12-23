@@ -164,6 +164,8 @@ def wrapper(tmp_path, monkeypatch):
     for k, v in {"PW_WRAPPER_OUTPUT": "frame_points", "PW_FRAME_POINTS_MAX": "4000", "PW_INPUT_LONG_SIDE": "224", "PW_FRAME_GRID_MAX": "200"}.items():
         monkeypatch.setenv(k, v)
 
+    monkeypatch.setattr(accel, "NEEDS_GPU", ())  # the GPU switches also run on the CPU: enough to test what they do
+
     def run(switches=None, split=False):
         monkeypatch.delenv("PW_MA_ACCEL", raising=False)
         if switches is not None:
@@ -209,5 +211,78 @@ def test_channels_last_and_compile_go_on_and_off(wrapper, monkeypatch):
     assert same(base, run()) and head._compiled_call_impl is None
     m.model.fail_compiled = True
     o = run("compile")  # falls back instead of losing the window
-    assert same(base, o) and "cannot run this program" in o.extra["accel"]["compile_error"] and m.switches.state == ()
-    assert run("compile").extra["accel"]["compile_error"]
+    assert same(base, o) and "cannot run this program" in o.extra["accel"]["dropped"]["compile"] and m.switches.state == ()
+    n = len(m.model.asked)
+    assert run("compile").extra["accel"]["dropped"]["compile"] and len(m.model.asked) == n + 1  # not tried again
+    m.model.fail_compiled = False
+    m.reset_accel()  # a new run (warm-up) does try it again
+    assert run("compile").extra["accel"]["on"] == ["compile"]
+
+
+@pytest.mark.parametrize("switch", ["prep", "mask_threads", "mask_gpu", "direct", "fp16", "channels_last", "compile"])
+@pytest.mark.parametrize("error", ["RuntimeError", "OutOfMemoryError"])
+def test_every_switch_falls_back_to_the_plain_path(wrapper, monkeypatch, capsys, switch, error):
+    """The window with the failure gives the plain result, the switch stays off and the reason is in the result and in the log."""
+    m, run = wrapper
+    torch, net = m.torch, m.model
+    base = run()
+
+    def boom(*a, **k):
+        raise {"RuntimeError": RuntimeError, "OutOfMemoryError": torch.OutOfMemoryError}[error](f"made up for {switch}")
+
+    monkeypatch.setattr(torch.nn.Module, "compile", boom if switch == "compile" else lambda self, **k: None)
+    real_infer = net.infer
+    if switch == "prep":
+        monkeypatch.setattr(accel.FrameCache, "get", boom)
+    elif switch in ("mask_threads", "mask_gpu"):
+        monkeypatch.setattr(accel, "edge_masks_torch" if switch == "mask_gpu" else "edge_masks_threads", boom)
+    elif switch == "channels_last":
+        real_to = type(net.dense_head).to
+        monkeypatch.setattr(type(net.dense_head), "to", lambda self, *a, **k: boom() if k.get("memory_format") is torch.channels_last else real_to(self, *a, **k))
+    elif switch != "compile":
+        monkeypatch.setattr(net, "infer", lambda views, **k: boom() if (not k["memory_efficient_inference"] if switch == "direct" else k["amp_dtype"] == "fp16") else real_infer(views, **k))
+    o = run(switch, split=True)
+    assert same(base, o)
+    a = o.extra["accel"]
+    assert a["asked"] == [switch] and a["on"] == [] and f"{error}: made up for {switch}" in a["dropped"][switch]
+    assert f"[accel] {switch} is OFF" in capsys.readouterr().err
+    o = run(switch)
+    assert same(base, o) and o.extra["accel"]["dropped"] and "OFF" not in capsys.readouterr().err  # not tried a second time
+    assert same(base, run())  # nothing of the switch is left behind
+    json.dumps(o.extra)
+
+
+def test_only_the_failing_one_of_fast_goes(wrapper, monkeypatch):
+    m, run = wrapper
+    base = run()
+    monkeypatch.setattr(accel, "edge_masks_torch", lambda *a: (_ for _ in ()).throw(RuntimeError("no such kernel")))
+    o = run("fast")
+    assert same(base, o) and o.extra["accel"]["on"] == ["prep", "direct"] and list(o.extra["accel"]["dropped"]) == ["mask_gpu"]
+
+
+def test_an_error_of_the_plain_path_is_not_blamed_on_the_switches(wrapper, monkeypatch, tmp_path):
+    m, run = wrapper
+    run()
+    real = m.model.infer
+
+    def broken(*a, **k):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(m.model, "infer", broken)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run("fast+fp16")
+    assert m.switches.dropped == {}
+    monkeypatch.setattr(m.model, "infer", real)
+    (tmp_path / "000004.jpg").write_bytes(b"not a picture")
+    with pytest.raises(Exception):
+        run("fast")
+    assert m.switches.dropped == {}
+
+
+def test_without_a_gpu_the_default_is_the_plain_result(wrapper, monkeypatch):
+    m, run = wrapper
+    monkeypatch.setattr(accel, "NEEDS_GPU", ("mask_gpu", "direct", "fp16", "channels_last", "compile"))
+    base, o = run(), run("fast")
+    assert same(base, o) and m.model.asked[-1] == (True, True, "bf16")
+    if not m.torch.cuda.is_available():
+        assert o.extra["accel"]["on"] == ["prep"] and o.extra["accel"]["dropped"] == {"mask_gpu": "no GPU", "direct": "no GPU"}

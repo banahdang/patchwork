@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_presets_windows_and_overrides():
     w = lambda *a, **k: (lambda s: (s.window, s.stride, s.input_long_side))(from_preset(*a, **k).window)  # noqa: E731
-    assert [w(p) for p in ("preview", "balanced", "precise")] == [(10, 5, 0), (15, 7, 0), (20, 9, 0)]
+    assert [w(p) for p in ("preview", "balanced", "precise")] == [(10, 2, 0), (15, 7, 0), (20, 9, 0)]  # preview: 10/5 until L-008 r2
     assert w("balanced", window=8, stride=4) == (8, 4, 0) and w("balanced", window=8) == (8, 4, 0)
     assert w("balanced", degree=0.5)[:2] == (10, 5) and w("balanced", sensitivity=0.5)[:2] == (15, 7)
     assert w("preview", input_long_side=420)[2] == 420
@@ -135,8 +135,8 @@ s_live_refine() { case "$1" in aaaaaaaa) echo "no gsplat"; return 1 ;; esac; rea
     live = tmp_path / "home" / "run" / "reports" / "live"
     s = {n: json.loads((live / "ffffffff" / n / "live_run.json").read_text())["settings"] for n in ("main", "preview", "prevauto", "prevpose", "t2", "dense15")}
     assert {n: (x["window"]["window"], x["window"]["stride"], x["map"]["align"], x["sensitivity"]) for n, x in s.items()} == {
-        "main": (10, 5, "centres+depth", 0.5), "preview": (10, 5, "centres+depth", 0.5), "prevauto": (10, 5, "auto", 0.5),
-        "prevpose": (10, 5, "pose", 0.5), "t2": (10, 5, "centres+depth", 0.5), "dense15": (15, 7, "centres+depth", 0.5)}
+        "main": (10, 2, "centres+depth", 0.5), "preview": (10, 2, "centres+depth", 0.5), "prevauto": (10, 2, "auto", 0.5),
+        "prevpose": (10, 2, "pose", 0.5), "t2": (10, 2, "centres+depth", 0.5), "dense15": (15, 7, "centres+depth", 0.5)}
     t2 = json.loads((live / "ffffffff" / "t2" / "t2.json").read_text())
     assert [x["steps"] for x in t2["rows"]] == [0, 0, 300, 300, 1000, 1000] and t2["stub"]
     assert t2["rows"][2]["heldout"]["psnr_db"] > 12.5  # cameras and images belong together

@@ -133,6 +133,7 @@ class Previewer:
         if layer is None:
             return
         rec["n_points"] = int(sum(len(v["points"]) for v in layer.values()))
+        rec["shown_frames"] = [f for f, v in layer.items() if len(v["points"])]  # a frame without a point is not "first points"
         st.provisional = {**{f: v for f, v in st.provisional.items() if f not in layer}, **layer}
         for f, v in layer.items():
             st.first_c2w.setdefault(f, v["c2w"])

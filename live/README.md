@@ -112,18 +112,21 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 
 **518 px 실측(L-004 GPU, L40S, 장면 3개)**: `preview` 지연 1.95~1.99 s, 부하율 0.79 / 0.79 / 0.39(광장 / 실내 / 버스), 라이브÷배치 ATE 2.13 / 1.06 / 1.00. `balanced` 지연 2.5~3.0 s, 부하율 0.43 / 0.41 / 0.24, 1.47 / 0.92 / 0.89. `precise`(광장만) 3.77 s, 1.49, GPU 14.8 GiB. 아래 표의 추정값은 L-004 이전에 적은 것이다.
 
-프리셋(L-004). 입력은 모두 래퍼 기본값(FF-MA 518 px):
+프리셋(L-004, `preview`는 L-008 2회차에서 바뀜). 입력은 모두 래퍼 기본값(FF-MA 518 px), 가속은 모두 `fast`:
 
 | 프리셋 | 감도 / 정도 | 창 / 보폭 | 키프레임 간격 | 지연 | 점이 붙기까지 최대 | 부하율 | 라이브 / 배치 ATE | 근거 |
 |---|---|---|---|---|---|---|---|---|
-| **`preview` (기본)** | 0.5 / 0.5 | 10 / 5 | 약 0.5 s | 2.0 s | 약 4.5 s | 0.79 | 0.37 / 0.17 % (약 2배) | L-003 격자에서 잰 설정 그대로(광장) |
-| `balanced` | 0.3 / 0.5 | 15 / 7 | 약 1 s | 약 3 s | 약 10 s | 약 0.45 | 0.20 / 0.20 % | 504 px, 정도 0.9에서 잰 값. 518 px, 정도 0.5는 추정 |
+| **`preview` (기본)** | 0.5 / 0.5 | **10 / 2** + `fast` | 약 0.5 s | 0.6 s | 약 1.6 s | 0.56 | 장면 평균 1.44배(0.30 %) | L-008 GPU 실측, 장면 3개, 키프레임을 0.5 s로 고정(사용자 결정 2026-12-23) |
+| 이전 `preview` | 0.5 / 0.5 | 10 / 5, 가속 없음 | 약 0.5 s | 2.0 s | 약 4.5 s | 0.78 | 장면 평균 1.38배(0.29 %) | 같은 측정. `--window 10 --stride 5 --accel off` |
+| `balanced` | 0.3 / 0.5 | 15 / 7 | 약 1 s | 약 3 s | 약 10 s | 약 0.45 | 0.20 / 0.20 % | 가속 없이 504 px, 정도 0.9에서 잰 값. 518 px, 정도 0.5는 추정. `fast`를 켠 값은 재지 않음(더 짧아질 것) |
 | `precise` | 0.3 / 0.9 | 20 / 9 | 약 1 s | 약 4~4.5 s | 약 13 s | 약 0.5 | 모름 | 전부 추정. GPU 메모리도 추정으로 12~15 GiB(창 10에서 실측 11.1 GiB) |
 
+- **`preview`를 바꾼 근거**(L-008 GPU, L40S, 장면 평균): 서버 구간이 가장 새 프레임 2.00 → 0.60 s, 모든 키프레임 2.99 → 0.73 s. ATE는 이전 기본의 1.07배(장면별 1.02 / 1.01 / 1.19), 지도 2 % 이내는 83.9 → 82.3 %.
+- **가속 `fast`가 기본**(`controls.DEFAULT_ACCEL`, 프리셋과 `custom` 모두): 위 측정에서 10 / 5의 결과가 가속 없는 것과 같았다(세 장면 digest 동일). `--accel off`가 끄기다. FF-MA 래퍼에만 듣고 다른 방법에서는 아무 일도 하지 않는다. 하네스(`recon.eval`)의 다른 단계와 스트림 뒤의 배치 비교는 언제나 가속 없이 돈다. `live.lat_grid`의 설정은 이름에 적힌 가속만 쓴다(`10:5` = 없음).
 - **지연**은 창의 가장 새로운 프레임이 지도에 들어가는 시간이다. 갱신 직후에 찍힌 프레임은 다음 갱신까지 기다리므로, **점이 붙기까지 최대 = 보폭 × 키프레임 간격 + 지연**이다(계산값). 몇 초 안에 점이 붙어야 하는 화면에는 `preview`가 맞는다.
 - **`balanced`의 감도가 0.3인 이유**: "손실 없음, 부하율 0.45"는 감도 0.3에서 잰 값이다. 3.12 s ÷ 0.45 ≈ 7 s = 보폭 7 × 약 1 s이므로 그때 키프레임은 약 1초 간격이었다. 감도 0.5(0.5초 간격)로 15 / 7을 돌리면 예산이 3.5 s라 부하율이 약 0.85~0.9가 된다(추정). GPU 실행 `dense15`가 이 경우를 잰다.
 - 손실이 사라진 것이 큰 창 덕분인지 넓은 키프레임 간격 덕분인지는 아직 가르지 못했다.
-- `--degree`, `--window`, `--stride`를 직접 주면 프리셋의 창 / 보폭 대신 정도의 규칙(창 4→16, 보폭 N/2)을 쓴다.
+- `--degree`, `--window`, `--stride`를 직접 주면 프리셋의 창 / 보폭 대신 정도의 규칙(창 4→16, 보폭 N/2)을 쓴다. 그래서 `--window 10`만 주면 보폭이 5가 된다.
 - L-004에서 프리셋 값이 바뀌었으므로 **프리셋으로 돌린 결과의 digest도 L-003과 다르다**. 설정을 직접 적으면 그대로다(`--preset custom --window 8 --stride 4 --input-long-side 0`, 합성 30초: `72a1afd6996b…`).
 
 모든 결과 JSON의 `settings`에 전체 설정이 남는다.
@@ -169,9 +172,9 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 
 더하면 서버 구간과 정확히 같다(중앙값끼리는 아니다). 스트림 끝의 자투리 호출은 뺀다. 가상 처리기는 전처럼 `latency_s`만큼만 바쁘다고 친다. 실제 서버에서는 `other`와 메시지용 점 복사도 같은 스레드를 쓴다.
 
-**추론 단계에는 CPU 계산이 들어 있다.** MapAnything의 `infer()`는 신경망 뒤에 프레임마다 가장자리 마스크를 numpy로 하나씩 계산한다. 이 작업 공간 CPU에서 294×518 10장에 약 1.0~1.2 s였다. GPU 기계에서 얼마인지는 `infer_split.rest`가 알려 준다(아직 모름). autocast는 원래 켜져 있다(bf16).
+**추론 단계에는 CPU 계산이 들어 있다.** MapAnything의 `infer()`는 신경망 뒤에 프레임마다 가장자리 마스크를 numpy로 하나씩 계산한다. 이 작업 공간 CPU에서 294×518 10장에 약 1.0~1.2 s였다. GPU 기계(L40S)에서도 컸다: 10장 추론 1.47 s 가운데 신경망은 0.30 s. `fast`로 0.25 s가 된다. autocast는 원래 켜져 있다(bf16).
 
-옵션(모두 기본 꺼짐. 끄면 L-007까지와 digest가 같다):
+옵션(`--accel`만 기본 `fast`, 나머지는 기본 꺼짐. `--window 10 --stride 5 --accel off`면 L-007까지의 기본과 digest가 같다):
 
 | 옵션 | 하는 일 |
 |---|---|
@@ -179,9 +182,11 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | `--late-policy drop` | 원래 있던 "늦으면 최신으로 건너뛰기"(L-002). 실제 카메라에서는 이제 앞 계산이 끝나는 즉시 가장 새 키프레임으로 시작한다(전에는 다음 프레임이 올 때까지 기다렸다) |
 | `--accel fast` | 래퍼 가속(`recon/eval/methods/accel.py`): `prep`(겹치는 프레임의 디코드 재사용) + `mask_gpu`(가장자리 마스크를 GPU에서) + `direct`(헤드의 메모리 절약 경로 끄기). `safe` = `prep` + `mask_threads`(원래 함수를 여러 스레드로, 숫자가 같다). 그 밖에 `fp16`, `channels_last`, `compile` |
 | `--preview K` | 미리보기: 지도의 최신 키프레임 `--preview-anchors`장(기본 2)과 새 키프레임으로 K장짜리 작은 호출을 먼저 돌려 **잠정** 점을 낸다. 다음 창이 끝나면 확정된 점으로 바뀐다 |
-| `--send-format compact` | 점당 14 → 9바이트. `--send-max-points`는 메시지 하나의 점 상한(나머지는 다음 메시지) |
+| `--send-format compact` | 새 점 14 → 9바이트, 바뀐 점 14 → 13바이트. 합성 30초 재생의 전체 메시지는 10 / 5에서 23 %, 10 / 2에서 19 % 줄었다. `--send-max-points`는 메시지 하나의 점 상한(나머지는 다음 메시지) |
 | `--kf-interval 0.5` | 화면 변화와 상관없이 0.5초마다 키프레임(폰 시험과 같은 속도) |
 
+- **가속이 실패하면 기본 경로로 돌아간다**: 스위치 하나가 오류(메모리 부족 포함)를 내면 같은 창을 그 스위치 없이 바로 다시 계산하고, 그 실행 동안 꺼 둔다. 추론 안의 오류는 어느 스위치 탓인지 알 수 없어 `compile` → `channels_last` → `fp16` → `direct` → 마스크 순서로 하나씩 끈다. 기본 경로도 실패하면 스위치 탓으로 적지 않는다. GPU가 없으면 `prep`과 `mask_threads`만 쓴다. worker 프로세스가 통째로 죽으면 다시 띄우고 가속 없이 이어 간다. 기록: `live_run.json`의 `accel`(`asked`, `on`, `dropped`), worker 로그의 `[accel] … is OFF`, 서버 로그의 `ACCEL=`와 `SESSION … accel=`.
+- **부하율과 건너뛴 창**: `late.n_windows_skipped` = `drop`이 버린 키프레임 때문에 하지 않은 창 계산 수. 가속이 모두 꺼지면 10 / 2의 부하율은 약 1.9가 된다(가속 없는 10 / 5의 0.78에서 계산). 창당 1.75 s로 모의하면(합성 30초) `wait`는 서버 구간 중앙값이 10 s로 늘고 `drop`은 1.8 s에 머물렀다. 그래서 **서버 단계(`live.net.serve`)만 `drop`이 기본**이다.
 - **미리보기는 확정 결과를 바꾸지 않는다**: 잠정 점은 지도와 따로 두며, `wait`에서는 미리보기를 켜도 digest가 같다(시험).
 - **우선순위**: 창 > 미리보기 > T2. 창이 기다리면 미리보기를 시작하지 않는다. 시작한 것은 끝까지 가므로, 다음 창이 찰 시각보다 0.1 s 넘게 늦게 끝날 것 같으면 시작하지 않는다.
 - 그래서 부하율이 높으면 미리보기가 낄 틈이 없다. 창 10/5, 창당 1.98 s로 모의하면(합성, 30초) 미리보기는 3번뿐이고 가장 새 프레임의 첫 점은 1.99 s 그대로다. 추론을 먼저 줄여야 효과가 난다. 창당 1.0 s로 가정하면 36번, 첫 점 0.40 s다(모형 시간, 시간이 장수에 비례한다고 가정).
@@ -274,7 +279,7 @@ env → unpack → base → 첫 장면 fetch·convert·guard(zz-misc 공개 데�
 - 실행마다 상주 worker가 새로 떠서 모델을 다시 적재한다(실행 사이 공유 없음). 적재·워밍업은 스트림 전이라 가상 시계 지연에 넣지 않고 따로 기록한다.
 - 결과: `reports/live/<장면 앞 8자리>/<실행>/live_run.json`, `_work/resident_worker.log`, `main`과 `seg`는 `timeline.html`, T2 실행은 `t2_segments.json`, `--diag` 실행은 `window_poses.json`, `t2`는 `t2.json`·`t2_compare.png`; `reports/live/grid/grid.json`, `reports/live/probe.json`, `live_compare.html`, `live_summary.csv`; `logs/live_summary.md`(업로더가 .md는 logs 아래만 올림), 단계별 `logs/live_*.log`. `map_final.npz`는 올리지 않는다.
 - **지연 비교(L-008)**: `LIVE_LAT_GRID=10:5,10:5+fast,8:4+fast+pv4,...`를 주면 장면마다 `live_lat_<장면>` 단계가 생긴다(모델 적재 1회, 설정 하나가 끝날 때마다 `lat_grid.json` 갱신, 장면이 끝나면 업로드). 첫 설정이 기준이다. `LIVE_LAT_FIRST`는 첫 장면에만 더할 설정, `LIVE_LAT_CURVE`는 입력 장수별 추론 시간(첫 장면), `LIVE_LAT_KF_S`는 키프레임 간격(기본 0.5초). 요약은 `lat_compare.json/.html`과 `logs/lat_compare.md`. 배치 비교는 가속을 끈 모델로 한 번만 계산한다. 문법은 `live/lat_grid.py`.
-- `LIVE_ACCEL`, `LIVE_PREVIEW`, `LIVE_PREVIEW_ANCHORS`, `LIVE_PREVIEW_EVERY`, `LIVE_LATE_POLICY`, `LIVE_KF_S`, `LIVE_SEND_FORMAT`, `LIVE_SEND_MAX_POINTS`는 모든 `live.run` 실행과 `STAGE=serve`의 서버에 그대로 전해진다(비우면 예전 동작). `LIVE_WINDOW`·`LIVE_STRIDE`도 이제 서버에 전해진다.
+- `LIVE_ACCEL`, `LIVE_PREVIEW`, `LIVE_PREVIEW_ANCHORS`, `LIVE_PREVIEW_EVERY`, `LIVE_LATE_POLICY`, `LIVE_KF_S`, `LIVE_SEND_FORMAT`, `LIVE_SEND_MAX_POINTS`는 모든 `live.run` 실행과 `STAGE=serve`의 서버에 그대로 전해진다(비우면 프리셋 값). `LIVE_WINDOW`·`LIVE_STRIDE`도 서버에 전해진다. 이전 기본은 `LIVE_WINDOW=10 LIVE_STRIDE=5 LIVE_ACCEL=off`. 값이 잘못됐으면 첫 단계 전에 멈춘다(`python3 -m live.options`, 종료 코드 2). `STAGE=live`의 모든 실행도 새 기본(10 / 2 + `fast`)을 따르므로 L-007까지의 결과와 바로 비교하지 않는다.
 - CPU 사전 검증: `live/tests/test_gpu_stage.py`가 GPU 전용 단계(env·base·bootstrap)와 내려받기만 스텁으로 바꾸고, 합성 DL3DV 장면의 실제 변환·guard·probe·장면 2개·격자(SYN-PTS, resident, cpu)·요약·업로드 스테이징까지 끝까지 돌린다. `DRY_LIVE=1 STAGE=dry`는 단계 목록만 찍는다.
 - 실데이터 지표의 한계: DL3DV에는 기하 정답(라이다 등)이 없다. 궤적은 DL3DV 제공 자세 대비, 지도는 같은 키프레임을 한 번에 처리한 배치 지도와의 일치도일 뿐 정확도가 아니다.
 

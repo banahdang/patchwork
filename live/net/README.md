@@ -46,7 +46,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 ```
 
 - `SYN-PTS`는 프레임 번호로 정답을 찾는다. `live.net.server`를 직접 띄우면 합성 장면의 장수(30초면 120장)를 넘길 때 창 계산이 실패한다. `serve.py`는 정답을 앞뒤로 되풀이해 2,000장까지 늘려 둔다.
-- 기본 설정: 프리셋 `preview`(창 10 / 보폭 5), 첫 지도는 키프레임 3장에서, 늦은 프레임 정책 `wait`.
+- 기본 설정: 프리셋 `preview`(창 10 / 보폭 2, 가속 `fast`), 첫 지도는 키프레임 3장에서. 늦은 프레임 정책은 `live.net.server`가 `wait`(다시 돌려 볼 수 있음), 빌린 서버용 `live.net.serve`가 `drop`이다. `drop`은 창이 밀리면 가장 새 키프레임으로 건너뛰어 지연이 쌓이지 않게 한다. 5초 넘게 늦게 온 프레임은 쓰지 않는다(`--late-frame-s`).
 - 접속 열쇠: 밖에서 닿는 주소로 띄우거나 `--behind-proxy`를 주면 무작위 열쇠가 주소 뒤(`#t=...`)에 붙는다(예전 `#k=`도 읽는다). `#` 뒤는 HTTP 요청에 실리지 않아 중간 기록에 남지 않는다. 열쇠가 있는 사람은 누구나 접속하므로 주소를 공개된 곳에 올리지 않는다.
 
 ## 3. HTTPS
@@ -68,14 +68,16 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | `TUNNEL_URL=` | 터널 주소(열쇠 없음). 아직 점검 전 |
 | `PHONE_URL=` | 폰에서 열 주소(열쇠 포함). `SELFCHECK=ok` 뒤에만 나온다. 터널이 죽으면 새 주소가 다시 나온다 |
 | `SELFCHECK=ok` / `fail(단계: 이유)` | 작업 안에서 가짜 폰이 공개 주소(wss)로 짧은 세션을 끝까지 돌린 결과 |
-| `SESSION n:` | 끝난 세션의 요약 |
-| `SESSION n server parts:` | 그 서버 구간의 분해(L-008), 갱신 메시지 크기, 미리보기를 켰으면 첫 표시까지 |
+| `ACCEL=` `SETTINGS=` | 켜진 가속(`on(...)`) 또는 되돌아간 이유(`fell_back(...)`), 창·보폭·미리보기·늦은 프레임 정책 |
+| `SESSION n:` | 끝난 세션의 요약. `load`(부하율), `skipped_windows`(건너뛴 창), `dropped_keyframes`, `late_policy` 포함 |
+| `SESSION n server parts:` | 그 서버 구간의 분해(L-008), 갱신 메시지 크기, 미리보기를 켰으면 첫 표시까지와 잠정 점 수, `lane_load`(미리보기까지 넣은 처리기 사용률), `accel` |
 | `MODEL=` `TUNNEL=` `CLOUDFLARED=` `UPLOAD=` `SERVER_END=` `SERVE=` | 단계별 상태와 실패 이유 |
 
 - 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후, 올리기 전에 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 이름, 크기, 내용(그림 서명, base64, 배열의 형과 길이)을 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 사진을 숫자나 점 구름으로 바꿔 적은 것까지는 가려내지 못한다. `OUT_REPO`는 미리 만든 비공개 데이터셋이어야 하고, 없으면 만들지 않고 멈춘다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
 - 작업 명령은 `exec bash .../hf_job_entry.sh`로 끝낸다. 그래야 종료 신호가 이 스크립트에 닿아 사진을 지우고 끝난다.
 - `SPENT_USD + JOB_TIMEOUT_MIN/60 × PRICE_PER_H`가 `BUDGET_CAP_USD`를 넘으면 시작하지 않는다(종료 코드 3).
 - 점 지도에는 색이 있다. 찍은 장소의 모양은 점 지도에서도 알아볼 수 있다.
+- `SERVE_PREVIEW=4`는 잠정 점을 켠다(기본 꺼짐). 폰의 끝 화면에 "첫 점까지", 잠정 점 수, 서버 부하율, 건너뛴 계산 수가 나온다.
 - `SERVE_T2=1`은 프레임을 기다리는 틈에 구간 정제(L-005)를 한 조각씩 돌린다. CPU 스텁으로만 확인했고, 결과 화면은 폰에 보내지 않고 시간만 기록한다.
 - 이 컴퓨터에서 터널 없이 전체를 돌려 보기: `python3 -m live.net.serve --mode cpu --run /tmp/pw_serve --tag serve-test --public local --minutes 10`
 

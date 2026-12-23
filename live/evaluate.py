@@ -250,12 +250,28 @@ def keep_up_state(ratio: Optional[float], wait_max: Optional[float], budget_s: O
     return "yes", f"load ratio {ratio:.2f} < {KEEP_UP_OK}"
 
 
+def load_report(live: LiveState, last: int = 0) -> dict:
+    """How busy the lane is and what was left out to keep up (L-008). ``last`` > 0: only the last so many updates (shown while filming).
+    ``load`` = median compute per window / (stride x median keyframe interval), as ``budget_ratio``; above 1 the windows cannot keep up.
+    ``lane_load`` = all calls, previews too, / stream time so far."""
+    u, S = live.telemetry.updates, live.settings.window.stride
+    dt = np.diff(live.kf_times[-(last * S + 1):] if last else live.kf_times)
+    comp = [x["compute_s"] for x in (u[-last:] if last else u)]
+    need = S * float(np.median(dt)) if len(dt) else 0.0
+    dur = live.kf_times[-1] - live.kf_times[0] if live.kf_times else 0.0
+    busy = sum(x["compute_s"] for x in u) + sum(p["compute_s"] for p in live.previews)
+    late = live.late
+    return {"load": float(np.median(comp)) / need if comp and need else None, "lane_load": busy / dur if dur else None, "late_policy": late.get("policy"),
+            "skipped_windows": late.get("n_windows_skipped", 0), "dropped_keyframes": late.get("n_keyframes_dropped", 0),
+            "dropped_late_frames": late.get("n_frames_dropped_late", 0)}
+
+
 def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] = None) -> dict:
     """Time numbers for the real-data comparison (from the run telemetry and the window records)."""
     ok = [w for w in live.windows if w.get("status") == "OK"]
     infer = [w["timing_s"].get("infer", 0.0) for w in ok]
     comp = [w["telemetry"]["compute_s"] for w in live.windows if "telemetry" in w]
-    tk = np.array([p.t for p in live.keyframes])  # capture times: the input rate (arrivals bunch up behind delayed frames)
+    tk = np.array(live.kf_times or [p.t for p in live.keyframes])  # capture times, dropped ones too: the input rate (arrivals bunch up behind delayed frames)
     kf_dt = float(np.median(np.diff(tk))) if len(tk) > 1 else None
     S = live.settings.window.stride
     gm = []

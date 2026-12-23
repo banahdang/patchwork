@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 
+from recon.eval.accel_names import canonical
+
 
 def lerp(a: float, b: float, s: float) -> float:
     return float(a + (b - a) * s)
@@ -60,7 +62,7 @@ class WindowSettings:
     preview: int = 0  # L-008: frames of the quick preview call between two windows (live.preview); 0 = off
     preview_anchors: int = 2  # of these, the newest keyframes of the map (the preview is aligned on them)
     preview_every: int = 1  # preview when this many keyframes have not been shown yet
-    accel: str = ""  # L-008: speed switches of the wrapper (recon.eval.methods.accel), "" = as before
+    accel: str = ""  # L-008: speed switches the wrapper is asked for (recon.eval.methods.accel), "" = none; what ran is in the result ("accel")
 
 
 @dataclass(frozen=True)
@@ -79,16 +81,18 @@ class Settings:
 
 # L-004, from the L-003 GPU measurements (MapAnything, L40S, one outdoor scene; README section 3). Every preset runs the model at
 # the wrapper's own input size (0 = 518 px for FF-MA): 420 px doubled the trajectory error and 336 px was worse.
-#   preview   = the measured grid point 10/5 at 518 px (latency 1.99 s, load 0.79, live/batch error 0.37 / 0.17 %)
+#   preview   = 10/2 + fast (user decision 2026-12-23), L-008 GPU: server share 0.60 s (newest frame) / 0.73 s (all keyframes), load 0.56,
+#               error 1.07 x that of 10/5 without switches, which was the default before (--window 10 --stride 5 --accel off)
 #   balanced  = 15/7 with the keyframe spacing it was measured at (sensitivity 0.3 -> about 1 s between keyframes; at 0.5 the
 #               keyframes come twice as fast and the load would be about 0.9: estimate). Measured at 504 px, not at 518 px.
 #   precise   = 20/9, not measured
 PRESETS = {
-    "preview": {"sensitivity": 0.5, "degree": 0.5, "window": 10, "stride": 5, "input_long_side": 0},
+    "preview": {"sensitivity": 0.5, "degree": 0.5, "window": 10, "stride": 2, "input_long_side": 0},
     "balanced": {"sensitivity": 0.3, "degree": 0.5, "window": 15, "stride": 7, "input_long_side": 0},
     "precise": {"sensitivity": 0.3, "degree": 0.9, "window": 20, "stride": 9, "input_long_side": 0},
 }
 
+DEFAULT_ACCEL = "fast"  # prep + mask_gpu + direct: same result as without on the GPU (L-008, 3 scenes); "off" = none
 DEFAULT_PRESET = "preview"  # user decision 2026-12-22: new scenery within seconds (T1) first, T2 adds the quality behind it
 PRESET_ALIASES = {"default": "preview", "fast": "preview"}  # "preview" is a full setting, not a trial run: clearer names for the same
 
@@ -97,8 +101,8 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
              stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
              align: str = "centres+depth", warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0,
              input_long_side: int | None = None, anchors: int = 0, preview: int = 0, preview_anchors: int = 2, preview_every: int = 1,
-             accel: str = "", kf_interval_s: float = 0.0) -> Settings:
-    """``kf_interval_s`` (L-008): a keyframe every so many seconds whatever the picture shows (the pace of the phone test, 0.5)."""
+             accel: str | None = None, kf_interval_s: float = 0.0) -> Settings:
+    """``accel``: None = ``DEFAULT_ACCEL``, "" or "off" = the plain wrapper. ``kf_interval_s`` (L-008): a keyframe every so many seconds whatever the picture shows (the pace of the phone test, 0.5)."""
     s, d = _clip01(sensitivity), _clip01(degree)
     kf = KeyframeSettings(
         min_dt_s=lerp(0.75, 0.125, s),
@@ -144,13 +148,10 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
     pv, pa, pe = int(preview or 0), int(preview_anchors), int(preview_every)
     if pv and not (1 <= pa < pv <= n and pe >= 1):
         raise ValueError(f"preview needs 1 <= preview_anchors < preview <= window and preview_every >= 1 (got {pa}, {pv}, {n}, {pe})")
-    if accel:
-        from recon.eval.methods.accel import canonical
-
-        accel = canonical(accel)
+    accel = canonical("" if accel == "off" else DEFAULT_ACCEL if accel is None else accel)
     ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
                         late_policy=late_policy, late_frame_s=float(late_frame_s), anchors=an, input_long_side=side,
-                        preview=pv, preview_anchors=pa, preview_every=pe, accel=accel or "")
+                        preview=pv, preview_anchors=pa, preview_every=pe, accel=accel)
     ph = {
         "representation": {"value": "points" if d < 0.5 else ("points+gaussians" if d < 0.85 else "gaussians"), "applied": False,
                            "note": "L3 (incremental splats)"},

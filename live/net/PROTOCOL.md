@@ -31,8 +31,8 @@
 | `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`bad_image`·`bad_time`·`closed` |
 | `map`(이진) | 지도 갱신마다 | 아래 |
 | `preview`(이진) | 서버를 `--preview`로 켰을 때, 미리보기 호출마다 | 아래(L-008). 모르는 페이지는 무시해도 된다 |
-| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed` |
-| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error` |
+| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy` |
+| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `late_policy`), `accel` |
 | `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
 | `refined` | **예약**(L-005의 T2) | 구간 정제본 알림 자리. 제안하는 형: `segment`, `frame_range[2]`, `format`, `n_splats`, `bytes`, `url`. v0 서버는 보내지 않고, 페이지는 받아도 무시한다 |
 

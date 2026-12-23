@@ -79,7 +79,9 @@ def test_phone_ends_with_the_servers_map(paced):
     mp = res["settings"]["map"]
     m = (z["conf"] >= mp["conf_min"] - 1e-6) & (z["n_views"] >= mp["min_views"])
     got = ph.map.points()
-    assert len(got) == int(m.sum()) > 3000
+    # conf is saved as float32: a voxel whose float64 value is the last digit below the limit (0.44999999999999996) cannot be told from one at it
+    unsure = int((np.abs(z["conf"][m] - mp["conf_min"]) < 1e-6).sum())
+    assert int(m.sum()) - unsure <= len(got) <= int(m.sum()) and unsure < 10 and len(got) > 3000
     from scipy.spatial import cKDTree
 
     d, _ = cKDTree(z["points"][m]).query(got)

@@ -53,6 +53,7 @@ class AlignError(ValueError):
 class LiveState:
     settings: Settings
     keyframes: list = field(default_factory=list)  # FramePacket
+    kf_times: list = field(default_factory=list)  # capture time of every keyframe chosen, also of those dropped later (the pace of the input)
     glob_c2w: dict = field(default_factory=dict)  # frame_id -> canonical 4x4, global (first window) world
     gmap: Optional[GlobalMap] = None
     scene_scale: Optional[float] = None
@@ -193,7 +194,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
     sched = scheduler(st) if scheduler else None
     st.scheduler = sched
     ws = settings.window
-    caller.accel = ws.accel
+    caller.use_accel(ws.accel)
     camera = hasattr(source, "idle")  # a source that waits for frames: work in the pauses instead of on the virtual clock
     N, S = ws.window, ws.stride
     first = ws.warm_start or N
@@ -201,7 +202,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
     next_end, last_end = first, 0
     last_arrival = None
     st.late = {"policy": ws.late_policy, "late_frame_s": ws.late_frame_s if drop else None, "n_frames_dropped_late": 0,
-               "n_keyframes_dropped": 0, "dropped_keyframe_ids": [], "n_deferred_triggers": 0}
+               "n_keyframes_dropped": 0, "n_windows_skipped": 0, "dropped_keyframe_ids": [], "n_deferred_triggers": 0}
 
     def call_budget(n_frames: int) -> int:
         fp = ws.frame_points_max
@@ -289,6 +290,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         gone = pend[: len(pend) - len(keep_new)]
         if gone:
             st.late["n_keyframes_dropped"] += len(gone)
+            st.late["n_windows_skipped"] += int(np.ceil(len(gone) / S))  # calls the policy "wait" would have made for them
             st.late["dropped_keyframe_ids"] += [int(p.frame_id) for p in gone]
             st.keyframes = st.keyframes[:last_end] + keep_new
         n = len(st.keyframes)
@@ -334,6 +336,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         last_arrival = p.arrival
         if d.keep:
             st.keyframes.append(p)
+            st.kf_times.append(p.t)
             if pv:
                 pv.took(p)
             if not drop:

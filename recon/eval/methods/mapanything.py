@@ -60,10 +60,10 @@ class MapAnythingMethod(Method):
 
         from mapanything.utils.image import preprocess_inputs
 
-        on = accel.from_env()  # L-008: () unless PW_MA_ACCEL is set
+        asked = accel.from_env()  # L-008: () unless PW_MA_ACCEL is set
         if self.switches is None:
             self.switches = accel.ModelSwitches(self.torch, self.model)
-        self.switches.set(on)
+        on, _ = self.switches.usable(asked)
         from contracts import conventions as cv
         from recon.eval.gaussians import K_matrix, scale_intrinsics
 
@@ -72,14 +72,18 @@ class MapAnythingMethod(Method):
             files = list_inputs(input_dir)
             long_side = input_long_side(SPEC.input_long_side, SPEC.patch)  # L-003: per-call resolution, default = spec
             cached = "prep" in on and config == "C-img"
+            prep_error = None
             if cached:
                 def view_of(p):
                     a = p.array
                     return preprocess_inputs([{"img": self.torch.from_numpy((a * 255).round().astype(np.uint8))}],
                                              resize_mode="fixed_size", size=(a.shape[1], a.shape[0]))[0]
 
-                prepped, views = self.cache.get(files, long_side, SPEC.patch, view_of)
-            else:
+                try:
+                    prepped, views = self.cache.get(files, long_side, SPEC.patch, view_of)
+                except Exception as exc:  # noqa: BLE001 - the plain path decides whether the pictures are at fault
+                    cached, prep_error, self.cache = False, accel.reason(exc), accel.FrameCache()
+            if not cached:
                 prepped = [resize_to_patch_grid(f, long_side, SPEC.patch) for f in files]
                 views = []
             h, w = prepped[0].array.shape[:2]
@@ -95,9 +99,11 @@ class MapAnythingMethod(Method):
                 views.append(v)
             if not cached:
                 views = preprocess_inputs(views, resize_mode="fixed_size", size=(w, h))
+            if prep_error:
+                self.switches.drop("prep", prep_error)
         split = {}
         with st("infer"), accel.timed_forward(self.torch, self.model, accel.split_wanted(), split):
-            preds = self._infer(views, on, split)
+            preds = self._infer_or_fall_back(views, on, split)
         with st("postprocess"):
             pts = np.stack([to_numpy(p["pts3d"])[0] for p in preds])
             c2w_cv = np.stack([to_numpy(p["camera_poses"])[0] for p in preds])
@@ -113,34 +119,59 @@ class MapAnythingMethod(Method):
             out = output_from_pointmaps(prepped, pts, opencv_c2w_list_to_gl(c2w_cv), ks, mask,
                                         {"metric_scaling_factor": float(scale), "model_hw": [h, w], "config": config},
                                         model_input=views[0].get("img"), conf=conf)
-        if split or on:
+        if split or asked:
+            now, why = self.switches.usable(asked)
             out.extra["infer_split_s"] = split
-            out.extra["accel"] = {"on": list(on), "frames_reused": self.cache.hits, "frames_decoded": self.cache.misses, "threads": accel.n_threads(),
-                                  "compile_error": self.switches.compile_error}
+            out.extra["accel"] = {"asked": list(asked), "on": list(now), "dropped": why, "frames_reused": self.cache.hits, "frames_decoded": self.cache.misses,
+                                  "threads": accel.n_threads()}
         return out
+
+    def reset_accel(self) -> None:
+        """Try switches again that failed before (the warm-up of a new run)."""
+        if self.switches is not None:
+            self.switches.dropped = {}
+
+    def _infer_or_fall_back(self, views, on: tuple, split: dict):
+        """A failing switch must not cost the window: off with it, the same frames again, at the end the plain path."""
+        failed = []
+        while True:
+            try:
+                self.switches.set(on)
+                preds = self._infer([dict(v) for v in views] if on else views, on, split)  # infer() writes into the dicts
+                break
+            except Exception as exc:
+                bad = exc.switch if isinstance(exc, accel.SwitchError) else next((s for s in accel.FALL_ORDER if s in on), None)
+                if bad is None:
+                    raise  # the plain path fails too: not the switches' fault
+                failed.append((bad, accel.reason(exc)))
+            on = tuple(s for s in on if s != bad)
+            split.pop("mask", None)
+            self.switches.free()
+        for s, why in failed:
+            self.switches.drop(s, why)
+        return preds
 
     def _infer(self, views, on: tuple, split: dict):
         """``model.infer`` with the settings of the spec; L-008 switches change how, not what is asked for."""
         own_mask = "mask_threads" in on or "mask_gpu" in on
-        kw = dict(memory_efficient_inference="direct" not in on, use_amp=True, amp_dtype="fp16" if "fp16" in on else "bf16",
-                  apply_mask=not own_mask, mask_edges=not own_mask, apply_confidence_mask=False, confidence_percentile=10)
-        try:
-            preds = self.model.infer(views, **kw)
-        except Exception as exc:
-            if "compile" not in self.switches.state or "out of memory" in str(exc).lower():
-                raise
-            self.switches.drop_compile(exc)
-            preds = self.model.infer(views, **kw)
+        preds = self.model.infer(views, memory_efficient_inference="direct" not in on, use_amp=True, amp_dtype="fp16" if "fp16" in on else "bf16",
+                                 apply_mask=not own_mask, mask_edges=not own_mask, apply_confidence_mask=False, confidence_percentile=10)
         if own_mask:  # upstream computes this one after the other on the CPU, inside infer()
-            t = time.perf_counter()
-            torch = self.torch
-            valid = torch.cat([p["non_ambiguous_mask"] for p in preds]).bool()
-            pts, depth = torch.cat([p["pts3d"] for p in preds]), torch.cat([p["depth_z"] for p in preds])[..., 0]
-            if "mask_gpu" in on:
-                m = accel.edge_masks_torch(torch, pts, depth, valid).cpu()
-            else:
-                m = torch.from_numpy(np.stack(accel.edge_masks_threads(list(pts.cpu().numpy()), list(depth.cpu().numpy()), list(valid.cpu().numpy()))))
-            for p, one in zip(preds, m):
-                p["mask"] = one[None, ..., None]
-            split["mask"] = time.perf_counter() - t
+            try:
+                t = time.perf_counter()
+                self._own_mask(preds, "mask_gpu" in on)
+                split["mask"] = time.perf_counter() - t
+            except Exception as exc:
+                raise accel.SwitchError("mask_gpu" if "mask_gpu" in on else "mask_threads", exc) from None
         return preds
+
+    def _own_mask(self, preds, gpu: bool) -> None:
+        torch = self.torch
+        valid = torch.cat([p["non_ambiguous_mask"] for p in preds]).bool()
+        pts, depth = torch.cat([p["pts3d"] for p in preds]), torch.cat([p["depth_z"] for p in preds])[..., 0]
+        if gpu:
+            m = accel.edge_masks_torch(torch, pts, depth, valid).cpu()
+        else:
+            m = torch.from_numpy(np.stack(accel.edge_masks_threads(list(pts.cpu().numpy()), list(depth.cpu().numpy()), list(valid.cpu().numpy()))))
+        for p, one in zip(preds, m):
+            p["mask"] = one[None, ..., None]

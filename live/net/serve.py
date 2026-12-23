@@ -46,6 +46,7 @@ from live.net.fake_phone import FakePhone, client_tls, session_frames, split_url
 from live.net.server import LiveServer, LiveSession, ServerConfig
 from live.net.ws import USER_AGENT, WsClosed
 from live.run import _clean
+from live.window import accel_report, accel_text
 
 REPO = Path(__file__).resolve().parents[2]
 URL_RE = re.compile(r"https://(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com")  # api. = the service in cloudflared's error lines
@@ -232,11 +233,12 @@ def newest_numbers(lat: dict) -> dict:
 def session_line(name: str, res: dict) -> str:
     n, lat, dev = newest_numbers(res.get("latency") or {}), res.get("latency") or {}, res.get("device") or {}
     ms = lambda v: "-" if v is None else f"{v:.0f}ms"  # noqa: E731
-    clk = lat.get("clock") or {}
+    clk, ln = lat.get("clock") or {}, res.get("lane") or {}
     return (f"{name}: frames={res['source']['released']} e2e_newest_median={ms(n['e2e_newest_median_ms'])} uplink={ms(n['uplink_ms'])} server={ms(n['server_ms'])} "
             f"downlink={ms(n['downlink_ms'])} e2e_all_median={ms((lat.get('total_ms') or {}).get('median'))} rtt={ms(clk.get('rtt_median_ms'))} "
             f"updates={len(res['windows'])} failed_windows={sum(w.get('status') != 'OK' for w in res['windows'])} lost={res['source']['lost']} "
-            f"skipped_by_phone={res['phone_dropped']} connections={res['n_connections']} mode={(res.get('capture') or {}).get('mode')} "
+            f"load={'-' if ln.get('load') is None else format(ln['load'], '.2f')} skipped_windows={ln.get('skipped_windows', 0)} dropped_keyframes={ln.get('dropped_keyframes', 0)} "
+            f"dropped_late_frames={ln.get('dropped_late_frames', 0)} late_policy={ln.get('late_policy')} skipped_by_phone={res['phone_dropped']} connections={res['n_connections']} mode={(res.get('capture') or {}).get('mode')} "
             f"phone={re.sub(r'[^A-Za-z0-9 _.()-]', '', str(dev.get('model')))[:30].strip().replace(' ', '_')} ended_by={res['stopped_by']} error={str(res.get('error'))[:200]}")
 
 
@@ -244,8 +246,12 @@ def parts_line(name: str, res: dict) -> str:
     """L-008: the server share of ``session_line`` in its parts (medians over the newest frame of every update)."""
     n = newest_numbers(res.get("latency") or {})
     msg = ((res.get("latency") or {}).get("bytes") or {}).get("map_message") or {}
+    ln, pv = res.get("lane") or {}, res.get("previews") or []
+    f = lambda v: "-" if v is None else f"{v:.2f}"  # noqa: E731
+    shown = ((res.get("latency") or {}).get("previews") or {}).get("n_shown", 0)
     return (f"{name} server parts: " + " ".join(f"{k}={v:.0f}ms" for k, v in n["server_parts_ms"].items() if k != "server") +
-            f" map_message={msg.get('median', 0) / 1000:.0f}KB" + (f" first_seen_newest={n['first_seen_ms']:.0f}ms" if n["first_seen_ms"] is not None else ""))
+            f" map_message={msg.get('median', 0) / 1000:.0f}KB" + (f" first_seen_newest={n['first_seen_ms']:.0f}ms" if n["first_seen_ms"] is not None else "") +
+            (f" previews={shown}/{len(pv)} preview_points={sum(p.get('n_points') or 0 for p in pv)}" if pv else "") + f" lane_load={f(ln.get('lane_load'))} accel={accel_text(res['accel']) if res.get('accel') else '-'}")
 
 
 def short_text(o, n: int = 400):
@@ -368,7 +374,7 @@ class Serve:
         a, loop = self.a, asyncio.get_running_loop()
         syn = await loop.run_in_executor(None, synthetic, self.run_dir / "live" / "_synthetic", 2000)
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
-                           weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, **options.settings_kw(a, net=True)),
+                           weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
                            max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2)
         self.srv = LiveServer(cfg)
@@ -383,6 +389,9 @@ class Serve:
             await asyncio.sleep(0.2)
         su = self.srv.caller.startup
         self.log(f"MODEL=ready ({time.monotonic() - t:.0f} s, load {su.get('load_s')} s, warm-up {su.get('warmup_s')} s, warm-up error {su.get('warmup_error')})")
+        ws = cfg.settings.window
+        self.log(f"ACCEL={accel_text(accel_report(ws.accel, [{'worker': c} for c in (su.get('accel_warmup') or {}).get('calls', [])], self.srv.caller.accel_off))}")
+        self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} late_policy {ws.late_policy}")
         self._sink = asyncio.create_task(self._sessions())
         self.tunnel = LocalAddress(port) if a.public == "local" else Tunnel(a.cloudflared, port, self.log, self.run_dir / "logs" / "cloudflared.txt")
         for k in range(2):
@@ -657,7 +666,9 @@ def parse_args(argv=None):
     ap.add_argument("--upload-timeout", type=float, default=180.0)
     ap.add_argument("--call-timeout", type=float, default=300.0)
     ap.add_argument("--load-timeout", type=float, default=600.0)
-    ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"))
+    ap.add_argument("--late-policy", default="drop", choices=("wait", "drop"), help="when the windows cannot keep up: drop = go on with the newest keyframes "
+                    "(the delay stays bounded), wait = queue them all (the delay grows for as long as somebody films)")
+    ap.add_argument("--late-frame-s", type=float, default=5.0, help="drop: a frame this much older than now is not used; generous because a slow uplink is not a slow server")
     options.add(ap, net=True)
     a = ap.parse_args(argv)
     a.method = a.method or ("SYN-PTS" if a.mode == "cpu" else "FF-MA")

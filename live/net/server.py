@@ -29,6 +29,7 @@ import numpy as np
 from live import options
 from live.breakdown import compute_parts
 from live.controls import PRESETS, Settings, from_preset
+from live.evaluate import load_report
 from live.net import PROTOCOL, PROTOCOL_VERSION, SCHEMA
 from live.net import protocol as P
 from live.net.observe import ObservedCaller, run_observed
@@ -40,6 +41,7 @@ from live.preview import PREVIEW_INDEX, quality
 from live.publish import map_snapshot
 from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
 from live.schedule import IdleScheduler, SegmentSettings, job_of
+from live.window import accel_report
 
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -156,7 +158,8 @@ class LiveSession:
         self.phone_dropped = 0
         self.failed_calls = 0
         self.busy_since: Optional[float] = None
-        self.last_load: Optional[float] = None
+        self.last_load: Optional[float] = None  # ms of the last window call
+        self.lane: dict = {}  # load of the last windows, what was skipped (live.evaluate.load_report), set by the pipeline thread
         self.done = asyncio.Event()
         self.stopped_by = None
         self.events: list = []
@@ -217,6 +220,7 @@ class LiveSession:
 
     def _on_update(self, st, update: int) -> None:
         rec, ready = st.windows[-1], server_ms()
+        self.lane = load_report(st, 5)
         snap = map_snapshot(st, update, ready)
         if rec["status"] == "OK":
             due = self.src.end_since if rec.get("flush") else None
@@ -232,19 +236,21 @@ class LiveSession:
         self.loop.call_soon_threadsafe(put)
 
     def _on_preview(self, st, rec: dict) -> None:
-        k = self._put_layer(st.provisional)
-        self.loop.call_soon_threadsafe(self.log.preview, k, rec["new_frames"], self.server.caller.last_start, server_ms())
+        self._put_layer(st.provisional, (rec["shown_frames"], self.server.caller.last_start, server_ms()))
 
-    def _put_layer(self, layer: dict) -> int:
+    def _put_layer(self, layer: dict, stamps: Optional[tuple] = None) -> None:
+        """``stamps`` = arguments of ``LatencyLog.preview``. Written in the same callback as the layer and before it: the sender may run
+        between two callbacks, and a preview the log does not know yet loses its stamps and blocks the next one for 3 s (QA L-008 D2)."""
         self.preview_id += 1
         k = self.preview_id
 
         def put():
+            if stamps:
+                self.log.preview(k, *stamps)
             self.layer = (k, layer)
             self.new_preview.set()
 
         self.loop.call_soon_threadsafe(put)
-        return k
 
     # ------------------------------------------------------------------ connection
     async def attach(self, ws: WebSocket, resumed: bool) -> None:
@@ -356,7 +362,9 @@ class LiveSession:
 
     def status(self, now: float) -> dict:
         s = self.src.stats
-        return {"type": "status", "t_server": now, "received": s["received"], "released": s["released"], "lost": s["lost"], "late": s["late"],
+        fps = (self.rec.hello.get("capture") or {}).get("fps") or 2
+        return {"type": "status", "load": self.lane.get("load"), "late_policy": self.cfg.settings.window.late_policy, "skipped_windows": self.lane.get("skipped_windows", 0),
+                "behind_s": self.src.backlog / max(0.1, float(fps)), "t_server": now, "received": s["received"], "released": s["released"], "lost": s["lost"], "late": s["late"],
                 "rejected": s["rejected"], "backlog": self.src.backlog, "busy_ms": None if self.busy_since is None else now - self.busy_since,
                 "last_call_ms": self.last_load, "failed_calls": self.failed_calls,
                 "tracking": "failed" if self.failed_calls >= 2 else (self.snap.tracking["state"] if self.snap else "waiting")}
@@ -423,6 +431,7 @@ class LiveSession:
         final = P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
                                 "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
                                 "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms"),
+                                "lane": result.get("lane"), "accel": result.get("accel"),
                                 **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {})}))
         self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
         await self._send(final)
@@ -445,6 +454,7 @@ class LiveSession:
             "settings": cfg.settings.as_dict(), "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections,
             "latency": lat, "events": self.events, "digest": digest,
             "t2_segments": None if st is None or st.scheduler is None else st.scheduler.report(st.stream_end),
+            "lane": None if st is None else load_report(st), "accel": None if st is None else accel_report(cfg.settings.window.accel, st.windows, self.server.caller.accel_off),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
             **({"previews": st.previews, "preview_quality": quality(st)} if st is not None and cfg.settings.window.preview else {}),

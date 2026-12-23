@@ -1,4 +1,5 @@
-"""Speed switches of the MapAnything wrapper (L-008). Off by default: without ``PW_MA_ACCEL`` the wrapper runs as before.
+"""Speed switches of the MapAnything wrapper (L-008). Without ``PW_MA_ACCEL`` the wrapper runs as before (the harness never sets it;
+``live`` asks for ``fast`` by default).
 
 ``PW_MA_ACCEL`` = switches joined with ``+`` (read on every call, so one loaded model can be compared with itself):
 
@@ -18,6 +19,11 @@ compile        torch.compile of encoder, multi-view transformer and dense head; 
 
 ``fast`` = prep + mask_gpu + direct, ``safe`` = prep + mask_threads. Autocast itself is already on upstream (bf16).
 
+A switch that fails costs time, not the window: the same frames go through the plain path at once, the switch stays off for this
+model and the reason is written to stderr (the worker's log) and to ``extra["accel"]["dropped"]``. Out of memory counts as a failure.
+An error that the plain path has too (a broken picture) is passed on and switches nothing off. Without a GPU only ``prep`` and
+``mask_threads`` are used.
+
 Where the time of the ``infer`` stage goes is measured for every call that asks for it (``PW_INFER_SPLIT=1``): ``forward`` = the
 network, ``mask`` = the edge mask when it is computed here, ``rest`` = everything else inside ``infer`` (upload of the images,
 upstream post-processing, which holds upstream's CPU edge mask unless one of the mask switches is on).
@@ -25,7 +31,9 @@ upstream post-processing, which holds upstream's CPU edge mask unless one of the
 
 from __future__ import annotations
 
+import gc
 import os
+import sys
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -34,30 +42,15 @@ from pathlib import Path
 
 import numpy as np
 
+from recon.eval.accel_names import GROUPS, SWITCHES, canonical, parse  # noqa: F401 - the names of this module
 from recon.eval.methods.base import Prepped, resize_to_patch_grid
 
-SWITCHES = ("prep", "mask_threads", "mask_gpu", "direct", "fp16", "channels_last", "compile")
-GROUPS = {"fast": ("prep", "mask_gpu", "direct"), "safe": ("prep", "mask_threads")}
 EDGE_NORMAL_DEG, EDGE_DEPTH_RTOL = 5.0, 0.03  # upstream defaults of infer(), which the wrapper uses
 CACHE_FRAMES = 64
 
 
-def parse(text: str | None) -> tuple:
-    """"fast+compile" -> the switches in a fixed order. ValueError for unknown or contradicting ones."""
-    on = set()
-    for p in (text or "").strip().split("+"):
-        if not p:
-            continue
-        if p not in GROUPS and p not in SWITCHES:
-            raise ValueError(f"unknown speed switch {p!r}; known: {', '.join((*SWITCHES, *GROUPS))}")
-        on |= set(GROUPS.get(p, (p,)))
-    if {"mask_threads", "mask_gpu"} <= on:
-        raise ValueError("mask_threads and mask_gpu exclude each other")
-    return tuple(s for s in SWITCHES if s in on)
-
-
-def canonical(text: str | None) -> str:
-    return "+".join(parse(text))
+NEEDS_GPU = ("mask_gpu", "direct", "fp16", "channels_last", "compile")  # without one: the plain path
+FALL_ORDER = ("compile", "channels_last", "fp16", "direct", "mask_threads", "mask_gpu")  # an error inside infer(): off one after the other
 
 
 def from_env() -> tuple:
@@ -190,40 +183,72 @@ def edge_masks_torch(torch, pts, depth, valid):
 
 
 # ---------------------------------------------------------------------------------------------- the model
+class SwitchError(RuntimeError):
+    """A step that one switch added has failed; ``infer`` itself was fine."""
+
+    def __init__(self, switch: str, exc: BaseException):
+        super().__init__(reason(exc))
+        self.switch = switch
+
+
+def reason(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, SwitchError) else f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
 class ModelSwitches:
-    """Puts ``channels_last`` / ``compile`` on and off on a loaded model."""
+    """What is switched on for a loaded model: ``dropped`` = switches that failed on it; ``set`` puts ``channels_last`` / ``compile`` on and off."""
 
     PARTS = ("encoder", "info_sharing", "dense_head")
 
     def __init__(self, torch, model):
-        self.torch, self.model, self.state, self.compile_error = torch, model, (), None
+        self.torch, self.model, self.state, self.dropped = torch, model, (), {}
+
+    def usable(self, asked: tuple) -> tuple[tuple, dict]:
+        """-> (switches to use now, {switch: why not})."""
+        if not asked:
+            return (), {}
+        why = {s: self.dropped[s] for s in asked if s in self.dropped}
+        if not self.torch.cuda.is_available():
+            why = {**{s: "no GPU" for s in asked if s in NEEDS_GPU}, **why}
+        return tuple(s for s in asked if s not in why), why
+
+    def drop(self, switch: str, why: str) -> None:
+        self.dropped[switch] = why
+        print(f"[accel] {switch} is OFF from now on, plain path instead: {why}", file=sys.stderr, flush=True)
+
+    def free(self) -> None:
+        """After a failure: give cached GPU memory back before the plain path runs."""
+        gc.collect()
+        if self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
 
     def _parts(self) -> list:
         return [m for m in (getattr(self.model, n, None) for n in self.PARTS) if m is not None]
 
-    def set(self, on: tuple) -> None:
-        want = tuple(s for s in on if s in ("channels_last", "compile"))
-        if self.compile_error:
-            want = tuple(s for s in want if s != "compile")
-        if want == self.state:
-            return
-        if ("channels_last" in want) != ("channels_last" in self.state):
-            fmt = self.torch.channels_last if "channels_last" in want else self.torch.contiguous_format
+    def _one(self, switch: str, on: bool) -> None:
+        if switch == "channels_last":
             head = getattr(self.model, "dense_head", None)
             if head is not None:
-                head.to(memory_format=fmt)
-        if ("compile" in want) != ("compile" in self.state):
-            for m in self._parts():
-                if "compile" in want:
-                    m.compile(dynamic=False)  # one program per number of frames; the live windows use two or three of them
-                else:
-                    m._compiled_call_impl = None  # what nn.Module.compile() sets
-        self.state = want
+                head.to(memory_format=self.torch.channels_last if on else self.torch.contiguous_format)
+            return
+        for m in self._parts():
+            if on:
+                m.compile(dynamic=False)  # one program per number of frames; the live windows use two or three of them
+            else:
+                m._compiled_call_impl = None  # what nn.Module.compile() sets
 
-    def drop_compile(self, exc: BaseException) -> None:
-        """A program that cannot be built or run must not cost the stream: go on without."""
-        self.compile_error = f"{type(exc).__name__}: {str(exc)[:300]}"
-        self.set(self.state)
+    def set(self, on: tuple) -> None:
+        for s in ("channels_last", "compile"):
+            if (s in on) == (s in self.state):
+                continue
+            try:
+                self._one(s, s in on)
+            except Exception as exc:
+                if s not in on:
+                    raise
+                self._one(s, False)
+                raise SwitchError(s, exc) from exc
+            self.state = tuple(x for x in ("channels_last", "compile") if (x in on if x == s else x in self.state))
 
 
 @contextmanager

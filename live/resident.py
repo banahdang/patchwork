@@ -174,6 +174,7 @@ def serve(argv=None) -> int:
                 import shutil
                 import tempfile
 
+                getattr(m, "reset_accel", lambda: None)()  # a new run tries every speed switch again
                 tmp = Path(tempfile.mkdtemp(prefix="live_warm_"))
                 _warm_frames(tmp, req["size"], req.get("n", 2))
                 mo, timing, mem = _run_once(m, tmp)

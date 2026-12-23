@@ -74,7 +74,7 @@ def of_run(st) -> dict:
     pv = [r for r in st.previews if r["status"] == "OK"]
     for r in pv:
         s = r["latency_s"] + (r.get("publish") or {}).get("s", 0.0)
-        shown.append((r["ready_v"], [(f, x + s) for f, x in zip(r["new_frames"], r["fill_wait_s"])]))
+        shown.append((r["ready_v"], [(f, x + s) for f, x in zip(r["new_frames"], r["fill_wait_s"]) if f in r["shown_frames"]]))
     first, first_newest = {}, []
     for _, fr in sorted(shown, key=lambda x: x[0]):
         fresh = [(f, x) for f, x in fr if f not in first]

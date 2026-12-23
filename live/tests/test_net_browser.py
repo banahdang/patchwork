@@ -121,6 +121,8 @@ def test_page_shows_previews_and_reads_compact_messages(synth, tmp_path):
     lat = res["latency"]
     assert res["error"] is None and drawn > 500 and lat["previews"]["n_shown"] >= 2 and info["maps"] >= 2
     assert lat["first_seen_ms"]["all_keyframes"]["median"] < lat["total_ms"]["median"]
+    assert "첫 점까지" in info["done"] and "노란 잠정 점" in info["done"] and "서버 부하율" in info["done"] and "건너뛴 계산 0번" in info["done"]
+    assert f"{res['lane']['load']:.2f}" in info["done"]
     assert replay(res["session_dir"])["same"]
 
 

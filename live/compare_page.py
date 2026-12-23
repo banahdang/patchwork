@@ -94,7 +94,7 @@ def row_of(name: str, r: dict, scene: str = "") -> dict:
         "anchors": w.get("anchors") or "끔", **_t2_cols(r.get("t2_segments") or {}),
         "kf_dropped": _g(r, "late", "n_keyframes_dropped"), "frames_dropped_late": _g(r, "late", "n_frames_dropped_late"),
         "server_newest_s": _g(r, "server_breakdown", "newest_frame", "server", "median"), "first_points_s": _g(r, "server_breakdown", "first_points", "newest_frame", "median"),
-        "accel": w.get("accel") or "끔", "previews": len(r.get("previews") or []),
+        "accel": (w.get("accel") or "끔") + (" (되돌아감: " + ", ".join(d) + ")" if (d := _g(r, "accel", "dropped")) else ""), "previews": len(r.get("previews") or []),
         **{f"part_{k}": _g(r, "server_breakdown", "newest_frame", k, "median") for k in PARTS}, **{f"split_{k}": _g(r, "server_breakdown", "infer_split", k, "median") for k in ("forward", "mask", "rest")},
         "message_kb": (_g(r, "server_breakdown", "message", "bytes", "median") or 0) / 1000 or None, "message_points": _g(r, "server_breakdown", "message", "points", "median"),
         "reference_poses": tr.get("reference_poses"), "failures": r.get("failures"),

@@ -35,7 +35,7 @@ from live.refiner import STUB_MODEL, RefineWorker
 from live.schedule import SegmentSettings
 from live.segments import SegmentRunner, evaluate as evaluate_segments, export_gaussians as write_gaussians
 from live.source import ReplaySource
-from live.window import REPO, WindowCaller
+from live.window import REPO, WindowCaller, accel_report, accel_text
 from recon.eval.session import load_session
 
 
@@ -98,7 +98,7 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
         input_long_side: Optional[int] = None, diag: bool = False, caller: Optional[WindowCaller] = None,
         batch_state: Optional[LiveState] = None, t2: bool = False, anchors: int = 0, segments: Optional[SegmentSettings] = None,
         t2_backend: str = "auto", t2_model: str = STUB_MODEL, t1_model_s: Optional[float] = None, export_gaussians: bool = False,
-        accel: str = "", preview: int = 0, preview_anchors: int = 2, preview_every: int = 1, kf_interval_s: float = 0.0,
+        accel: Optional[str] = None, preview: int = 0, preview_anchors: int = 2, preview_every: int = 1, kf_interval_s: float = 0.0,
         send_max_points: int = 40_000, send_format: str = "full") -> dict:
     """``segments`` (L-005): refine finished segments beside the stream (``live.schedule``); holds the same frames out as ``t2``.
     ``t2_model`` / ``t1_model_s``: modelled seconds for the CPU stub / for a full window call (examples and tests).
@@ -194,6 +194,7 @@ def _run(out: Path, method: str, src: ReplaySource, cfg, caller: WindowCaller, r
         "telemetry": tel,
         "server_breakdown": breakdown.of_run(st),
         "previews": st.previews,
+        "accel": accel_report(cfg.window.accel, st.windows, caller.accel_off),
         "failures": st.failures,
         "determinism": {"digest": run_digest(st), "covers": "keyframe ids, global poses (1e-6), map voxels / points / colours / views / confidence"},
         "environment": {"python": platform.python_version(), "platform": platform.platform(), "numpy": np.__version__},
@@ -366,6 +367,7 @@ def main(argv=None) -> int:
         if r["previews"]:
             q, fp = r["preview_quality"], r["server_breakdown"]["first_points"]
             print(f"[live] previews: {q['n_previews']} ({q['n_failed']} failed), first points of the newest frame after {fp['newest_frame']['median']:.2f} s (median)")
+    print(f"[live] window {r['settings']['window']['window']} stride {r['settings']['window']['stride']}, accel: {accel_text(r['accel'])}")
     if r.get("resident"):
         rs = r["resident"]
         print(f"[live] resident: load {rs.get('load_s')} s, warm-up {rs.get('warmup_s')} s, first infer {rs.get('first_call_infer_s')} s, "

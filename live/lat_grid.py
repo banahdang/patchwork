@@ -9,7 +9,10 @@ A point is ``window:stride[:long_side]`` and switches joined with ``+``:
 * ``pvK`` / ``pvK.A``: quick preview with K frames, A of them (default 2) from the map
 * ``drop``: when behind, jump to the newest keyframes (late policy); ``compact`` / ``capN``: message format / points per message
 
-The FIRST point is the baseline: every trajectory error is also given relative to it, on the keyframes both have. ``--kf-interval 0.5``
+A point runs exactly the switches in its name: ``10:5`` is the plain wrapper although the live default is ``fast``.
+
+The FIRST point is the baseline: every trajectory error is also given relative to it, on the keyframes both have. If it fails or loses a
+window there is no baseline and no other point is compared with anything ("no baseline"). ``--kf-interval 0.5``
 replays at the pace of the phone test (2 fps, a keyframe every 0.5 s). The one-call batch is computed once per scene and resolution
 with the plain model. ``<out>/lat_grid.json`` is rewritten after every point. Exit 0 if every point ran without a failed window.
 """
@@ -18,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import sys
 import time
@@ -27,49 +29,11 @@ from typing import Optional
 
 import numpy as np
 
-from recon.eval.methods.accel import GROUPS, SWITCHES, canonical
+from live.options import parse_points
+from recon.eval.accel_names import canonical
 
 SCHEMA = "live-lat-grid/0.1"
 CURVE_ACCELS = ("", "safe", "fast", "fast+fp16", "fast+channels_last")
-
-
-def parse_point(text: str) -> dict:
-    head, *sw = text.strip().split("+")
-    m = re.fullmatch(r"(\d+):(\d+)(?::(\d+))?", head)
-    if not m:
-        raise ValueError(f"grid point must start with window:stride[:long_side], got {text!r}")
-    kw = {"window": int(m[1]), "stride": int(m[2]), "input_long_side": int(m[3] or 0)}
-    accel = []
-    for s in sw:
-        if s in SWITCHES or s in GROUPS:
-            accel.append(s)
-        elif p := re.fullmatch(r"pv(\d+)(?:\.(\d+))?", s):
-            kw.update(preview=int(p[1]), preview_anchors=int(p[2] or 2))
-        elif s == "drop":
-            kw["late_policy"] = "drop"
-        elif s == "compact":
-            kw["send_format"] = "compact"
-        elif p := re.fullmatch(r"cap(\d+)", s):
-            kw["send_max_points"] = int(p[1])
-        else:
-            raise ValueError(f"unknown switch {s!r} in grid point {text!r}")
-    if accel:
-        kw["accel"] = canonical("+".join(accel))
-    from live.controls import from_preset  # fail before the model is loaded
-
-    from_preset("preview", **{k: v for k, v in kw.items() if not k.startswith("send_")})
-    if kw.get("send_max_points", 1) < 1:
-        raise ValueError(f"capN needs N >= 1 in {text!r}")
-    return {"name": text.strip(), "folder": re.sub(r"[^A-Za-z0-9]+", "_", text.strip()), "kw": kw}
-
-
-def parse_points(text: str) -> list:
-    out = [parse_point(p) for p in text.split(",") if p.strip()]
-    if not out:
-        raise ValueError("no grid points")
-    if len({p["folder"] for p in out}) != len(out):
-        raise ValueError("a grid point is given twice")
-    return out
 
 
 def _med(d: Optional[dict], key: str = "median"):
@@ -77,7 +41,7 @@ def _med(d: Optional[dict], key: str = "median"):
 
 
 def row_of(point: dict, r: dict, st, batch, base_c2w: Optional[dict], sess, wall_s: float) -> dict:
-    """The numbers of one run. ``base_c2w`` None = this is the baseline."""
+    """The numbers of one run. ``base_c2w`` = poses of the baseline run (of this very run if it is the baseline), None = there is none."""
     from live.evaluate import min_spread_of, reference_poses, session_path_length, trajectory_metrics
 
     b, t = r["server_breakdown"], r["metrics"]["timing"]
@@ -90,8 +54,8 @@ def row_of(point: dict, r: dict, st, batch, base_c2w: Optional[dict], sess, wall
 
     ids = set(st.glob_c2w)
     live, bat = ate(st.glob_c2w, ids), ate(batch.glob_c2w, ids) if batch is not None else None
-    common = ids & set(base_c2w or st.glob_c2w)
-    on_common, base = ate(st.glob_c2w, common), ate(base_c2w or st.glob_c2w, common)
+    common = ids & set(base_c2w or ())
+    on_common, base = (ate(st.glob_c2w, common), ate(base_c2w, common)) if common else (None, None)
     ratio = lambda a, c: a["ate_sim3"] / c["ate_sim3"] if a and c and c["ate_sim3"] > 0 else None  # noqa: E731
     mp = (r["metrics"].get("map_agreement") or {}).get("filtered") or {}
     lane = sum(u["compute_s"] for u in st.telemetry.updates) + sum(p["compute_s"] for p in st.previews)
@@ -110,13 +74,14 @@ def row_of(point: dict, r: dict, st, batch, base_c2w: Optional[dict], sess, wall
         "parts": {k: {"median": v["median"], "p90": v["p90"], "mean": v["mean"]} for k, v in new.items() if v}, "infer_split": b.get("infer_split"),
         "budget_ratio": t["budget_ratio"], "keep_up_state": t["keep_up_state"], "lane_load": lane / dur if dur else None,
         "ate_live_pct": live and live["ate_pct"], "are_live_deg": live and live["are_deg"], "ate_batch_pct": bat and bat["ate_pct"], "ate_ratio_batch": ratio(live, bat),
-        "ate_ratio_base": ratio(on_common, base), "n_common": len(common), "are_delta_base_deg": on_common["are_deg"] - base["are_deg"] if on_common and base else None,
+        "ate_ratio_base": ratio(on_common, base), "n_common": len(common), "no_baseline": base is None, "are_delta_base_deg": on_common["are_deg"] - base["are_deg"] if on_common and base else None,
         "map_p90_pct": mp.get("live_to_batch_p90_pct"), "map_within2_pct": mp.get("live_within_2pct"), "gpu_mem_peak_gib": t["gpu_mem_peak_gib"],
         "message_points": _med(b["message"]["points"]), "message_kb": b["message"]["bytes"] and b["message"]["bytes"]["median"] / 1000.0,
         "previews": q.get("n_previews"), "preview_failed": q.get("n_failed"), "preview_jump_pct_scene": q.get("centre_jump_median_pct_scene"),
         "ate_first_shown_pct": (q.get("trajectory_first_shown") or {}).get("ate_pct"),
         "accel_warmup_s": ((r.get("resident") or {}).get("accel_warmup") or {}).get("total_s") if point["kw"].get("accel") else None,
-        "compile_error": next((e for w in r["windows"] if (e := ((w.get("worker") or {}).get("accel") or {}).get("compile_error"))), None),
+        "accel_dropped": "; ".join(f"{k}: {v}" for k, v in r["accel"]["dropped"].items()) or None,
+        "window_delay_max_s": max((u["t2_delay_s"] for u in st.telemetry.updates), default=0.0) if st.previews else None,
         "digest": r["determinism"]["digest"], "wall_s": wall_s}
 
 
@@ -161,7 +126,7 @@ def main(argv=None) -> int:
         (a.out / "lat_grid.json").write_text(json.dumps(_clean(doc), indent=1, default=str), encoding="utf-8")
 
     late = lambda: bool(a.deadline_s) and time.monotonic() - t_start > a.deadline_s  # noqa: E731
-    batches, base_c2w, bad = {}, None, 0
+    batches, base_c2w, base_digest, bad = {}, None, None, 0
     f = lambda v, k=2: "-" if v is None else f"{v:.{k}f}"  # noqa: E731
     try:
         doc["startup"] = caller.open(warmup_size=sess.image_size())
@@ -176,20 +141,20 @@ def main(argv=None) -> int:
                         label=p["name"], caller=caller, batch_state=batches.get(side), kf_interval_s=a.kf_interval, t1_model_s=a.t1_model_s, **p["kw"])
                 if side not in batches and r["batch"] is not None and r["batch"].gmap is not None and not r["state"].late["n_keyframes_dropped"]:
                     batches[side] = r["batch"]
+                if p is points[0] and not r["result"]["failures"]:
+                    base_c2w, base_digest = r["state"].glob_c2w, r["result"]["determinism"]["digest"]
                 row = row_of(p, r["result"], r["state"], r["batch"] if r["batch"] is not None and r["batch"].gmap is not None else None, base_c2w, sess, time.perf_counter() - t0)
-                if p is points[0]:
-                    base_c2w, base_digest = r["state"].glob_c2w, row["digest"]
                 row["same_as_base"] = row["digest"] == base_digest if base_c2w else None
                 bad += row["failures"] > 0
             except Exception as exc:  # noqa: BLE001 - one bad point must not lose the others
-                row = {"point": p["name"], "error": f"{type(exc).__name__}: {exc}"}
+                row = {"point": p["name"], "error": f"{type(exc).__name__}: {exc}", "no_baseline": base_c2w is None}
                 bad += 1
             finally:
                 (a.out / p["folder"] / "map_final.npz").unlink(missing_ok=True)
             doc["rows"].append(row)
             save()
             print(f"[lat] {p['name']}: server newest {f(row.get('server_newest_s'))} s (first points {f(row.get('first_points_newest_s'))} s), load {f(row.get('budget_ratio'))} "
-                  f"({row.get('keep_up_state')}), ATE x{f(row.get('ate_ratio_base'))} of baseline, x{f(row.get('ate_ratio_batch'))} of batch, {f(row.get('wall_s'), 0)} s {row.get('error') or ''}", flush=True)
+                  f"({row.get('keep_up_state')}), ATE {'no baseline' if row.get('no_baseline') else 'x' + f(row.get('ate_ratio_base')) + ' of baseline'}, x{f(row.get('ate_ratio_batch'))} of batch, {f(row.get('wall_s'), 0)} s {row.get('error') or ''}", flush=True)
         if ns and not late():
             frames = list(ReplaySource(sess))[: max(ns)]
             doc["curve"] = infer_curve(caller, frames, ns, curve_accels)

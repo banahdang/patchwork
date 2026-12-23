@@ -32,7 +32,8 @@ def infer_curve(caller, frames: list, ns, accels, repeats: int = 3, per_frame: i
             for n in ns:
                 if n > len(frames):
                     continue
-                caller.accel, caller.frame_points_max = accel, per_frame * n
+                caller.use_accel(accel)
+                caller.frame_points_max = per_frame * n
                 t, err, info = [], None, {}
                 for k in range(repeats + 1):
                     r = caller.call(frames[:n], 200_000 + len(rows))
@@ -45,7 +46,7 @@ def infer_curve(caller, frames: list, ns, accels, repeats: int = 3, per_frame: i
                 rows.append({"accel": accel, "n": n, "first_call_s": t[0]["wall"] if t else None, "wall_s": med("wall"), "infer_s": med("infer"),
                              "forward_s": med("infer_forward") if t and "infer_forward" in t[0] else None, "mask_s": med("infer_mask") if t and "infer_mask" in t[0] else None,
                              "preprocess_s": med("preprocess"), "postprocess_s": med("postprocess"), "gpu_mem_peak_gib": (info.get("gpu_mem_peak_gib") or {}).get("torch"),
-                             "compile_error": (info.get("accel") or {}).get("compile_error"), "error": err})
+                             "accel_dropped": (info.get("accel") or {}).get("dropped") or (accel and caller.accel_off) or None, "error": err})
     finally:
         caller.accel, caller.frame_points_max = old
     return rows
