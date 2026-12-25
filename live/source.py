@@ -19,6 +19,7 @@ blocked transport would).
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Optional, Sequence
@@ -35,6 +36,25 @@ class FramePacket:
     device_c2w: Optional[np.ndarray] = None  # canonical 4x4 (contracts.conventions), A path only
     intrinsics: Optional[dict] = None
     meta: dict = field(default_factory=dict)
+
+
+class LinkDelay:
+    """Did a frame come much later than frames usually do (the transport stood still), judged by its arrival at the server (L-009)?
+    Usual = the shortest transport delay of the last ``KEEP`` frames, so a link that is always slow is not a stall."""
+
+    LATE_S, KEEP = 0.5, 60
+
+    def __init__(self):
+        self.delays: deque = deque(maxlen=self.KEEP)
+        self.excess = 0.0  # s, of the newest frame
+        self.n_stalls = 0
+
+    def add(self, p: FramePacket) -> bool:
+        was = self.excess > self.LATE_S
+        self.delays.append(p.arrival - p.t)
+        self.excess = self.delays[-1] - min(self.delays)
+        self.n_stalls += self.excess > self.LATE_S and not was
+        return self.excess > self.LATE_S
 
 
 class StreamSource:

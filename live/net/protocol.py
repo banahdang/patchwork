@@ -259,6 +259,20 @@ def encode_preview(layer: dict, max_points: int = 12_000) -> tuple:
             q.tobytes() + np.asarray(cat("colors", np.zeros((0, 3))), np.uint8).tobytes() + _conf8(cat("conf", np.zeros(0))))
 
 
+def encode_refined(info: dict, points: np.ndarray, colors: np.ndarray) -> tuple:
+    """L-009: the refined version of one segment as coloured points (centres of its splats; the page does not draw splats). 9 bytes per point."""
+    h, q = _quantise(points)
+    return {"type": "refined", "format": "points", "n": len(points), **info, **h}, q.tobytes() + np.asarray(colors, np.uint8).tobytes()
+
+
+def decode_refined(h: dict, payload: bytes) -> dict:
+    n = int(h["n"])
+    if len(payload) != 9 * n:
+        raise ProtocolError("refined payload does not fit its header")
+    return {"points": np.asarray(h["origin"]) + np.frombuffer(payload, "<u2", 3 * n).reshape(-1, 3).astype(float) * np.asarray(h["step"]),
+            "colors": np.frombuffer(payload, np.uint8, 3 * n, 6 * n).reshape(-1, 3)}
+
+
 def decode_preview(h: dict, payload: bytes) -> dict:
     n = int(h["n"])
     if len(payload) != 10 * n or sum(k for _, k in h["frames"]) != n:

@@ -88,7 +88,7 @@ async def page_session(synth, out, film, seconds, mode="gum", init_js=None, shot
         if finish_shot:
             await page.screenshot(path=finish_shot)
         info = await page.evaluate("({sent: liveNet.sent, dropped: liveNet.dropped, maps: liveNet.maps, src: liveNet.cameraTimeSource, text: document.getElementById('msg').textContent, done: document.getElementById('done').innerText,"
-                                   " newest: liveNet.lasts.length, clock})".replace("clock", f"clock: {clock!r}"))
+                                   " newest: liveNet.lasts.length, refined: liveNet.refined, clock})".replace("clock", f"clock: {clock!r}"))
         await b.close()
     await srv.stop()
     if net:
@@ -124,6 +124,43 @@ def test_page_shows_previews_and_reads_compact_messages(synth, tmp_path):
     assert "첫 점까지" in info["done"] and "노란 잠정 점" in info["done"] and "서버 부하율" in info["done"] and "건너뛴 계산 0번" in info["done"]
     assert f"{res['lane']['load']:.2f}" in info["done"]
     assert replay(res["session_dir"])["same"]
+
+
+def test_page_shows_refined_segments_and_the_comparison(synth, tmp_path):
+    """L-009: first points before the first map, green points of the refined segments, and what the last screen says about them."""
+    from live.controls import from_preset
+
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    kw = {"settings": from_preset("preview", warm_start=3, preview=4, preview_first=2, kf_interval_s=0.25), "t2": True, "t2_backend": "stub", "t2_model": "0.1,2,0.05", "accuracy": True}
+    res, info, errors, drawn = asyncio.run(page_session(synth, tmp_path / "out", film, 7.0, server_kw=kw, finish_shot=tmp_path / "end.png"))
+    assert not errors, errors
+    assert res["error"] is None and drawn > 500 and res["previews"][0]["before_first_window"]
+    s, fp = res["t2_segments"]["summary"], res["latency"]["first_points"]["session"]
+    assert s["ready"] == s["closed"] >= 1 and f"{s['ready']} / {s['closed']}곳" in info["done"] and "초록 점으로 표시" in info["done"]
+    assert fp["from"] == "tap on start" and fp["via"] == "preview" and fp["parts_ms"]["camera_open"] > 0 and "시작에서 첫 점까지" in info["done"]
+    assert f"{res['accuracy']['trajectory']['ate_pct']:.2f} %" in info["done"] and "실제 정확도가 아닙니다" in info["done"]
+    assert "늦어서 쓰지 않은" not in info["done"] and info["refined"] == s["closed"]
+
+
+def test_page_tells_about_photos_that_came_too_late(synth, tmp_path):
+    """QA L-008 E2, with a server that only says so: the page's own part."""
+    from live.net import server as srv_mod
+
+    film = write_y4m(synth["session"], tmp_path / "cam.y4m")
+    real = srv_mod.LiveSession.save
+
+    def save(self):
+        r = real(self)
+        r["lane"]["dropped_late_frames"] = 13
+        return r
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(srv_mod.LiveSession, "save", save)
+    try:
+        _, info, errors, _ = asyncio.run(page_session(synth, tmp_path / "out", film, 1.0))
+    finally:
+        mp.undo()
+    assert not errors and "늦어서 쓰지 않은 사진" in info["done"] and "13장" in info["done"] and "너무 늦어 쓰지 않음" in info["done"]
 
 
 def test_page_skips_frames_on_a_slow_uplink(synth, tmp_path):

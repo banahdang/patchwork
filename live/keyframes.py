@@ -49,13 +49,16 @@ class KeyframeSelector:
     _last_thumb: Optional[np.ndarray] = None
     log: list = field(default_factory=list)
 
-    def decide(self, p: FramePacket) -> Decision:
+    def decide(self, p: FramePacket, hurry: bool = False) -> Decision:
+        """``hurry`` (L-009, before the first map): only the time counts."""
         if self.last is None:
             d = Decision(p.frame_id, True, "first")
         else:
             dt = p.t - self.last.t
             if dt < self.cfg.min_dt_s:
                 d = Decision(p.frame_id, False, "min_dt", dt)
+            elif hurry:
+                d = Decision(p.frame_id, True, "start", dt)
             elif dt >= self.cfg.max_dt_s:
                 d = Decision(p.frame_id, True, "max_dt", dt)
             elif p.device_c2w is not None and self.last.device_c2w is not None:

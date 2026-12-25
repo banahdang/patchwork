@@ -11,7 +11,8 @@ Protocol (JSON lines, stdout clean as in ``live.resident``)::
     <- {"event": "hello"} , {"event": "ready", "load_s", "warmup_s"}
     -> {"op": "begin", "id", "init": dir, "train": dir, "out": dir, "steps": n, "chunk": c}
     <- {"id", "event": "yield", "step": k}        before step 0, c, 2c, ... : the GPU is idle until
-    -> {"op": "go"}                               the scheduler answers
+    -> {"op": "go"[, "chunk": c]}                 the scheduler answers (L-009: c = steps until the next yield, from here on)
+    -> {"op": "abort"}                            or gives the job up: "done" with ok = false follows
     <- {"id", "event": "done", "ok": true, ...}   after the last step, with <out>/ written
 
 ``chunk`` 0 = never yield. The optimisation is the harness's X-REF ``lowop`` run, unchanged (``GsplatTrainer.step_hook`` only
@@ -110,6 +111,7 @@ def serve(argv=None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--backend", default="auto", choices=("auto", "gsplat", "stub"))
     ap.add_argument("--stub-model", default=STUB_MODEL)
+    ap.add_argument("--stub-sleep", action="store_true", help="the stub really takes its modelled seconds (live server tests)")
     a = ap.parse_args(argv)
     proto = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     os.dup2(2, 1)
@@ -154,7 +156,8 @@ def serve(argv=None) -> int:
             return 0
         if req.get("op") != "begin":
             continue  # a "go" that belongs to a job that has already failed
-        rid, chunk, steps = req.get("id"), int(req.get("chunk") or 0), int(req["steps"])
+        rid, steps = req.get("id"), int(req["steps"])
+        chunk, due_at = [int(req.get("chunk") or 0)], [0]  # steps between two yields, step of the next one
         paid = {"s": 0.0}  # stub: modelled seconds already reported
 
         def due(step: Optional[int]) -> dict:
@@ -163,18 +166,23 @@ def serve(argv=None) -> int:
                 return {}
             total = m_setup + (steps if step is None else step) * m_step / 1000.0 + (m_end if step is None else 0.0)
             d, paid["s"] = total - paid["s"], total
+            if a.stub_sleep:
+                time.sleep(d)
             return {"model_s": d}
 
         def on_step(step: int) -> None:
-            if not chunk or step % chunk:
+            if not chunk[0] or step != due_at[0]:
                 return
             send({"id": rid, "event": "yield", "step": step, **due(step)})
             while True:
                 ln = sys.stdin.readline()
                 if not ln:
                     raise SystemExit(0)  # the client is gone
-                op = json.loads(ln).get("op")
+                msg = json.loads(ln)
+                op = msg.get("op")
                 if op == "go":
+                    chunk[0] = max(1, int(msg.get("chunk") or chunk[0]))
+                    due_at[0] = step + chunk[0]
                     return
                 if op == "quit":
                     raise SystemExit(0)
@@ -182,8 +190,8 @@ def serve(argv=None) -> int:
 
         try:
             r = _job(lambda d: _trainer(backend, d), req, a.device, on_step)
-            if stub and chunk:  # the stub's run() has no steps: yield where the real one would
-                for s in range(0, steps, chunk):
+            if stub:  # the stub's run() has no steps: yield where the real one would
+                for s in range(steps):
                     on_step(s)
             send({"id": rid, "event": "done", "ok": True, "backend": backend, **due(None), **r})
         except Exception as exc:  # noqa: BLE001 - one failed segment must not stop the others
@@ -199,24 +207,24 @@ class RefineWorker(ResidentWorker):
     """Client: ``begin`` a job, then ``step()`` until it returns done. Every call blocks for exactly one piece of GPU work."""
 
     def __init__(self, device: str, python: str, env: dict, log_path: Path, backend: str = "auto", model: str = STUB_MODEL,
-                 load_timeout_s: float = 600.0, timeout_s: float = 300.0):
+                 load_timeout_s: float = 600.0, timeout_s: float = 300.0, stub_sleep: bool = False):
         super().__init__("X-REF", device, python, env, log_path, load_timeout_s=load_timeout_s)
         stub_model(model)
-        self.backend, self.model, self.timeout_s = backend, model, timeout_s
+        self.backend, self.model, self.timeout_s, self.stub_sleep = backend, model, timeout_s, stub_sleep
         self._open: Optional[dict] = None
 
     def command(self) -> list:
-        return [self.python, "-m", "live.refiner", "--device", self.device, "--backend", self.backend, "--stub-model", self.model]
+        return [self.python, "-m", "live.refiner", "--device", self.device, "--backend", self.backend, "--stub-model", self.model] + (["--stub-sleep"] if self.stub_sleep else [])
 
     def begin(self, job: dict) -> None:
         self._open = {"op": "begin", **job}
 
-    def step(self) -> dict:
-        """The next piece: {"done", "ok", "step", "s", ...}; ``s`` = seconds it held the GPU (measured here; modelled for the stub)."""
+    def step(self, chunk: Optional[int] = None) -> dict:
+        """The next piece (of ``chunk`` steps, default: as before): {"done", "ok", "step", "s", ...}; ``s`` = seconds it held the GPU (measured here; modelled for the stub)."""
         if self._open is None:
             raise RuntimeError("no open job")
         t0 = time.perf_counter()
-        msg = self._open if self._open.get("op") == "begin" else {"op": "go"}
+        msg = self._open if self._open.get("op") == "begin" else {"op": "go", **({"chunk": int(chunk)} if chunk else {})}
         rid = self._open["id"]
         try:
             if msg["op"] == "go" and not self.alive:  # died while it waited: a new process would know nothing of this job
@@ -228,6 +236,15 @@ class RefineWorker(ResidentWorker):
         done = r.get("event") != "yield"
         self._open = None if done else {"id": rid}
         return {**r, "done": done, "wall_s": s, "s": float(r.get("model_s", s))}
+
+    def abort(self) -> None:
+        """Give up the open job; the process stays for the next one."""
+        if self._open is not None and self._open.get("op") != "begin" and self.alive:
+            try:
+                self.request({"op": "abort", "id": self._open["id"]}, self.timeout_s)
+            except WorkerError:
+                pass  # it is gone or was stopped
+        self._open = None
 
 
 if __name__ == "__main__":

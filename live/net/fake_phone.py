@@ -53,6 +53,7 @@ class FakePhone:
         self.acks: list = []
         self.errors: list = []
         self.n_connects = 0
+        self.refined: list = []  # L-009
         self.up = asyncio.Event()
         self.finished = asyncio.Event()
         self._t0 = time.perf_counter()
@@ -84,6 +85,9 @@ class FakePhone:
                         self.map.apply_preview(h, payload)
                         self.previews.append({"preview_id": h["preview_id"], "frames": h["frames"], "bytes": len(m)})
                         await ws.send(P.dumps({"type": "preview_shown", "preview_id": h["preview_id"], "t_recv": t, "t_shown": self.now()}))
+                        continue
+                    if h["type"] == "refined":
+                        self.refined.append({**h, **P.decode_refined(h, payload)})
                         continue
                     self.map.apply(h, payload)
                     if self.draw_ms:
@@ -164,12 +168,14 @@ class FakePhone:
 
     async def run(self, frames: list, timeout: float = 120.0) -> dict:
         """``frames``: dicts {t (s), jpeg, w, h, pose?, projection?, gps?}; the index is the sequence number."""
+        tap = self.now()
         await self._open()
         up, fin = asyncio.create_task(self.up.wait()), asyncio.create_task(self.finished.wait())
         await asyncio.wait({up, fin}, timeout=15, return_when=asyncio.FIRST_COMPLETED)
         up.cancel(), fin.cancel()
         if not self.up.is_set():
             return {"refused": self.errors[-1] if self.errors else {"code": "no welcome"}}
+        await self.ws.send(P.dumps({"type": "start", "t_tap": tap, "t_camera": tap, "t_welcome": self.now()}))
         await self._ping(8, 0.02)
         await asyncio.sleep(0.05)
         pinger = asyncio.create_task(self._pinger())

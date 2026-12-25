@@ -3,7 +3,7 @@
 폰과 서버는 웹소켓 하나(`/ws`)로 주고받는다. 구현은 `protocol.py`(서버·시험용 폰)와 `web/app.js`(폰 페이지)다.
 
 - **글 메시지**: JSON 객체 하나. `type`이 종류다. 모르는 `type`은 무시한다.
-- **이진 메시지**(`frame`, `map`): `머리 길이(u32, 리틀 엔디언)` + `머리(JSON)` + `본문`.
+- **이진 메시지**(`frame`, `map`, `preview`, `refined`): `머리 길이(u32, 리틀 엔디언)` + `머리(JSON)` + `본문`.
 - **시각**: 모두 밀리초. 폰이 적는 값은 폰 시계(`performance.now()`), 서버가 적는 값은 서버 시계(유닉스 시각, 뒤로 가지 않음)다. 환산은 서버의 `timing.py`가 한다.
 - **자세**: 계약의 정준 규약 `patchwork-gl-c2w-v1`(WebXR이 주는 그대로). 폰은 투영 행렬을 그대로 보내고, 초점 거리 환산은 서버가 `contracts.conventions`로 한다.
 - **버전**: `v`의 앞 두 자리가 같아야 접속된다(0.x에서는 둘째 자리가 바뀌면 호환되지 않는다).
@@ -18,6 +18,7 @@
 | `frame`(이진) | 초당 2~5장 | 머리: `seq`(0부터, 보낸 것만 셈), `t_capture`, `t_capture_src`, `t_send`, `w`, `h`, `dropped`(폰이 건너뛴 수), 선택: `pose{p[3], q[xyzw]}`, `projection[16]` 또는 `intrinsics{fx,fy,cx,cy}`, `gps{t_utc_ms, lat, lon, alt, h_acc, v_acc, speed, heading}`. 본문: JPEG |
 | `shown` | 지도를 화면에 그린 뒤 | `map_id`, `t_recv`(메시지를 다 받은 때), `t_shown` |
 | `preview_shown` | 잠정 점을 그린 뒤(L-008) | `preview_id`, `t_recv`, `t_shown` |
+| `start` | 첫 `welcome` 직후 한 번(L-009) | `t_tap`(시작을 누름), `t_camera`(카메라 열림), `t_welcome`: 첫 점까지의 분해에 쓴다 |
 | `stop` | 정지 | `last_seq` |
 
 `t_capture_src`: `captureTime`(브라우저가 준 카메라 촬영 시각), `page`(페이지가 프레임을 받은 때: 카메라 내부 지연이 빠진다), `xr_frame`(WebXR 프레임 시각), `synthetic`.
@@ -31,10 +32,10 @@
 | `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`bad_image`·`bad_time`·`closed` |
 | `map`(이진) | 지도 갱신마다 | 아래 |
 | `preview`(이진) | 서버를 `--preview`로 켰을 때, 미리보기 호출마다 | 아래(L-008). 모르는 페이지는 무시해도 된다 |
-| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy` |
-| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `late_policy`), `accel` |
+| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy`, L-009: `late_cause`(`link` = 전송이 막혔거나 늦게 온 것을 따라잡는 중, `server` = 계산이 밀림, 없으면 빈 값), `refined`·`segments`(정제된 / 닫힌 구간 수), `after`(정지 뒤 하는 일: `map`·`accuracy`·`save`) |
+| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `dropped_late_frames`, `late_policy`), `accel`, L-009: `first_points`(첫 점까지의 분해), `t2`(정제 요약), `t2_t1_delay_ms`, `accuracy`(라이브와 배치의 **불일치**. 기준값과 비교한 정확도가 아니다) |
 | `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
-| `refined` | **예약**(L-005의 T2) | 구간 정제본 알림 자리. 제안하는 형: `segment`, `frame_range[2]`, `format`, `n_splats`, `bytes`, `url`. v0 서버는 보내지 않고, 페이지는 받아도 무시한다 |
+| `refined`(이진) | 서버를 T2로 켰을 때, 구간 정제가 끝날 때마다(L-009) | 아래. 다시 접속하면 처음부터 다시 보낸다 |
 
 ### `map` 메시지
 
@@ -59,6 +60,14 @@
 - `more`가 거짓인 `map`을 받으면 번호가 `tracking.newest_frame` 이하인 프레임의 잠정 점을 지운다(확정됐거나 건너뛴 것).
 - 창이 실패하면 서버가 빈 `preview`를 보내 잠정 점을 지운다.
 - `map`과 따로 간다. 폰이 앞의 잠정 점을 그렸다고 알린 뒤(또는 3초 뒤)에 다음 것을 보낸다.
+
+첫 창보다 먼저 온 `preview`(`--preview-first`, L-009)는 지도 좌표가 아니라 그 작은 호출 자신의 좌표다. 첫 `map`이 오면 지워진다. 지도가 아직 없으면 페이지는 `cams`로 시점을 잡는다.
+
+### `refined` 메시지 (L-009)
+
+구간 하나의 정제본을 **점으로** 보낸다. 페이지는 스플랫을 그리지 않는다. 점은 불투명도 0.5를 넘는 스플랫의 중심과 기본 색이고, 고르게 솎아 최대 8천 개다.
+
+머리: `segment`, `frame_range[2]`, `n_frames`, `n_splats`(솎기 전), `steps`, `t2_latency_s`(구간이 닫힌 뒤 준비될 때까지), `format: "points"`, `n`, `origin[3]`, `step[3]`. 본문: 위치 `u16 × 3n`, 색 `u8 × 3n`(점당 9바이트). 좌표는 `map`과 같다. 페이지는 지도 점 위에 초록빛으로 겹쳐 그린다. 지도 점은 지우지 않는다.
 
 ## 순서와 손실
 

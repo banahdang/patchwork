@@ -57,11 +57,12 @@ def session_path_length(session, ref: dict) -> Optional[float]:
     return path_length(np.stack([ref[f][:3, 3] for f in ids])) if len(ids) > 1 else None
 
 
-def run_batch(live: LiveState, caller: WindowCaller) -> LiveState:
-    b = LiveState(live.settings, keep_points=live.keep_points)
+def run_batch(live: LiveState, caller: WindowCaller, only: Optional[list] = None) -> LiveState:
+    """``only`` (L-009): these keyframes of the live map instead of all."""
+    b = LiveState(live.settings, keep_points=live.keep_points and only is None)
     # L-005 (QA L-004 L1): exactly the keyframes the live map holds. After a failed window the live run has fewer than it picked;
     # with all of them the offline path would start from more frames than the live one
-    b.keyframes = [p for p in live.keyframes if p.frame_id in live.glob_c2w]
+    b.keyframes = [p for p in live.keyframes if p.frame_id in live.glob_c2w and (only is None or p.frame_id in only)]
     n_win = live.settings.window.window
     fp0 = caller.frame_points_max
     caller.frame_points_max = int(np.ceil(fp0 / n_win)) * len(b.keyframes)  # same per-frame point budget as the live calls
@@ -263,7 +264,7 @@ def load_report(live: LiveState, last: int = 0) -> dict:
     late = live.late
     return {"load": float(np.median(comp)) / need if comp and need else None, "lane_load": busy / dur if dur else None, "late_policy": late.get("policy"),
             "skipped_windows": late.get("n_windows_skipped", 0), "dropped_keyframes": late.get("n_keyframes_dropped", 0),
-            "dropped_late_frames": late.get("n_frames_dropped_late", 0)}
+            "dropped_late_frames": late.get("n_frames_dropped_late", 0), "late_link_keyframes": late.get("n_keyframes_late_link", 0)}
 
 
 def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] = None) -> dict:

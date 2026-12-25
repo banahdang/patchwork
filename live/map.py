@@ -56,13 +56,16 @@ def agreement(points: np.ndarray, frame: np.ndarray, centres: dict, tol_pct: flo
         r = np.linalg.norm(P - centres[f][:3, 3], axis=1) * tol_pct / 100.0
         lo, hi = max(0, i - neighbours), min(len(order), i + neighbours + 1)
         others = [g for g in order[lo:hi] if g != f]
-        sup = np.zeros(len(idx))
-        for g in others:
+        enough, sup = max(1, min(3, len(others))), np.zeros(len(idx))
+        for g in sorted(others, key=lambda g: abs(order.index(g) - i)):  # nearest first; a point with enough supporting frames needs no more (L-009)
+            q = np.flatnonzero(sup < enough)
+            if not len(q):
+                break
             if g not in trees:
                 trees[g] = cKDTree(points[frame == g])
-            d, _ = trees[g].query(P, k=1, distance_upper_bound=float(r.max()) if len(r) else 0.0, workers=-1)
-            sup += d <= r
-        score[idx] = np.minimum(1.0, sup / max(1, min(3, len(others))))
+            d, _ = trees[g].query(P[q], k=1, distance_upper_bound=float(r.max()), workers=-1)
+            sup[q] += d <= r[q]
+        score[idx] = sup / enough
     return score
 
 

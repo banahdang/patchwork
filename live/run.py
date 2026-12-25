@@ -99,7 +99,7 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
         batch_state: Optional[LiveState] = None, t2: bool = False, anchors: int = 0, segments: Optional[SegmentSettings] = None,
         t2_backend: str = "auto", t2_model: str = STUB_MODEL, t1_model_s: Optional[float] = None, export_gaussians: bool = False,
         accel: Optional[str] = None, preview: int = 0, preview_anchors: int = 2, preview_every: int = 1, kf_interval_s: float = 0.0,
-        send_max_points: int = 40_000, send_format: str = "full") -> dict:
+        send_max_points: int = 40_000, send_format: str = "full", preview_first: int = 0, start_fast: bool = False) -> dict:
     """``segments`` (L-005): refine finished segments beside the stream (``live.schedule``); holds the same frames out as ``t2``.
     ``t2_model`` / ``t1_model_s``: modelled seconds for the CPU stub / for a full window call (examples and tests).
     ``t2`` (L-004): the harness's held-out frames never enter the stream, and the inputs of the refinement after the stream
@@ -110,7 +110,7 @@ def run(session: Path, method: str, out: Path, preset: str = DEFAULT_PRESET, sen
     out.mkdir(parents=True, exist_ok=True)
     extra = dict(overflow=overflow, max_points=max_points, align=align, warm_start=warm_start, late_policy=late_policy, late_frame_s=late_frame_s,
                  input_long_side=input_long_side, anchors=anchors, accel=accel, preview=preview, preview_anchors=preview_anchors,
-                 preview_every=preview_every, kf_interval_s=kf_interval_s)
+                 preview_every=preview_every, kf_interval_s=kf_interval_s, preview_first=preview_first, start_fast=start_fast)
     if preset in PRESETS or preset in PRESET_ALIASES:
         cfg = from_preset(preset, sensitivity=sensitivity, degree=degree, window=window, stride=stride, **extra)
     else:

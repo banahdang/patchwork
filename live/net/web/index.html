@@ -26,7 +26,7 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--ink); font
 #intro ol { margin:0; padding:0; list-style:none; } #intro li { padding:13px 0; border-top:1px solid #2a3438; font-size:18px; } #intro li small { display:block; color:var(--dim); font-size:15px; }
 #intro li.first { color:#ffd98a; font-weight:700; } #intro li.first small { font-weight:400; }
 #warn { color:#ffb0a8; font-size:16px; margin:10px 0 0; } #warn:empty { display:none; }
-#done table { width:100%; border-collapse:collapse; font-size:17px; } #done td { padding:11px 0; border-top:1px solid #2a3438; } #done td:last-child { text-align:right; font-weight:700; font-size:20px; font-variant-numeric:tabular-nums; white-space:nowrap; padding-left:12px; }
+#done table { width:100%; border-collapse:collapse; font-size:17px; } #done .row { position:sticky; bottom:calc(-16px - env(safe-area-inset-bottom)); background:var(--bg); padding:8px 0 calc(16px + env(safe-area-inset-bottom)); margin-bottom:calc(-16px - env(safe-area-inset-bottom)); } #done td { padding:8px 0; border-top:1px solid #2a3438; } #done td:last-child { text-align:right; font-weight:700; font-size:20px; font-variant-numeric:tabular-nums; white-space:nowrap; padding-left:12px; }
 #done td small { display:block; color:var(--dim); font-size:14px; } #donemsg { margin:0 0 14px; color:var(--dim); } #donemsg.bad { color:#ffb0a8; }
 #stats { display:grid; grid-template-columns:repeat(4,1fr); gap:1px; background:#2a3438; font-variant-numeric:tabular-nums; }
 #stats div { background:var(--panel); padding:6px 4px; text-align:center; }
@@ -75,11 +75,15 @@ body.xr, body.xr #app { background:transparent; } body.xr #cam { visibility:hidd
     <p id="donemsg"></p>
     <table>
       <tr><td>보낸 프레임<small id="d-kept"></small></td><td id="d-sent">–</td></tr>
-      <tr><td>첫 점까지<small id="d-prov"></small></td><td id="d-first">–</td></tr>
+      <tr><td>새 사진의 첫 점까지<small id="d-prov"></small></td><td id="d-first">–</td></tr>
+      <tr><td>시작에서 첫 점까지<small id="d-startparts"></small></td><td id="d-start">–</td></tr>
       <tr><td>촬영→화면<small>갱신마다 가장 새 프레임, 중앙값</small></td><td id="d-total">–</td></tr>
       <tr><td>촬영→화면, 모든 키프레임<small>모이기를 기다린 시간 포함</small></td><td id="d-all">–</td></tr>
       <tr><td>전송 왕복<small>중앙값</small></td><td id="d-link">–</td></tr>
       <tr><td>서버 부하율<small id="d-skip"></small></td><td id="d-load">–</td></tr>
+      <tr id="r-late" hidden><td>늦어서 쓰지 않은 사진<small>전송이 멈췄다가 5초 넘게 늦게 온 것</small></td><td id="d-late">–</td></tr>
+      <tr id="r-t2" hidden><td>정제된 구간<small id="d-t2note"></small></td><td id="d-t2">–</td></tr>
+      <tr id="r-acc" hidden><td>라이브와 배치의 불일치<small id="d-accnote"></small></td><td id="d-acc">–</td></tr>
     </table>
     <div class="grow"></div>
     <div class="row"><button id="again" class="main">다시 찍기</button><button id="look">3D 보기</button></div>

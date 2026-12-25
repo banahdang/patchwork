@@ -31,12 +31,19 @@ class MapView {
     this.c = canvas;
     this.gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false });
     this.yaw = 0.5; this.pitch = 0.45; this.zoom = 1;
-    this.clear(); this.dropPreview();
+    this.clear(); this.dropPreview(); this.dropRefined();
     if (this.gl) this.init();
     canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
     canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this.init(); this.dirty = true; requestDraw(); });
     this.gestures();
   }
+  // refined segments (T2): the centres of their splats as green-tinted points; the page does not draw splats
+  applyRefined(h, buf) {
+    const q = new Uint16Array(buf, 0, 3 * h.n), rgb = new Uint8Array(buf, 6 * h.n, 3 * h.n), pos = new Float32Array(3 * h.n), col = new Uint8Array(4 * h.n);
+    for (let k = 0; k < h.n; k++) { for (let d = 0; d < 3; d++) { pos[3 * k + d] = h.origin[d] + q[3 * k + d] * h.step[d]; col[4 * k + d] = rgb[3 * k + d]; } col[4 * k + 3] = 255; }
+    this.ref.set(h.segment, { pos, col, n: h.n, frames: h.n_frames }); this.refDirty = true;
+  }
+  dropRefined() { this.ref = new Map(); this.refN = 0; this.refDirty = true; }
   dropPreview() { this.prov = new Map(); this.provN = 0; this.provDirty = true; }
   // provisional points (quick preview): frame -> positions and colours, all replaced by every preview message
   applyPreview(h, buf) {
@@ -49,6 +56,10 @@ class MapView {
       this.prov.set(f, { pos, col, n }); o += n;
     }
     this.countPreview();
+    if (!this.n && this.provN) { // before the first map: this small world is all there is to look at
+      const cams = new Map((h.cams || []).map((c) => [c[0], c.slice(1)]));
+      this.fit([...this.prov.values()], cams);
+    }
   }
   confirmed(frame) { // a window has taken every keyframe up to this one
     for (const f of [...this.prov.keys()]) if (f <= frame) this.prov.delete(f);
@@ -68,11 +79,11 @@ class MapView {
     const p = gl.createProgram();
     gl.attachShader(p, sh(gl.VERTEX_SHADER, `attribute vec3 a; attribute vec4 c; uniform mat4 m; uniform float s; varying vec4 v;
       void main(){ gl_Position = m*vec4(a,1.0); gl_PointSize = clamp(s/gl_Position.w, 1.5, 9.0); v = c; if (c.a < 0.01) gl_Position = vec4(2.0,2.0,2.0,1.0); }`));
-    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec4 v; uniform float w; void main(){ gl_FragColor = vec4(mix(v.rgb, vec3(1.0,0.78,0.35), w), 1.0); }'));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec4 v; uniform float w; uniform vec3 t; void main(){ gl_FragColor = vec4(mix(v.rgb, t, w), 1.0); }'));
     gl.bindAttribLocation(p, 0, 'a'); gl.bindAttribLocation(p, 1, 'c');
     gl.linkProgram(p);
-    this.p = p; this.um = gl.getUniformLocation(p, 'm'); this.us = gl.getUniformLocation(p, 's'); this.uw = gl.getUniformLocation(p, 'w');
-    this.vp = gl.createBuffer(); this.vc = gl.createBuffer(); this.provDirty = true;
+    this.p = p; this.um = gl.getUniformLocation(p, 'm'); this.us = gl.getUniformLocation(p, 's'); this.uw = gl.getUniformLocation(p, 'w'); this.ut = gl.getUniformLocation(p, 't');
+    this.vp = gl.createBuffer(); this.vc = gl.createBuffer(); this.provDirty = true; this.rp = gl.createBuffer(); this.rc = gl.createBuffer(); this.refDirty = true;
     this.bp = gl.createBuffer(); this.bc = gl.createBuffer(); this.bl = gl.createBuffer();
   }
   apply(h, buf) {
@@ -107,11 +118,12 @@ class MapView {
     if (!h.more) this.confirmed(h.tracking.newest_frame);
     this.fit(); this.dirty = true;
   }
-  fit() {
-    const cams = [...this.cams.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+  fit(only, onlyCams) {
+    const cams = [...(onlyCams || this.cams).entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
     this.path = new Float32Array(cams.flatMap((c) => c.slice(0, 3)));
     const med = (a) => { a.sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; };
     const step = Math.max(1, Math.floor(this.n / 3000)), s = [[], [], []];
+    if (only) for (const v of only) for (let i = 0; i < v.n; i += Math.max(1, Math.floor(v.n / 1500))) for (let d = 0; d < 3; d++) s[d].push(v.pos[3 * i + d]);
     for (let i = 0; i < this.n; i += step) if (this.col[4 * i + 3]) for (let d = 0; d < 3; d++) s[d].push(this.pos[3 * i + d]);
     if (!s[0].length) return;
     const r = s.map((a) => a.slice());
@@ -149,7 +161,7 @@ class MapView {
     const gl = this.gl;
     if (this.c.width !== w || this.c.height !== h) { this.c.width = w; this.c.height = h; }
     gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
-    if (!this.n) return;
+    if (!this.n && !this.provN) return;
     gl.useProgram(this.p);
     if (this.dirty) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.bp); gl.bufferData(gl.ARRAY_BUFFER, this.pos.subarray(0, 3 * this.n), gl.DYNAMIC_DRAW);
@@ -163,22 +175,31 @@ class MapView {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.bp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.bc); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
     gl.uniform1f(this.uw, 0);
-    gl.drawArrays(gl.POINTS, 0, this.n);
-    if (this.provN) { // provisional: tinted yellow until a window confirms them
-      if (this.provDirty) {
-        const pos = new Float32Array(3 * this.provN), col = new Uint8Array(4 * this.provN);
+    if (this.n) gl.drawArrays(gl.POINTS, 0, this.n);
+    const layer = (parts, n, bp, bc, dirty, tint, w, size) => { // extra points over the map
+      if (dirty) {
+        const pos = new Float32Array(3 * n), col = new Uint8Array(4 * n);
         let o = 0;
-        for (const v of this.prov.values()) { pos.set(v.pos, 3 * o); col.set(v.col, 4 * o); o += v.n; }
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.vp); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.vc); gl.bufferData(gl.ARRAY_BUFFER, col, gl.DYNAMIC_DRAW);
-        this.provDirty = false;
+        for (const v of parts) { pos.set(v.pos, 3 * o); col.set(v.col, 4 * o); o += v.n; }
+        gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, bc); gl.bufferData(gl.ARRAY_BUFFER, col, gl.DYNAMIC_DRAW);
       }
-      gl.uniform1f(this.uw, 0.45);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vc); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
-      gl.drawArrays(gl.POINTS, 0, this.provN);
+      gl.uniform1f(this.uw, w); gl.uniform3f(this.ut, ...tint); gl.uniform1f(this.us, h * this.radius * size);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bc); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, n);
       gl.uniform1f(this.uw, 0);
+    };
+    if (this.n && this.ref.size) { // refined segments: green
+      if (this.refDirty) this.refN = [...this.ref.values()].reduce((a, v) => a + v.n, 0);
+      if (this.refN) layer(this.ref.values(), this.refN, this.rp, this.rc, this.refDirty, [0.25, 0.95, 0.55], 0.42, 0.027);
+      this.refDirty = false;
     }
+    if (this.provN) { // provisional: tinted yellow until a window confirms them
+      layer(this.prov.values(), this.provN, this.vp, this.vc, this.provDirty, [1.0, 0.78, 0.35], 0.45, 0.022);
+      this.provDirty = false;
+    }
+    gl.uniform1f(this.us, h * this.radius * 0.022);
     gl.disableVertexAttribArray(1); gl.vertexAttrib4f(1, 1, 0.7, 0.2, 1); gl.disable(gl.DEPTH_TEST);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.bl); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.LINE_STRIP, 0, this.path.length / 3); gl.drawArrays(gl.POINTS, 0, this.path.length / 3);
@@ -211,7 +232,7 @@ window.liveNet = S; // for the headless test and remote debugging
 function reset() {
   Object.assign(S, { ws: null, resume: null, seq: 0, sent: 0, dropped: 0, lost: 0, unacked: new Map(), capT: new Map(), rtt: [], offset: null, maps: 0, previews: 0, nTotal: 0, seen: -1, final: null,
     last: null, tries: 0, wantStop: false, encoding: false, capture: null, gps: null, gpsWatch: null, timers: [], cameraTimeSource: null,
-    lasts: [], firsts: [], prov: new Set(), provPoints: 0, newest: null, tStart: null, maxS: null, hiddenAt: null, skips: 0, skipAt: null, offAt: null, why: '' });
+    lasts: [], firsts: [], prov: new Set(), provPoints: 0, newest: null, tStart: null, maxS: null, hiddenAt: null, skips: 0, skipAt: null, offAt: null, why: '', tTap: null, tCam: null, refined: 0 });
 }
 reset();
 
@@ -251,6 +272,7 @@ function connect() {
       text({ type: 'clock', samples: [[m.t0, m.t1, m.t2, t]] });
     } else if (m.type === 'welcome') {
       S.resume = m.resume; S.tries = 0; S.offAt = null; S.sessionId = m.session_id; S.maxS = m.max_session_s || null; S.standIn = /^SYN-/.test(m.method || ''); /* connection test: made-up 3D */ S.tStart = S.tStart || now();
+      if (!m.resumed && S.tTap != null && S.tCam != null) text({ type: 'start', t_tap: S.tTap, t_camera: S.tCam, t_welcome: t });
       for (let i = 0; i < 8; i++) setTimeout(ping, 40 * i);
       for (const [, b] of [...S.unacked].sort((a, b) => a[0] - b[0])) ws.send(b);
       if (S.wantStop) text({ type: 'stop', last_seq: S.seq - 1 });
@@ -261,7 +283,6 @@ function connect() {
       if (m.result === 'size_changed') say('폰을 돌리면 이어 찍을 수 없습니다. 처음 방향으로 되돌리세요', true);
     } else if (m.type === 'status') { S.status = m; onStatus(m); }
     else if (m.type === 'final') { S.final = m; finish(m); }
-    else if (m.type === 'refined') { /* reserved for the refined segments of T2 (L-005) */ }
     else if (m.type === 'error' && m.code !== 'message') refused = m;
   };
   ws.onclose = () => {
@@ -294,25 +315,37 @@ async function offline() {
 }
 
 function skipping(m) { if (m.skipped_windows > S.skips) { S.skips = m.skipped_windows; S.skipAt = now(); } return S.skipAt != null && now() - S.skipAt < 5000; }
+// frames that wait for their answer: the oldest one tells how long the transport has been standing still, also when no status arrives
+function linkLate() { const k = S.unacked.size ? S.unacked.keys().next().value : null, c = k == null ? null : S.capT.get(k); return c == null ? 0 : now() - c; }
+const LINK_LATE = '전송이 막혀 사진이 늦게 가고 있습니다. 그대로 찍어도 됩니다';
 function onStatus(m) {
   S.lost = m.lost + m.late + Object.values(m.rejected).reduce((a, b) => a + b, 0);
+  if (S.phase === 'stopping') return onAfter(m);
   if (S.phase !== 'running') return;
   if (m.tracking === 'failed') state('서버에서 3D 계산이 실패하고 있습니다', 'bad');
   else if (m.tracking === 'waiting') state('첫 지도를 만드는 중', 'warn');
   else if (m.tracking === 'degraded') state('정렬이 불안정합니다. 옆으로 조금 움직이세요', 'warn');
+  else if (linkLate() > 2500) state(LINK_LATE, 'warn');
+  else if (m.late_cause === 'link') state('늦게 도착한 사진을 따라잡는 중입니다', 'warn');
   else if (m.behind_s > 3) state(`서버가 약 ${Math.round(m.behind_s)}초 밀리고 있습니다`, 'warn');
   else if (skipping(m)) state(`서버가 밀려 최신 사진부터 계산합니다 (건너뜀 ${m.skipped_windows}번)`, 'warn');
   else state('촬영 중', 'ok');
   counters();
 }
 
+function onAfter(m) { // after the stop button: what the server is still doing
+  if (m.after === 'accuracy') state('라이브 결과를 배치와 비교하는 중', 'warn');
+  else if (m.segments && m.refined < m.segments) state(`3D를 정제하는 중 (${m.refined}/${m.segments} 구간)`, 'warn');
+}
+
 function mapTag() {
   const n = (v) => v.toLocaleString('ko-KR');
-  $('maptag').textContent = `${S.standIn ? '연결 시험용 가짜 3D (찍은 장소가 아님)' : '3D 지도'} · 점 ${n(S.nTotal || 0)}개${view.provN ? ` · 노란 점은 잠정 ${n(view.provN)}개` : ''}`;
+  $('maptag').textContent = `${S.standIn ? '연결 시험용 가짜 3D (찍은 장소가 아님)' : '3D 지도'} · 점 ${n(S.nTotal || 0)}개${view.provN ? ` · 노란 점은 잠정 ${n(view.provN)}개` : ''}${view.ref.size ? ` · 초록 점은 정제된 구간 ${view.ref.size}곳` : ''}`;
 }
 
 function onPreview(h, payload, tRecv) {
   view.applyPreview(h, payload);
+  if (view.provN) $('empty').style.display = 'none';
   mapTag();
   raf(() => { view.draw(); raf(() => {
     const t = now(), f = h.frames.length ? h.frames[h.frames.length - 1][0] : null, c = S.capT.get(f);
@@ -326,6 +359,7 @@ function onPreview(h, payload, tRecv) {
 function onMap(buf, tRecv) {
   const [h, payload] = unpack(buf);
   if (h.type === 'preview') return onPreview(h, payload, tRecv);
+  if (h.type === 'refined') { view.applyRefined(h, payload); S.refined = view.ref.size; mapTag(); requestDraw(); return; }
   if (h.type !== 'map') return;
   view.apply(h, payload);
   $('empty').style.display = 'none';
@@ -380,6 +414,7 @@ async function startCamera(o) {
   // another app or the system took the camera: keep what was sent
   stream.getVideoTracks()[0].onended = () => { if (S.phase === 'running') stop('카메라가 꺼져서 여기까지로 마쳤습니다'); };
   let next = 0, live = true;
+  S.tCam = now();
   const grab = (t, meta) => {
     if (!live) return;
     if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(grab); else setTimeout(() => grab(now()), 1000 / 30);
@@ -403,7 +438,8 @@ async function startCamera(o) {
 async function start() {
   if (S.phase !== 'idle') return;
   const run = (S.run || 0) + 1;
-  reset(); S.run = run; show('intro', false); show('done', false); show('set', false); view.clear(); view.dropPreview(); requestDraw(); counters();
+  const tap = now();
+  reset(); S.run = run; S.tTap = tap; show('intro', false); show('done', false); show('set', false); view.clear(); view.dropPreview(); view.dropRefined(); requestDraw(); counters();
   $('empty').style.display = ''; $('maptag').textContent = '3D 지도';
   const o = { mode: $('mode').value, fps: +$('fps').value, side: +$('side').value, quality: +$('quality').value };
   S.capture = o; S.phase = 'connecting';
@@ -414,7 +450,7 @@ async function start() {
   try {
     if (o.mode === 'webxr') {
       const xr = await startXR({ ...o, root: $('app'), room, skip, sendFrame, running: () => S.phase === 'running', onEnd: () => { if (S.phase === 'running') stop(); }, lost: (m) => say(m, true) });
-      o.refType = xr.refType; S.stopCapture = xr.stop; raf = xr.raf;
+      S.tCam = now(); o.refType = xr.refType; S.stopCapture = xr.stop; raf = xr.raf;
       document.body.classList.add('xr');
     } else {
       const off = await startCamera(o);
@@ -430,7 +466,7 @@ async function start() {
   keepAwake();
   if ($('gps').checked && navigator.geolocation) S.gpsWatch = navigator.geolocation.watchPosition((p) => { const c = p.coords;
     S.gps = { t_utc_ms: p.timestamp, lat: c.latitude, lon: c.longitude, alt: c.altitude, h_acc: c.accuracy, v_acc: c.altitudeAccuracy, speed: c.speed, heading: Number.isFinite(c.heading) ? c.heading : null }; }, () => {}, { enableHighAccuracy: true });
-  S.pinger = setInterval(ping, 2000);
+  S.pinger = setInterval(() => { ping(); if (S.phase === 'running' && S.ws && linkLate() > 2500) state(LINK_LATE, 'warn'); }, 2000);
   state('서버에 연결하는 중', 'warn');
   connect();
 }
@@ -461,7 +497,7 @@ function stop(why) {
   if (S.phase !== 'running') return;
   S.phase = 'stopping'; S.wantStop = true;
   closeCapture();
-  state('마지막 부분을 계산하는 중', 'warn'); $('go').disabled = true;
+  state('마지막 부분을 계산하는 중', 'warn'); say('사진은 다 보냈습니다. 정제와 비교까지 1분쯤 걸릴 수 있습니다'); $('go').disabled = true;
   text({ type: 'stop', last_seq: S.seq - 1 });
 }
 function idle() {
@@ -486,6 +522,20 @@ function summary(m) {
   const ln = m.lane || {};
   $('d-load').textContent = ln.load == null ? '–' : ln.load.toFixed(2);
   $('d-skip').textContent = `건너뛴 계산 ${ln.skipped_windows || 0}번 (1 넘으면 밀림)`;
+  const row = (id, on) => { $(id).hidden = !on; };
+  row('r-late', ln.dropped_late_frames > 0); $('d-late').textContent = `${ln.dropped_late_frames || 0}장`;
+  if (ln.dropped_late_frames) $('d-kept').textContent += ` (받은 것 중 ${ln.dropped_late_frames}장은 너무 늦어 쓰지 않음)`;
+  const fp = (m.first_points || {}).session, p = (fp && fp.parts_ms) || {}, sum = (...k) => k.reduce((a, x) => a + (p[x] || 0), 0);
+  $('d-start').textContent = fp ? sec(fp.total_ms) : '–';
+  $('d-startparts').textContent = fp ? `카메라·연결 ${sec(sum('camera_open', 'connect', 'first_capture'))}, 사진 ${fp.n_keyframes}장 모으기 ${sec(sum('frames_wait', 'keyframe_wait'))}, 전송 ${sec(sum('capture_to_send', 'uplink', 'downlink'))}, 서버 ${sec(sum('server_wait', 'server_process', 'server_send_wait'))}` : '';
+  const t2 = m.t2;
+  row('r-t2', !!t2);
+  if (t2) { $('d-t2').textContent = `${t2.ready} / ${t2.closed}곳`;
+    $('d-t2note').textContent = `${t2.latency_median_s == null ? '' : `구간이 끝난 뒤 ${t2.latency_median_s.toFixed(1)}초 (중앙값). `}찍는 동안 ${t2.ready_in_stream}곳. 초록 점으로 표시${t2.left_out ? `, 시간이 모자라 뺀 것 ${t2.left_out}곳` : ''}`; }
+  const ac = m.accuracy, tr = ac && ac.trajectory;
+  row('r-acc', !!ac);
+  if (ac) { $('d-acc').textContent = tr ? `${tr.ate_pct.toFixed(2)} %` : '–';
+    $('d-accnote').textContent = tr ? `경로 길이 기준, 회전 ${tr.are_deg.toFixed(1)}°. 같은 모델끼리의 비교이며 실제 정확도가 아닙니다${ac.warning ? '. 거의 움직이지 않아 값이 부풀려졌습니다' : ''}` : '비교하지 못했습니다'; }
   $('d-link').textContent = S.rtt.length ? sec(median(S.rtt.map((r) => r[0]))) : '–';
   show('done', true);
 }

@@ -10,10 +10,11 @@ Order: model -> server with a random key -> cloudflared quick tunnel -> self che
     PHONE_URL=https://....trycloudflare.com/#t=<key>     only after SELFCHECK=ok; again whenever it changes, and once a minute while nobody films
     SELFCHECK=ok ... | SELFCHECK=fail(<stage>: <reason>)
     SESSION <n>: frames=... e2e_newest_median=... uplink=... server=... downlink=...
+    SESSION <n> server parts: | first point: | t2: | accuracy:     (L-008 / L-009; accuracy = live against one batch call, not against a truth)
     TUNNEL= | MODEL= | UPLOAD= | SERVER_END=             what happened, with the reason when something failed
 
 Photos: received frames exist only in ``<run>/live`` on this machine's own disk and are deleted as soon as their session's
-numbers are written, before the upload. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
+numbers are written (with ``--accuracy`` after the batch call, which has a time limit), before the upload. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
 (``tools/open_data/serve_upload.py``, a separate process) checks that again and refuses otherwise.
 """
 
@@ -40,11 +41,12 @@ from typing import Optional
 
 import numpy as np
 
-from live import options
+from live import accuracy, options
 from live.controls import from_preset
 from live.net.fake_phone import FakePhone, client_tls, session_frames, split_url
 from live.net.server import LiveServer, LiveSession, ServerConfig
 from live.net.ws import USER_AGENT, WsClosed
+from live.refiner import STUB_MODEL
 from live.run import _clean
 from live.window import accel_report, accel_text
 
@@ -254,6 +256,29 @@ def parts_line(name: str, res: dict) -> str:
             (f" previews={shown}/{len(pv)} preview_points={sum(p.get('n_points') or 0 for p in pv)}" if pv else "") + f" lane_load={f(ln.get('lane_load'))} accel={accel_text(res['accel']) if res.get('accel') else '-'}")
 
 
+def first_line(name: str, res: dict) -> Optional[str]:
+    """L-009: tap on Start -> first points, part by part, and the later messages by the way they came."""
+    fp = (res.get("latency") or {}).get("first_points")
+    if not fp:
+        return None
+    s = fp["session"]
+    st = " ".join(f"later_by_{k}={v['total_ms']['median']:.0f}ms({v['n']}x)" for k, v in fp["steady"].items())
+    return f"{name} first point: total={s['total_ms']:.0f}ms from={s['from'].replace(' ', '_')} by={s['via']}({s['n_keyframes']} keyframes) " + " ".join(f"{k}={v:.0f}" for k, v in s["parts_ms"].items()) + f" {st}"
+
+
+def t2_line(name: str, res: dict, off: Optional[str] = None) -> Optional[str]:
+    t = res.get("t2_segments")
+    if not t:
+        return f"{name} t2: off({off})" if off else None
+    s, d = t["summary"], t["t1_delay_ms"]
+    f = lambda v, u="s", k=1: "-" if v is None else f"{v:.{k}f}{u}"  # noqa: E731
+    w, p = d["windows"], d["previews"]
+    return (f"{name} t2: segments_ready={s['ready']}/{s['closed']} in_stream={s['ready_in_stream']} left_out={s['left_out']} failed={s['failed']} keyframes={s['keyframes_refined']} "
+            f"steps={','.join(map(str, s['steps'])) or '-'} latency_median={f(s['latency_median_s'])} after_stream={f(s['after_stream_s'])} "
+            f"t1_delay_mean={f(w['mean_ms'], 'ms', 0)} t1_delay_max={f(w['max_ms'], 'ms', 0)} delayed={w['n_delayed']}/{w['n']} preview_delay_max={f(p['max_ms'], 'ms', 0)}"
+            + (f" error={next((str(x['error'])[:120] for x in t['segments'] if x['error']), '')}" if s["failed"] or s["left_out"] else ""))
+
+
 def short_text(o, n: int = 400):
     """The same JSON value with every text cut: no field of the numbers is long enough to carry a picture."""
     if isinstance(o, str):
@@ -266,7 +291,9 @@ def short_text(o, n: int = 400):
 def write_public(dst: Path, sess: LiveSession, res: dict) -> None:
     """One session's numbers and point map -> the upload folder. No photo, no path of one, no GPS."""
     dst.mkdir(parents=True, exist_ok=True)
-    out = short_text({k: v for k, v in res.items() if k != "session_dir"})
+    out = short_text({k: v for k, v in res.items() if k not in ("session_dir", "accuracy")})
+    if res.get("accuracy"):
+        (dst / "accuracy.json").write_text(json.dumps(short_text(res["accuracy"]), indent=1, ensure_ascii=False), encoding="utf-8")
     out["newest_frame"] = newest_numbers(res.get("latency") or {})
     (dst / "latency.json").write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
     net = Path(res["session_dir"]) / "net"
@@ -376,7 +403,8 @@ class Serve:
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
                            weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
-                           max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2)
+                           max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s,
+                           t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s)
         self.srv = LiveServer(cfg)
         port = await self.srv.start()
         t = time.monotonic()
@@ -391,7 +419,8 @@ class Serve:
         self.log(f"MODEL=ready ({time.monotonic() - t:.0f} s, load {su.get('load_s')} s, warm-up {su.get('warmup_s')} s, warm-up error {su.get('warmup_error')})")
         ws = cfg.settings.window
         self.log(f"ACCEL={accel_text(accel_report(ws.accel, [{'worker': c} for c in (su.get('accel_warmup') or {}).get('calls', [])], self.srv.caller.accel_off))}")
-        self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} late_policy {ws.late_policy}")
+        t2 = "off" if not a.t2 else f"off({self.srv.refiner_error})" if self.srv.refiner is None else f"on({self.srv.refiner.ready.get('backend')}, warm-up {self.srv.refiner.ready.get('warmup_s') or 0:.0f} s{', warm-up error ' + str(self.srv.refiner.ready['warmup_error'])[:200] if self.srv.refiner.ready.get('warmup_error') else ''})"
+        self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} preview_first {ws.preview_first or 'off'} late_policy {ws.late_policy} t2 {t2} accuracy {'on' if a.accuracy else 'off'}")
         self._sink = asyncio.create_task(self._sessions())
         self.tunnel = LocalAddress(port) if a.public == "local" else Tunnel(a.cloudflared, port, self.log, self.run_dir / "logs" / "cloudflared.txt")
         for k in range(2):
@@ -590,8 +619,12 @@ class Serve:
             return
         self.log(session_line(name, res))
         self.log(parts_line(name, res))
+        for ln in (first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None):
+            if ln:
+                self.log(ln)
         if self.checked:
-            self.lines.append({"n": self.n, "session_id": res["session_id"], **newest_numbers(res.get("latency") or {}), "frames": res["source"]["released"], "error": res.get("error")})
+            self.lines.append({"n": self.n, "session_id": res["session_id"], **newest_numbers(res.get("latency") or {}), "frames": res["source"]["released"], "error": res.get("error"),
+                               "t2": (res.get("t2_segments") or {}).get("summary"), "live_vs_batch": {k: ((res.get("accuracy") or {}).get("trajectory") or {}).get(k) for k in ("ate_pct", "are_deg")}})
         await asyncio.get_running_loop().run_in_executor(None, write_public, dst, sess, res)
 
     # ------------------------------------------------------------------ upload, end
@@ -660,14 +693,19 @@ def parse_args(argv=None):
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--max-session-s", type=float, default=300.0)
     ap.add_argument("--t2", action="store_true", help="refine finished segments while no frame waits")
+    ap.add_argument("--t2-after-s", type=float, default=30.0, help="after the phone stopped, refine what is left for at most this long")
+    ap.add_argument("--t2-stub-model", help="cpu only: setup_s,ms_per_step,finish_s of the stand-in")
+    ap.add_argument("--accuracy", action="store_true", help="at the end of a session: live against one batch call on the same frames, then the photos are deleted (live.accuracy)")
+    ap.add_argument("--accuracy-frames", type=int, default=60, help="most keyframes in that call; more: an even sample")
+    ap.add_argument("--accuracy-timeout-s", type=float, default=60.0)
     ap.add_argument("--check-frames", type=int, default=24)
     ap.add_argument("--check-timeout", type=float, default=180.0)
     ap.add_argument("--reach-s", type=float, default=150.0)
     ap.add_argument("--upload-timeout", type=float, default=180.0)
     ap.add_argument("--call-timeout", type=float, default=300.0)
     ap.add_argument("--load-timeout", type=float, default=600.0)
-    ap.add_argument("--late-policy", default="drop", choices=("wait", "drop"), help="when the windows cannot keep up: drop = go on with the newest keyframes "
-                    "(the delay stays bounded), wait = queue them all (the delay grows for as long as somebody films)")
+    ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"), help="when the windows cannot keep up: wait = queue them all (nothing is lost, the delay "
+                    "grows while the load is above 1), drop = go on with the newest keyframes; frames that only a transport stall delayed are kept in both")
     ap.add_argument("--late-frame-s", type=float, default=5.0, help="drop: a frame this much older than now is not used; generous because a slow uplink is not a slow server")
     options.add(ap, net=True)
     a = ap.parse_args(argv)

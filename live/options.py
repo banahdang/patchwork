@@ -26,6 +26,8 @@ def add(ap, net: bool = False) -> None:
     g.add_argument("--preview", type=int, default=0, help="frames of the quick preview call between two windows, e.g. 4; 0 = off")
     g.add_argument("--preview-anchors", type=int, default=2, help="of these, the newest keyframes of the map")
     g.add_argument("--preview-every", type=int, default=1, help="preview when this many keyframes have not been shown yet")
+    g.add_argument("--preview-first", type=int, default=2 if net else 0, help="with --preview: a first preview of so many keyframes before the first window (L-009); 0 = off")
+    g.add_argument("--start-fast", action="store_true", help="until the first map a keyframe about every 0.4 s, also when the picture hardly changes (L-009; other keyframes, so another map)")
     g.add_argument("--kf-interval", type=float, default=0.0, help="a keyframe every so many seconds whatever the picture shows; 0 = the usual rule")
     g.add_argument("--send-max-points", type=int, default=40_000, help="points per map message; the rest follows in the next one")
     g.add_argument("--send-format", default="full", choices=FORMATS, help="full = 14 bytes per point; compact = 9 for a new, 13 for a changed one (16 bit colour)")
@@ -33,7 +35,8 @@ def add(ap, net: bool = False) -> None:
 
 def settings_kw(a, net: bool = False) -> dict:
     """-> keyword arguments of ``live.controls.from_preset``."""
-    out = {"accel": a.accel, "preview": a.preview, "preview_anchors": a.preview_anchors, "preview_every": a.preview_every, "kf_interval_s": a.kf_interval}
+    out = {"accel": a.accel, "preview": a.preview, "preview_anchors": a.preview_anchors, "preview_every": a.preview_every, "kf_interval_s": a.kf_interval,
+           "preview_first": a.preview_first, "start_fast": a.start_fast}
     return {**out, "window": a.window, "stride": a.stride} if net else out
 
 
@@ -78,6 +81,7 @@ def parse_points(text: str) -> list:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m live.options", description="exit 2 with the reason if these settings cannot run")
     add(ap, net=True)
+    ap.set_defaults(preview_first=0)  # the server's own default is passed by the job script
     ap.add_argument("--late-policy", default="wait", choices=("wait", "drop"))
     ap.add_argument("--presets", default="preview")
     ap.add_argument("--warm", type=int, default=0)
@@ -115,7 +119,7 @@ def main(argv=None) -> int:
         print(f"{what}: {exc}", file=sys.stderr)
         return 2
     w = first
-    print(f"window {w.window} stride {w.stride} accel {w.accel or 'off'} preview {w.preview or 'off'} late policy {w.late_policy}")
+    print(f"window {w.window} stride {w.stride} accel {w.accel or 'off'} preview {w.preview or 'off'}{f' (first {w.preview_first})' if w.preview_first else ''} late policy {w.late_policy}")
     return 0
 
 

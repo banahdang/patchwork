@@ -61,7 +61,8 @@ def test_the_default_before_is_still_there(synth, tmp_path):
     """The explicit options give the settings of 3db3c21, so the same digest: the default bundle of then, written out, against ``OLD``."""
     d = json.loads(json.dumps(from_preset("preview", warm_start=3, **OLD).as_dict()))
     assert d["window"] == {"window": 10, "stride": 5, "frame_points_max": 112_500, "warm_start": 3, "late_policy": "wait", "late_frame_s": 1.0, "anchors": 0,
-                           "input_long_side": 0, "preview": 0, "preview_anchors": 2, "preview_every": 1, "accel": ""}
+                           "input_long_side": 0, "preview": 0, "preview_anchors": 2, "preview_every": 1, "accel": "",
+                           "preview_first": 0, "start_fast": False}  # L-009, both off
     assert d["keyframes"] == pytest.approx({"min_dt_s": 0.4375, "max_dt_s": 2.0, "trans_m": 0.275, "rot_deg": 8.5, "img_diff": 0.055})
     old = go(synth, tmp_path / "o")
     new = go(synth, tmp_path / "n", window=None, stride=None, accel=None)
@@ -317,8 +318,9 @@ def test_load_and_skipped_windows_reach_phone_and_log(synth, tmp_path, monkeypat
     from live.net.server import LiveSession
     from live.window import WindowCaller
 
-    a = parse_args(["--mode", "gpu", "--run", "x", "--tag", "t"])
-    assert (a.late_policy, a.late_frame_s) == ("drop", 5.0)
+    assert parse_args(["--mode", "gpu", "--run", "x", "--tag", "t"]).late_policy == "wait"  # L-009 (QA L-008 E1)
+    a = parse_args(["--mode", "gpu", "--run", "x", "--tag", "t", "--late-policy", "drop"])
+    assert a.late_frame_s == 5.0
     real, seen, st0 = WindowCaller._call_inproc, [], LiveSession.status
 
     def slow(self, *a):
@@ -491,7 +493,7 @@ def test_server_options_reach_the_settings():
     for f, a in ((serve_args, ["--mode", "gpu", "--run", "x", "--tag", "t"]), (server_args, ["--out", "x"])):
         o = f([*a, "--accel", "fast", "--preview", "4", "--window", "8", "--stride", "4", "--late-policy", "drop", "--send-format", "compact"])
         assert (o.accel, o.preview, o.window, o.stride, o.late_policy, o.send_format, o.send_max_points) == ("fast", 4, 8, 4, "drop", "compact", 40_000)
-        assert (f(a).accel, f(a).preview, f(a).window, f(a).late_policy, f(a).send_format) == (None, 0, None, "drop" if f is serve_args else "wait", "full")
+        assert (f(a).accel, f(a).preview, f(a).window, f(a).late_policy, f(a).send_format) == (None, 0, None, "wait", "full")
 
 
 def test_worker_that_dies_with_the_switches_goes_on_without(synth, tmp_path, monkeypatch):

@@ -35,11 +35,15 @@
 #   SERVE_MODE=cpu|gpu     cpu = synthetic stand-in (checks camera, transport and page; the 3D is NOT the camera's), gpu = LIVE_METHOD
 #   SERVE_MINUTES=30       time for phones after the self check; 0 = self check only
 #   JOB_TIMEOUT_MIN=60     the platform timeout of this job: everything ends 6 min before it
-#   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments while no frame waits (one more GPU process, untried on a GPU)
+#   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments in the pauses of T1, the rest after the session (one more GPU process)
+#   SERVE_ACCURACY=0       1 = after each session one batch call on its keyframes, live against batch (self-consistency, no ground truth),
+#                          at most 60 s, then the photos are deleted
 #   CLOUDFLARED_VERSION / CLOUDFLARED_SHA256 / CLOUDFLARED_URL   CLOUDFLARED_BIN = a binary that is already there
 #   SERVE_PREVIEW=4        quick preview of 4 frames between two windows (provisional points, yellow on the phone); empty / 0 = off
-#   When the windows cannot keep up the server skips to the newest keyframes (LIVE_LATE_POLICY=drop is the default of this stage only;
-#   wait = queue them); load and skipped windows are in the SESSION lines and on the phone's last screen
+#   When the windows cannot keep up they queue (LIVE_LATE_POLICY=wait, as everywhere; drop = skip to the newest keyframes, but keep those
+#   that only a transport stall delayed); load and skipped windows are in the SESSION lines and on the phone's last screen
+#   LIVE_PREVIEW_FIRST=2   with a preview: first provisional points from so many keyframes, before the first window (0 = off)
+#   LIVE_START_FAST=0      1 = until the first map a keyframe every 0.4 s even if the picture hardly changes (other keyframes, another map)
 #   SERVE_PUBLIC=cloudflared   local = test path without a tunnel (only with NO_UPLOAD=1)
 #
 # L-002 settings (STAGE=live):
@@ -205,6 +209,7 @@ LIVE_PREVIEW="${LIVE_PREVIEW:-}"
 LIVE_PREVIEW_ANCHORS="${LIVE_PREVIEW_ANCHORS:-}"
 LIVE_PREVIEW_EVERY="${LIVE_PREVIEW_EVERY:-}"
 LIVE_LATE_POLICY="${LIVE_LATE_POLICY:-}"
+LIVE_PREVIEW_FIRST="${LIVE_PREVIEW_FIRST:-}"; LIVE_START_FAST="${LIVE_START_FAST:-}"   # L-009
 LIVE_KF_S="${LIVE_KF_S:-}"
 LIVE_SEND_FORMAT="${LIVE_SEND_FORMAT:-}"
 LIVE_SEND_MAX_POINTS="${LIVE_SEND_MAX_POINTS:-}"
@@ -254,15 +259,16 @@ fi
 LIVE_OPTS=()   # L-008: the latency settings as arguments of live.run / live.net.serve; empty when none is set
 if [ "$LIVE_PLAN" = 1 ] || [ "$SERVE_PLAN" = 1 ]; then
   [ -z "$LIVE_ACCEL" ] || [[ "$LIVE_ACCEL" =~ ^[a-z0-9_]+(\+[a-z0-9_]+)*$ ]] || { echo "ERROR: LIVE_ACCEL must be off or switches joined with + like fast or prep+direct (got '$LIVE_ACCEL')" >&2; exit 2; }
-  for _v in LIVE_PREVIEW LIVE_PREVIEW_ANCHORS LIVE_PREVIEW_EVERY LIVE_SEND_MAX_POINTS; do
+  for _v in LIVE_PREVIEW LIVE_PREVIEW_ANCHORS LIVE_PREVIEW_EVERY LIVE_PREVIEW_FIRST LIVE_SEND_MAX_POINTS; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
+  case "$LIVE_START_FAST" in ""|0) ;; 1) LIVE_OPTS+=(--start-fast) ;; *) echo "ERROR: LIVE_START_FAST must be 0 or 1 (got '$LIVE_START_FAST')" >&2; exit 2 ;; esac
   for _v in LIVE_KF_S LIVE_LAT_KF_S; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: $_v must be seconds like 0.5 (got '${!_v}')" >&2; exit 2; }
   done
   case "$LIVE_LATE_POLICY" in ""|wait|drop) ;; *) echo "ERROR: LIVE_LATE_POLICY must be wait or drop (got '$LIVE_LATE_POLICY')" >&2; exit 2 ;; esac
   case "$LIVE_SEND_FORMAT" in ""|full|compact) ;; *) echo "ERROR: LIVE_SEND_FORMAT must be full or compact (got '$LIVE_SEND_FORMAT')" >&2; exit 2 ;; esac
-  for _v in "accel $LIVE_ACCEL" "preview $LIVE_PREVIEW" "preview-anchors $LIVE_PREVIEW_ANCHORS" "preview-every $LIVE_PREVIEW_EVERY" "late-policy $LIVE_LATE_POLICY" \
+  for _v in "accel $LIVE_ACCEL" "preview $LIVE_PREVIEW" "preview-anchors $LIVE_PREVIEW_ANCHORS" "preview-every $LIVE_PREVIEW_EVERY" "preview-first $LIVE_PREVIEW_FIRST" "late-policy $LIVE_LATE_POLICY" \
             "kf-interval $LIVE_KF_S" "send-format $LIVE_SEND_FORMAT" "send-max-points $LIVE_SEND_MAX_POINTS"; do
     [ -z "${_v#* }" ] || LIVE_OPTS+=("--${_v%% *}" "${_v#* }")
   done
@@ -303,7 +309,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   BOOT_ARGS+=(--no-weights)   # only the live method's weights are fetched (step live_weights)
 fi
 if [ "$SERVE_PLAN" = 1 ]; then
-  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"
+  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"
   SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"
   # sha256 from the release notes of cloudflare/cloudflared 2026.10.7 (2026-10-30)
   CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.10.7}"
@@ -311,6 +317,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
   CLOUDFLARED_URL="${CLOUDFLARED_URL:-https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64}"
   CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-}"
   case "$SERVE_MODE" in cpu|gpu) ;; *) echo "ERROR: SERVE_MODE must be cpu or gpu (got '$SERVE_MODE')" >&2; exit 2 ;; esac
+  case "$SERVE_ACCURACY" in 0|1) ;; *) echo "ERROR: SERVE_ACCURACY must be 0 or 1 (got '$SERVE_ACCURACY')" >&2; exit 2 ;; esac
   case "$SERVE_T2" in 0|1) ;; *) echo "ERROR: SERVE_T2 must be 0 or 1 (got '$SERVE_T2')" >&2; exit 2 ;; esac
   for _v in SERVE_MINUTES JOB_TIMEOUT_MIN SERVE_SESSION_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be a whole number (got '${!_v}')" >&2; exit 2; }
@@ -338,7 +345,8 @@ if [ "$LIVE_PLAN" = 1 ] || [ "$SERVE_PLAN" = 1 ]; then   # the values themselves
     _chk+=(--presets "$_presets" --warm "$LIVE_WARM" --l003-grid "$LIVE_GRID" --grid "$LIVE_LAT_GRID${LIVE_LAT_FIRST:+,$LIVE_LAT_FIRST}" --grid-kf "$LIVE_LAT_KF_S" --curve "$LIVE_LAT_CURVE")
     [[ ",$LIVE_RUNS,$LIVE_RUNS_MORE," == *,anchor,* ]] && _chk+=(--anchors "$LIVE_ANCHORS")
   else
-    _chk+=(--warm 3); [ -n "$LIVE_LATE_POLICY" ] || _chk+=(--late-policy drop)
+    _chk+=(--warm 3)
+    [ -n "$LIVE_PREVIEW" ] && [ "$LIVE_PREVIEW" != 0 ] && [ -z "$LIVE_PREVIEW_FIRST" ] && _chk+=(--preview-first 2)
   fi
   if [ ! -f "$_root/live/options.py" ]; then
     LIVE_CHECK="NOT checked: no code next to this script yet"; echo "WARNING: live settings $LIVE_CHECK" >&2
@@ -441,7 +449,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   [ "$LIVE_PLAN" = 1 ] && [ -n "$LIVE_LAT_GRID" ] && echo "live latency grid: every scene $LIVE_LAT_GRID first scene ${LIVE_LAT_FIRST:-nothing more} curve=${LIVE_LAT_CURVE:-none} keyframe every ${LIVE_LAT_KF_S} s timeout $LIVE_LAT_TIMEOUT_S s"
   [ -n "${LIVE_CHECK:-}" ] && echo "live settings: $LIVE_CHECK"
   [ "${#LIVE_OPTS[@]}" -gt 0 ] && echo "live latency options: ${LIVE_OPTS[*]}"
-  [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
+  [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 accuracy=$SERVE_ACCURACY public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -871,6 +879,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
     [ "$SERVE_MODE" = gpu ] || cd "$PW_REPO" || return 1
     [ "$SERVE_MODE" = gpu ] && [ -n "$LIVE_WEIGHTS" ] && args+=(--weights "$LIVE_WEIGHTS")
     [ "$SERVE_T2" = 1 ] && args+=(--t2)
+    [ "$SERVE_ACCURACY" = 1 ] && args+=(--accuracy)
     args+=("${LIVE_OPTS[@]}")
     [ -n "$LIVE_WINDOW" ] && args+=(--window "$LIVE_WINDOW")
     [ -n "$LIVE_STRIDE" ] && args+=(--stride "$LIVE_STRIDE")

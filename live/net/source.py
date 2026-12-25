@@ -24,7 +24,7 @@ from typing import Iterator, Optional
 from live.net.protocol import FrameIn
 from live.net.recorder import SessionRecorder
 from live.net.timing import ClockSync
-from live.source import FramePacket, ReplaySource, StreamSource
+from live.source import FramePacket, LinkDelay, ReplaySource, StreamSource
 
 
 class NetworkSource(StreamSource):
@@ -42,6 +42,8 @@ class NetworkSource(StreamSource):
         self.closed = False
         self.taken = 0  # by the pipeline
         self.idle = None  # called in the pipeline thread while no frame waits -> did it do something? (T2 pieces)
+        self.link = LinkDelay()
+        self.stalled_at = -float("inf")  # server ms of the last frame that came much later than usual
         self.stats = {"received": 0, "released": 0, "duplicate": 0, "late": 0, "lost": 0, "reordered": 0, "rejected": {}}
         self.lost: list = []
 
@@ -123,7 +125,10 @@ class NetworkSource(StreamSource):
         self._last_t, self._last_arrival = f.t, a
         image = self.rec.store(f, a, t_recv, now)
         self.stats["released"] += 1
-        self.q.put(FramePacket(f.seq, f.t, image, a, f.c2w(), f.intrinsics, {"t_recv_ms": t_recv}))
+        p = FramePacket(f.seq, f.t, image, a, f.c2w(), f.intrinsics, {"t_recv_ms": t_recv})
+        if self.link.add(p):
+            self.stalled_at = now
+        self.q.put(p)
 
     def finish(self, last_seq: Optional[int], now: float) -> None:
         """The phone said stop: close once every frame up to ``last_seq`` is in or given up."""
@@ -145,7 +150,10 @@ class NetworkSource(StreamSource):
         while True:
             if self.q.empty() and self.idle is not None and self.idle():
                 continue  # one piece of other work was done; look for a frame again
-            p = self.q.get()
+            try:
+                p = self.q.get(timeout=0.05 if self.idle else None)  # what does not fit now may fit in a moment (L-009)
+            except queue.Empty:
+                continue
             if p is None:
                 return
             self.taken += 1

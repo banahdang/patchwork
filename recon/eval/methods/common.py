@@ -256,6 +256,20 @@ def output_from_pointmaps(
     model_input=None,  # T-016b: the tensor/array that actually went into the model for the FIRST frame (preview only)
     conf: Optional[np.ndarray] = None,  # L-003: (N,H,W) model confidence, only stored with the pixel-lattice points
 ) -> MethodOutput:
+    if wrapper_output() == "frame_points":
+        # L-002 (live resident worker): per-frame points only, inside the timed postprocess; no point -> Gaussian rule and
+        # no diagnostics (both are per-call costs the live map does not use). Default "full" is unchanged.
+        fp_max = frame_points_max()
+        if fp_max <= 0:
+            raise ValueError("PW_WRAPPER_OUTPUT=frame_points needs PW_FRAME_POINTS_MAX > 0")
+        z3 = np.zeros((0, 3))
+        g = Gaussians(z3, z3.copy(), np.zeros((0, 4)), np.zeros(0), z3.copy())
+        ex = dict(extra or {})
+        ex["point_to_gaussian"] = {"skipped": "PW_WRAPPER_OUTPUT=frame_points (live)"}
+        out = MethodOutput([p.frame_id for p in prepped], c2w_gl, [p.to_full(k) for p, k in zip(prepped, k_model)], g, ex)
+        out.frame_points = thinned_frame_points(prepped, world_pts, c2w_gl, k_model, mask, fp_max)
+        out.frame_points.update(frame_grid(world_pts, mask, conf, [int(q.frame_id) for q in prepped], frame_grid_max()))
+        return out
     pts, cols, depth, focal, dist, fidx = [], [], [], [], [], []
     for i, p in enumerate(prepped):
         m = mask[i]
@@ -272,20 +286,6 @@ def output_from_pointmaps(
     P = np.concatenate(pts)
     keep = np.concatenate(depth) > 0
     args = (P[keep], np.concatenate(cols)[keep], np.concatenate(depth)[keep], np.concatenate(focal)[keep], np.concatenate(dist)[keep])
-    if wrapper_output() == "frame_points":
-        # L-002 (live resident worker): per-frame points only, inside the timed postprocess; no point -> Gaussian rule and
-        # no diagnostics (both are per-call costs the live map does not use). Default "full" is unchanged.
-        fp_max = frame_points_max()
-        if fp_max <= 0:
-            raise ValueError("PW_WRAPPER_OUTPUT=frame_points needs PW_FRAME_POINTS_MAX > 0")
-        z3 = np.zeros((0, 3))
-        g = Gaussians(z3, z3.copy(), np.zeros((0, 4)), np.zeros(0), z3.copy())
-        ex = dict(extra or {})
-        ex["point_to_gaussian"] = {"skipped": "PW_WRAPPER_OUTPUT=frame_points (live)"}
-        out = MethodOutput([p.frame_id for p in prepped], c2w_gl, [p.to_full(k) for p, k in zip(prepped, k_model)], g, ex)
-        out.frame_points = frame_points(args, np.concatenate(fidx)[keep], [int(q.frame_id) for q in prepped], fp_max)
-        out.frame_points.update(frame_grid(world_pts, mask, conf, [int(q.frame_id) for q in prepped], frame_grid_max()))
-        return out
     rule, alt = p2g_rules()
     g, info = points_to_gaussians(*args, rule=rule)
     ex = dict(extra or {})
@@ -384,6 +384,30 @@ def frame_points(args, frame_index: np.ndarray, frame_ids: Sequence[int], max_to
     return {"points": P[sel].astype(np.float32), "colors": (np.clip(C[sel], 0, 1) * 255).round().astype(np.uint8),
             "radius": (D[sel] / Fo[sel]).astype(np.float32), "frame": np.asarray(frame_ids, np.int64)[frame_index[sel]],
             "stride": np.array([k])}
+
+
+def thinned_frame_points(prepped: Sequence[Prepped], world_pts: np.ndarray, c2w_gl: np.ndarray, k_model: Sequence[dict], mask: np.ndarray, max_total: int) -> dict:
+    """L-009: what ``frame_points`` gives for the same frames, without first building colour, focal length and distance of every valid
+    pixel (2 million in a window of 10) to keep one in about 18 of them. Same points, colours, frames and stride; ``radius`` within the
+    last digit of float32."""
+    keep, deps = [], []
+    for i in range(len(prepped)):
+        a, b, c, d = np.linalg.inv(cv.gl_c2w_to_cv_c2w(c2w_gl[i]))[2]
+        X = np.asarray(world_pts[i]).reshape(-1, 3)
+        z = sum(np.multiply(X[:, j], v, dtype=np.float64) for j, v in enumerate((a, b, c))) + d
+        idx = np.flatnonzero(mask[i].reshape(-1) & (z > 0))
+        keep.append(idx)
+        deps.append(z)
+    k = max(1, int(np.ceil(sum(map(len, keep)) / max(int(max_total), 1))))
+    pts, cols, rad, fr = [], [], [], []
+    for i, p in enumerate(prepped):
+        s = keep[i][::k]
+        pts.append(np.asarray(world_pts[i]).reshape(-1, 3)[s].astype(np.float32))
+        c = p.array.reshape(-1, 3)[s] if p.array.shape[:2] == mask[i].shape else np.zeros((len(s), 3))
+        cols.append((np.clip(c, 0, 1) * 255).round().astype(np.uint8))
+        rad.append((deps[i][s] / (0.5 * (k_model[i]["fx"] + k_model[i]["fy"]))).astype(np.float32))
+        fr.append(np.full(len(s), int(p.frame_id), np.int64))
+    return {"points": np.concatenate(pts), "colors": np.concatenate(cols), "radius": np.concatenate(rad), "frame": np.concatenate(fr), "stride": np.array([k])}
 
 
 def confidence_mask(conf: np.ndarray, percentile: Optional[float] = None, threshold: Optional[float] = None) -> np.ndarray:

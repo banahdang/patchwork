@@ -62,6 +62,8 @@ class WindowSettings:
     preview: int = 0  # L-008: frames of the quick preview call between two windows (live.preview); 0 = off
     preview_anchors: int = 2  # of these, the newest keyframes of the map (the preview is aligned on them)
     preview_every: int = 1  # preview when this many keyframes have not been shown yet
+    preview_first: int = 0  # L-009: a preview of the first keyframes (so many) before the first window; 0 = off
+    start_fast: bool = False  # L-009: until the first map a keyframe every min_dt_s, also when the picture hardly changes
     accel: str = ""  # L-008: speed switches the wrapper is asked for (recon.eval.methods.accel), "" = none; what ran is in the result ("accel")
 
 
@@ -101,7 +103,7 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
              stride: int | None = None, overflow: str = "coarsen", max_points: int | None = None,
              align: str = "centres+depth", warm_start: int = 0, late_policy: str = "wait", late_frame_s: float = 1.0,
              input_long_side: int | None = None, anchors: int = 0, preview: int = 0, preview_anchors: int = 2, preview_every: int = 1,
-             accel: str | None = None, kf_interval_s: float = 0.0) -> Settings:
+             accel: str | None = None, kf_interval_s: float = 0.0, preview_first: int = 0, start_fast: bool = False) -> Settings:
     """``accel``: None = ``DEFAULT_ACCEL``, "" or "off" = the plain wrapper. ``kf_interval_s`` (L-008): a keyframe every so many seconds whatever the picture shows (the pace of the phone test, 0.5)."""
     s, d = _clip01(sensitivity), _clip01(degree)
     kf = KeyframeSettings(
@@ -148,10 +150,13 @@ def settings(sensitivity: float = 0.5, degree: float = 0.5, preset: str = "custo
     pv, pa, pe = int(preview or 0), int(preview_anchors), int(preview_every)
     if pv and not (1 <= pa < pv <= n and pe >= 1):
         raise ValueError(f"preview needs 1 <= preview_anchors < preview <= window and preview_every >= 1 (got {pa}, {pv}, {n}, {pe})")
+    pf = int(preview_first or 0) if pv else 0
+    if pf and not 2 <= pf <= pv:
+        raise ValueError(f"preview_first must be 0 (off) or 2..preview (got {pf}, {pv})")
     accel = canonical("" if accel == "off" else DEFAULT_ACCEL if accel is None else accel)
     ws = WindowSettings(window=n, stride=st, frame_points_max=int(round(lerp(2_500, 20_000, d))) * n, warm_start=ws_,
                         late_policy=late_policy, late_frame_s=float(late_frame_s), anchors=an, input_long_side=side,
-                        preview=pv, preview_anchors=pa, preview_every=pe, accel=accel)
+                        preview=pv, preview_anchors=pa, preview_every=pe, accel=accel, preview_first=pf, start_fast=bool(start_fast))
     ph = {
         "representation": {"value": "points" if d < 0.5 else ("points+gaussians" if d < 0.85 else "gaussians"), "applied": False,
                            "note": "L3 (incremental splats)"},

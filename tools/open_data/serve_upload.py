@@ -38,6 +38,7 @@ ALLOWED = {  # name -> (what it is, largest size)
     r"serve\.log": ("서버가 찍은 줄 (접속 열쇠는 지움)", 3 * MIB),
     r"serve_status\.json": ("실행 요약: 세션별 지연, 자기 점검 결과", 1 * MIB),
     SESSION + r"latency\.json": ("지연 분해, 창별 기록, 폰 기종과 브라우저 이름", 8 * MIB),
+    SESSION + r"accuracy\.json": ("라이브와 배치의 불일치 수치 (기준값과 비교한 정확도가 아님)", 64 * KIB),
     SESSION + r"run\.json": ("설정과 결과 지문(digest)", 64 * KIB),
     SESSION + r"clock\.json": ("시계 맞춤용 핑 시각", 1 * MIB),
     SESSION + r"map_points\.npz": ("점 지도 (위치, 색, 신뢰도)", 12 * MIB),

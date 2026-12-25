@@ -78,6 +78,25 @@ class ClockSync:
                 "note": "a constant up/down asymmetry d shifts the offset by d/2 and cannot be seen; uplink+downlink and total are unaffected"}
 
 
+def t2_delay(updates: dict, frames: dict, spans: list, previews: dict) -> dict:
+    """L-009: how long T1 calls waited for T2 work that was already running. ``spans`` = [start, end, ...] of the T2 pieces (server clock, ms); a
+    call was due when its newest frame was there. Overlap of [due, start] with the pieces = the wait T2 caused, ms."""
+    def wait(due, start):
+        return sum(max(0.0, min(start, s[1]) - max(due, s[0])) for s in spans)
+
+    def due(new, more=None):
+        return max([frames[f]["t_recv"] for f in new if f in frames] + ([more] if more else []), default=None)
+
+    out = {}
+    for name, calls in (("windows", [(due(u["new"], u["due"]), u["start"]) for u in updates.values()]),
+                        ("previews", [(due(p["new"]), p["start"]) for p in previews.values()])):
+        w = [wait(a, b) for a, b in calls if a is not None]
+        out[name] = {"n": len(w), "n_delayed": sum(x > 1.0 for x in w), "median_ms": float(np.median(w)) if w else None, "mean_ms": float(np.mean(w)) if w else None,
+                     "max_ms": max(w, default=None)}
+    out["definition"] = "time between 'due' (newest frame at the server) and the start of the call during which a T2 piece was running"
+    return out
+
+
 def _stats(v) -> Optional[dict]:
     a = np.asarray([x for x in v if x is not None], float)
     if not len(a):
@@ -93,6 +112,7 @@ class LatencyLog:
         self.frames: dict = {}  # seq -> {t_capture, t_send (phone), t_recv (server), bytes}
         self.updates: dict = {}  # update -> {new, start, ready, status (server)}
         self.sends: list = []  # {covers, t_send, n, bytes, t_recv, t_shown}
+        self.phone: dict = {}  # L-009: t_tap, t_camera, t_welcome on the phone clock
         self.previews: dict = {}  # preview id -> {new, start, ready, parts, t_send, n, bytes, t_recv, t_shown}
 
     def frame(self, seq: int, t_capture: float, t_send: float, t_recv: float, nbytes: int) -> None:
@@ -170,6 +190,54 @@ class LatencyLog:
             out.append(row)
         return out
 
+    def _legs(self, f: int, start: float, ready: float, t_send: float, t_recv: float, t_shown: float) -> dict:
+        """Captured -> drawn of one frame through one message (map or preview); the same legs as ``rows``."""
+        fr = self.frames[f]
+        o = self.clock.offset(fr["t_send"]) or 0.0
+        return {"capture_to_send": fr["t_send"] - fr["t_capture"], "uplink": fr["t_recv"] - o - fr["t_send"], "server_wait": start - fr["t_recv"], "server_process": ready - start,
+                "server_send_wait": t_send - ready, "downlink": t_recv - (t_send - o), "display": t_shown - t_recv}
+
+    def events(self) -> list:
+        """Every message that put frames on the screen for the first time, in the order it was drawn: {via, new, legs of its newest one}."""
+        ev = [("preview", p["t_shown"], p["new"], p["start"], p["ready"], p) for p in self.previews.values() if p["t_shown"] is not None and p["new"]]
+        done = [s for s in self.sends if s["t_shown"] is not None]
+        for k, u in self.updates.items():
+            s = min((s for s in done if s["covers"] >= k), key=lambda s: s["t_shown"], default=None)
+            if s is not None and u["new"]:
+                ev.append(("window", s["t_shown"], u["new"], u["start"], u["ready"], s))
+        seen, out = set(), []
+        for via, shown, new, start, ready, s in sorted(ev, key=lambda e: e[1]):
+            fresh = [f for f in new if f not in seen and f in self.frames]
+            seen.update(fresh)
+            if fresh:
+                f = max(fresh)
+                out.append({"via": via, "frame": f, "fresh": fresh, "t_shown": shown, "legs_ms": self._legs(f, start, ready, s["t_send"], s["t_recv"], shown)})
+        return out
+
+    def first_points(self) -> Optional[dict]:
+        """L-009: what "first points" consists of. ``session`` = from the tap on Start to the first points on the screen, one number per
+        part; ``steady`` = per message after that, separately for keyframes that a preview showed first and those that came with their window."""
+        ev = self.events()
+        if not ev:
+            return None
+        a, first = ev[0], min(self.frames)
+        cap = lambda f: self.frames[f]["t_capture"]  # noqa: E731
+        order = sorted(self.frames)
+        n = len(a["fresh"])
+        kth = order[min(n, len(order)) - 1]  # the frame that would have completed the set if every frame had become a keyframe
+        ph = self.phone
+        parts = {"camera_open": ph["t_camera"] - ph["t_tap"], "connect": ph["t_welcome"] - ph["t_camera"], "first_capture": cap(first) - ph["t_welcome"]} if len(ph) == 3 else {}
+        parts.update(frames_wait=cap(kth) - cap(first), keyframe_wait=cap(a["frame"]) - cap(kth), **a["legs_ms"])
+        steady = {}
+        for via in ("preview", "window"):
+            e = [x for x in ev[1:] if x["via"] == via]
+            if e:
+                steady[via] = {"n": len(e), "total_ms": _stats([sum(x["legs_ms"].values()) for x in e]), "legs_ms": {k: _stats([x["legs_ms"][k] for x in e]) for k in LEGS}}
+        return {"session": {"total_ms": sum(parts.values()), "from": "tap on start" if len(ph) == 3 else "first capture", "via": a["via"], "n_keyframes": n, "parts_ms": parts},
+                "steady": steady,
+                "definition": {"frames_wait": "waiting until as many frames were taken as the first call needs", "keyframe_wait": "further waiting because some of them were not chosen as keyframes",
+                               "others": "legs of the newest frame of the first message, see legs_ms"}}
+
     def result(self) -> dict:
         rows = self.rows()
         full = [r for r in rows if r["total_ms"] is not None]
@@ -196,6 +264,7 @@ class LatencyLog:
             "server_breakdown": {"unit": "s", "clock": "server clock, measured", "parts": list(breakdown.PARTS), "newest_frame": breakdown.summary(sec(newest.values())),
                                  "all_keyframes": breakdown.summary(sec(full))},
             **extra,
+            "first_points": self.first_points(),
             "transport_ms": _stats([r["legs_ms"]["uplink"] + r["legs_ms"]["downlink"] for r in full if r["legs_ms"]["uplink"] is not None]),
             "n_frames": len(rows), "n_keyframes": sum(r["keyframe"] for r in rows), "n_shown": len(full),
             "bytes": {"frame": _stats([r["bytes"] for r in rows]), "map_message": _stats([s["bytes"] for s in self.sends]),

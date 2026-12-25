@@ -26,7 +26,7 @@ from typing import Optional
 
 import numpy as np
 
-from live import options
+from live import accuracy, options
 from live.breakdown import compute_parts
 from live.controls import PRESETS, Settings, from_preset
 from live.evaluate import load_report
@@ -35,12 +35,12 @@ from live.net import protocol as P
 from live.net.observe import ObservedCaller, run_observed
 from live.net.recorder import SessionRecorder
 from live.net.source import NetworkSource
-from live.net.timing import ClockSync, LatencyLog, server_ms
+from live.net.timing import ClockSync, LatencyLog, server_ms, t2_delay
 from live.net.ws import WebSocket, WsClosed, parse_headers, upgrade_response
 from live.preview import PREVIEW_INDEX, quality
 from live.publish import map_snapshot
 from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
-from live.schedule import IdleScheduler, SegmentSettings, job_of
+from live.schedule import BudgetScheduler, SegmentSettings, job_of
 from live.window import accel_report
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -92,6 +92,12 @@ class ServerConfig:
     keep_finals: int = 8  # finished sessions whose result a phone can still fetch
     t2: bool = False  # refine finished segments while no frame waits (one more GPU process)
     t2_backend: str = "auto"
+    t2_model: Optional[str] = None  # stub only: its modelled seconds, which it then really takes
+    t2_after_s: float = 30.0  # after the phone stopped: refine what is left for at most this long
+    t2_points: int = 8000  # of a refined segment, sent to the phone
+    accuracy: bool = False  # L-009: at the end of a session, live against one batch call (live.accuracy)
+    accuracy_frames: int = 60
+    accuracy_timeout_s: float = 60.0
 
 
 class AuthGuard:
@@ -128,6 +134,17 @@ class _Images:
         return self.folder / f"{int(f):06d}.jpg"
 
 
+def refined_points(folder: Path, cap: int) -> tuple:
+    """A refined segment as points for the phone: centres and base colours of its solid splats, an even sample. (points, colours, number of splats)"""
+    from recon.eval.gaussians import SH_C0, read_ply
+
+    g = read_ply(folder / "gaussians.ply")
+    size = g.log_scales.max(1)
+    i = np.flatnonzero((g.opacity_logit > 0.0) & (size <= np.quantile(size, 0.98)) & np.isfinite(g.means).all(1))  # opacity > 0.5, without the few huge ones
+    i = i[:: max(1, int(np.ceil(len(i) / cap)))]
+    return g.means[i], (np.clip(g.sh0[i] * SH_C0 + 0.5, 0, 1) * 255).round().astype(np.uint8), len(g)
+
+
 class LiveSession:
     """One capture: outlives a dropped connection for ``resume_timeout_s``."""
 
@@ -160,6 +177,11 @@ class LiveSession:
         self.busy_since: Optional[float] = None
         self.last_load: Optional[float] = None  # ms of the last window call
         self.lane: dict = {}  # load of the last windows, what was skipped (live.evaluate.load_report), set by the pipeline thread
+        self.sched: Optional[BudgetScheduler] = None  # L-009, set by the pipeline thread
+        self.refined: list = []  # messages of the refined segments, for a phone that comes back
+        self.refining: set = set()  # tasks that read and send one
+        self.after: Optional[str] = None  # what is computed after the stream: t2 | accuracy
+        self.accuracy: Optional[dict] = None
         self.done = asyncio.Event()
         self.stopped_by = None
         self.events: list = []
@@ -176,7 +198,7 @@ class LiveSession:
         c.on_call = self._on_call
         try:
             kw = {}
-            if self.server.refiner is not None:
+            if self.server.refiner is not None and self.server.refiner.alive:
                 kw = {"keep_points": True, "scheduler": self._t2}
             if self.cfg.settings.window.preview:
                 kw["on_preview"] = self._on_preview
@@ -188,7 +210,7 @@ class LiveSession:
             c.on_call = None
             self.loop.call_soon_threadsafe(self.pipeline_done.set)
 
-    def _t2(self, st) -> IdleScheduler:
+    def _t2(self, st) -> BudgetScheduler:
         from types import SimpleNamespace
 
         from live.refine import link_images, write_initial
@@ -201,7 +223,32 @@ class LiveSession:
             write_initial(d / "init", st, seg.ids)
             link_images(d / "train", sess, seg.ids)
 
-        return IdleScheduler(cfg, st.telemetry, w, write, job_of(root, cfg), w.ready.get("backend") == "stub")
+        def load():
+            r = load_report(st, 5)
+            return max(r["lane_load"] or 0.0, r["load"] or 0.0)
+
+        def ready(seg):
+            self.loop.call_soon_threadsafe(self._send_refined, seg, root / "live" / f"seg{seg.index}" / "out")
+
+        self.sched = BudgetScheduler(cfg, st, w, write, job_of(root, cfg), w.ready.get("backend") == "stub", server_ms, load, self.cfg.t2_after_s, ready,
+                                     lambda: self.server.stopping)
+        return self.sched
+
+    def _send_refined(self, seg, folder: Path) -> None:
+        async def go():
+            try:
+                P_, C, n = await self.loop.run_in_executor(None, refined_points, folder, self.cfg.t2_points)
+                info = {"segment": seg.index, "frame_range": [min(seg.new_ids), max(seg.new_ids)], "n_frames": len(seg.new_ids), "n_splats": n, "steps": seg.real["steps"],
+                        "t2_latency_s": (seg.real["ready"] - seg.real["closed"]) / 1000.0}
+                msg = P.pack(*P.encode_refined(info, P_, C))
+                self.refined.append(msg)
+                await self._send(msg)
+            except Exception as exc:  # noqa: BLE001 - the segment is refined, only its picture is missing
+                self.events.append({"t": server_ms(), "event": "refined_not_sent", "index": seg.index, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+
+        t = asyncio.create_task(go())
+        self.refining.add(t)
+        t.add_done_callback(self.refining.discard)
 
     def _on_call(self, what: str, index: int, t: float, res) -> None:
         if index >= PREVIEW_INDEX:  # an extra: a failed one says nothing about the map
@@ -272,6 +319,8 @@ class LiveSession:
             self.new_map.set()
         if self.layer is not None:
             self.new_preview.set()
+        for msg in list(self.refined):
+            await self._send(msg, ws)
 
     def detach(self, ws: WebSocket) -> None:
         if self.ws is ws:
@@ -307,6 +356,10 @@ class LiveSession:
         elif k == "preview_shown":
             if self.log.preview_shown(int(P.num(m, "preview_id", 0)), P.num(m, "t_recv", 0), P.num(m, "t_shown", 0)):
                 self.preview_shown.set()
+        elif k == "start":
+            t0 = [P.num(m, x, 0, P.MAX_PHONE_MS) for x in ("t_tap", "t_camera", "t_welcome")]
+            if t0 == sorted(t0):
+                self.log.phone = dict(zip(("t_tap", "t_camera", "t_welcome"), t0))
         elif k == "stop":
             self.stopped_by = "phone"
             last = m.get("last_seq")
@@ -363,11 +416,23 @@ class LiveSession:
     def status(self, now: float) -> dict:
         s = self.src.stats
         fps = (self.rec.hello.get("capture") or {}).get("fps") or 2
-        return {"type": "status", "load": self.lane.get("load"), "late_policy": self.cfg.settings.window.late_policy, "skipped_windows": self.lane.get("skipped_windows", 0),
+        done, of = self.sched.progress() if self.sched is not None else (0, 0)
+        return {"type": "status", "late_cause": self._late_cause(now), "refined": done, "segments": of, "after": self.after or ("map" if self.src.closed else None), "load": self.lane.get("load"), "late_policy": self.cfg.settings.window.late_policy, "skipped_windows": self.lane.get("skipped_windows", 0),
                 "behind_s": self.src.backlog / max(0.1, float(fps)), "t_server": now, "received": s["received"], "released": s["released"], "lost": s["lost"], "late": s["late"],
                 "rejected": s["rejected"], "backlog": self.src.backlog, "busy_ms": None if self.busy_since is None else now - self.busy_since,
                 "last_call_ms": self.last_load, "failed_calls": self.failed_calls,
                 "tracking": "failed" if self.failed_calls >= 2 else (self.snap.tracking["state"] if self.snap else "waiting")}
+
+    def _late_cause(self, now: float) -> Optional[str]:
+        """Why the picture on the phone lags, if it does: ``link`` = the frames came late (or do not come), ``server`` = the windows cannot keep up."""
+        s, fps = self.src, (self.rec.hello.get("capture") or {}).get("fps") or 2
+        if s.stats["received"] and not s.closed and now - self.last_frame > max(1500.0, 3000.0 / fps):
+            return "link"  # nothing arrives
+        if self.lane.get("load") is not None and self.lane["load"] >= 1.0:
+            return "server"
+        if now - s.stalled_at < 4000.0 or (s.backlog and now - s.stalled_at < 20_000.0):
+            return "link"  # a burst after a stall, and until it is worked off
+        return "server" if s.backlog / fps > 3 else None
 
     async def _map_sender(self) -> None:
         """Newest snapshot only, one message at a time: the next one leaves when the last was shown (or after 3 s)."""
@@ -422,6 +487,17 @@ class LiveSession:
             if self.ws is None or self.snap is None or (self.covered >= self.snap.update and self.shown.is_set()):
                 break
             await asyncio.sleep(0.05)
+        if self.refining:
+            await asyncio.wait(set(self.refining), timeout=20.0)
+        extra = None
+        if self.cfg.accuracy:
+            self.after = "accuracy"
+            try:
+                extra = await self._accuracy()
+            except Exception as exc:  # noqa: BLE001 - the session must end and its photos go
+                traceback.print_exc()
+                self.accuracy = {"schema": accuracy.SCHEMA, "status": "FAILED", "why": type(exc).__name__}
+        self.after = "save"
         try:
             result = await self.loop.run_in_executor(None, self.save)
         except Exception as exc:  # noqa: BLE001
@@ -431,16 +507,46 @@ class LiveSession:
         final = P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
                                 "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
                                 "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms"),
-                                "lane": result.get("lane"), "accel": result.get("accel"),
+                                "lane": result.get("lane"), "accel": result.get("accel"), "first_points": lat.get("first_points"), "t2": (result.get("t2_segments") or {}).get("summary"),
+                                "t2_t1_delay_ms": ((result.get("t2_segments") or {}).get("t1_delay_ms") or {}).get("windows"), "accuracy": self.accuracy,
                                 **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {})}))
         self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
         await self._send(final)
         self.server.last_result = result
+        self.server.results.put_nowait((self, result))  # whoever reads it deletes the photos: before anything below
+        if extra is not None and not extra.done():
+            await asyncio.wait({extra})  # it still holds the model: no new session before it is back
+        await self.server.revive()
         self.server.session = None
-        self.server.results.put_nowait((self, result))
         self.done.set()
         for t in self.tasks[:-1]:
             t.cancel()
+
+    async def _accuracy(self) -> Optional[asyncio.Future]:
+        """Sets ``self.accuracy``. Bounded: a call that takes too long loses its process. Returns the running job if even that did not end it."""
+        c, none = self.server.caller, {"schema": accuracy.SCHEMA, "status": "SKIPPED"}
+        if self.server.stopping or self.error or self.state is None:
+            self.accuracy = {**none, "why": "the server stops" if self.server.stopping else "no live result"}
+            return None
+        limit, timeout = self.cfg.accuracy_timeout_s, c.timeout_s
+        c.timeout_s = min(timeout, limit)
+        job = asyncio.ensure_future(self.loop.run_in_executor(None, accuracy.compare, self.state, c, self.cfg.accuracy_frames))
+        end = server_ms() + 1000.0 * limit
+        while not job.done() and server_ms() < end and not self.server.stopping:
+            await asyncio.wait({job}, timeout=0.25)
+        if not job.done():
+            why = "the server stops" if self.server.stopping else f"longer than {limit:.0f} s"
+            self.accuracy = {**none, "why": why}
+            if c.resident is not None:
+                await self.loop.run_in_executor(None, c.resident.stop, True)
+            await asyncio.wait({job}, timeout=10.0)
+            job.add_done_callback(lambda t: t.cancelled() or t.exception())
+        elif job.exception() is not None:
+            self.accuracy = {**none, "status": "FAILED", "why": f"{type(job.exception()).__name__}: {str(job.exception())[:200]}"}
+        else:
+            self.accuracy = _clean(job.result())
+        c.timeout_s = timeout
+        return job
 
     def save(self) -> dict:
         st, cfg = self.state, self.cfg
@@ -453,7 +559,9 @@ class LiveSession:
             "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device},
             "settings": cfg.settings.as_dict(), "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections,
             "latency": lat, "events": self.events, "digest": digest,
-            "t2_segments": None if st is None or st.scheduler is None else st.scheduler.report(st.stream_end),
+            "t2_segments": None if st is None or st.scheduler is None else {**st.scheduler.report(st.stream_end),
+                                                                            "t1_delay_ms": t2_delay(self.log.updates, self.log.frames, self.sched.spans, self.log.previews)},
+            **({"accuracy": self.accuracy} if self.accuracy else {}),
             "lane": None if st is None else load_report(st), "accel": None if st is None else accel_report(cfg.settings.window.accel, st.windows, self.server.caller.accel_off),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
@@ -496,6 +604,8 @@ class LiveServer:
         self.finals: dict = {}  # resume key -> final message of a finished session
         self.results: asyncio.Queue = asyncio.Queue()  # (session, result) of every finished session
         self.closing = False  # True: no new sessions
+        self.stopping = False  # True: end the running session quickly, without the extra work after it
+        self.refiner_error: Optional[str] = None
         self.refiner = None
         self.counts = {"refused_tcp": 0, "refused_pending": 0, "auth_failed": 0, "auth_blocked": 0}
 
@@ -526,8 +636,12 @@ class LiveServer:
                                          frame_grid_max=GRID_POINTS_PER_FRAME if s.map.align == "points" else 0)
             await asyncio.get_running_loop().run_in_executor(None, self.caller.open, c.warmup_size)
             await asyncio.get_running_loop().run_in_executor(None, self.caller.warm, s.window, c.warmup_size)
-            if c.t2:
-                await asyncio.get_running_loop().run_in_executor(None, self._start_refiner)
+            if c.t2:  # an extra: without it the live map still works
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, self._start_refiner)
+                except Exception as exc:  # noqa: BLE001
+                    self.refiner_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    print(f"[server] T2 is off: {self.refiner_error}", file=sys.stderr, flush=True)
             self.ready.set()
         except Exception as exc:  # noqa: BLE001 - shown on the page
             self.load_error = f"{type(exc).__name__}: {exc}"
@@ -541,13 +655,23 @@ class LiveServer:
         from recon.eval.run_all import python_for_env
 
         env = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUNBUFFERED="1")
+        kw = {"model": self.cfg.t2_model, "stub_sleep": True} if self.cfg.t2_model else {}
         w = RefineWorker(self.cfg.device, python_for_env("ff"), env, Path(self.cfg.out) / "_work" / "refine_worker.log", self.cfg.t2_backend,
-                         load_timeout_s=self.cfg.load_timeout_s)
+                         load_timeout_s=self.cfg.load_timeout_s, timeout_s=20.0, **kw)  # a piece takes tenths of a second; T1 waits for it
         w.start()
         self.refiner = w
 
+    async def revive(self) -> None:
+        """Between two sessions: start a worker process again that died or was stopped."""
+        for w in (self.caller and self.caller.resident, self.refiner):
+            if w is not None and not w.alive and not self.stopping:
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, w.start)
+                except Exception as exc:  # noqa: BLE001 - the model: the next call tries again; T2: stays off
+                    print(f"[server] worker not restarted: {type(exc).__name__}: {str(exc)[:300]}", file=sys.stderr, flush=True)
+
     async def stop(self) -> None:
-        self.closing = True
+        self.closing = self.stopping = True
         self._srv.close()
         s = self.session
         if s is not None:

@@ -5,6 +5,9 @@ all). It is aligned on the anchors, and its points are **provisional**: they liv
 and disappear with the next window, which holds the same keyframes and gives the confirmed points. So keyframes, poses and map
 (the digest) are those of a run without previews (late policy ``wait``; ``drop`` looks at the lane time).
 
+**Before the first window** (``preview_first``, L-009) there is no map to align to: the first keyframes are shown in the small call's own
+world, which is not exactly the map's (scale, a few percent of position). They go when the first window is there. The map is not affected.
+
 One lane (one GPU). Priorities: window > preview > T2 refinement.
 
 * No preview starts while enough keyframes for a window are waiting.
@@ -54,6 +57,20 @@ def align_preview(st, res, new: list) -> tuple[dict, dict, float, float]:
     return layer, info, t1 - t0, time.perf_counter() - t1
 
 
+def first_layer(st, res, new: list) -> tuple[dict, float]:
+    """The same for a call before the first window: nothing to align on, the call's own world stays."""
+    from live.pipeline import scene_scale_of  # it imports this module
+
+    s, t = st.settings, time.perf_counter()
+    conf = 0.125 + 0.5 * agreement(res.points, res.frame, res.c2w, s.map.consistency_tol_pct, neighbours=len(res.c2w), only=new)
+    voxel, layer = s.map.voxel_frac * scene_scale_of(res), {}
+    for f in new:
+        m = (res.frame == f) & (conf > 0.125) & (conf >= s.map.conf_min)
+        i = np.sort(np.unique(voxel_keys(res.points[m], voxel), return_index=True)[1]) if m.any() else np.zeros(0, int)
+        layer[int(f)] = {"points": res.points[m][i], "colors": res.colors[m][i], "conf": conf[m][i], "c2w": res.c2w[f]}
+    return layer, time.perf_counter() - t
+
+
 class Previewer:
     def __init__(self, st, caller, budget: Callable, realtime: bool = False, model_s: Optional[float] = None, on_preview: Optional[Callable] = None,
                  publisher=None):
@@ -86,7 +103,9 @@ class Previewer:
     def poll(self, pend: list, need: int, until: float = np.inf) -> bool:
         """Run a preview if one is due and would start before ``until`` (the next packet). True = one was run."""
         st, w = self.st, self.st.settings.window
-        if not st.glob_c2w or not pend or len(pend) >= need or sum(p.frame_id not in self.tried for p in pend) < w.preview_every:
+        if not pend or len(pend) >= need or sum(p.frame_id not in self.tried for p in pend) < w.preview_every:
+            return False
+        if not st.glob_c2w and (not w.preview_first or len(pend) < w.preview_first or st.windows):
             return False
         last = pend[-1].arrival
         start = last + time.perf_counter() - self.seen.get(pend[-1].frame_id, time.perf_counter()) if self.realtime else max(st.telemetry.lane_free, last)
@@ -106,7 +125,8 @@ class Previewer:
     def _run(self, pend: list) -> None:
         st, w = self.st, self.st.settings.window
         self.tried |= {p.frame_id for p in pend}
-        new = pend[-(w.preview - w.preview_anchors):]
+        begin = not st.glob_c2w
+        new = pend[-w.preview:] if begin else pend[-(w.preview - w.preview_anchors):]
         frames = [p for p in st.keyframes if p.frame_id in st.glob_c2w][-w.preview_anchors:] + new
         ids = [int(p.frame_id) for p in new]
         fp0, self.caller.frame_points_max = self.caller.frame_points_max, self.budget(len(frames))
@@ -118,7 +138,10 @@ class Previewer:
                "status": res.status, "timing_s": res.timing}
         stages = {k: float(res.timing.get(k, 0.0)) for k in STAGES}
         layer = None
-        if res.status == "OK":
+        if res.status == "OK" and begin:
+            rec["before_first_window"] = True
+            layer, stages["map"] = first_layer(st, res, ids)
+        elif res.status == "OK":
             try:
                 layer, rec["alignment"], stages["align"], stages["map"] = align_preview(st, res, ids)
             except (ValueError, np.linalg.LinAlgError) as exc:
@@ -135,7 +158,7 @@ class Previewer:
         rec["n_points"] = int(sum(len(v["points"]) for v in layer.values()))
         rec["shown_frames"] = [f for f, v in layer.items() if len(v["points"])]  # a frame without a point is not "first points"
         st.provisional = {**{f: v for f, v in st.provisional.items() if f not in layer}, **layer}
-        for f, v in layer.items():
+        for f, v in ({} if begin else layer).items():
             st.first_c2w.setdefault(f, v["c2w"])
         if self.publisher:
             rec["publish"] = self.publisher.preview(st.provisional)

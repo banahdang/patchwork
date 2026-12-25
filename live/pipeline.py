@@ -11,6 +11,9 @@ When S new keyframes are pending and the lane is free, the call runs on the anch
 + the newest S; if the lane was busy and more than S piled up, the older pending keyframes are dropped (never
 integrated) instead of queued. Because the lane time is the measured compute time, ``drop`` decisions depend on
 the machine's timing: a drop run is not bit-reproducible across machines (``wait`` is).
+Not every pile means a slow server (L-009, QA L-008 E1): when the transport stopped and then delivered everything at once
+(``live.source.LinkDelay``: arrivals much later than usual), a server whose load is below 1 works the pile off soon, so nothing is dropped
+and the windows run in order. At a load of 1 or more only keyframes that arrived on time are dropped. ``late_frame_s`` still applies.
 
 T2 beside the stream (L-005): with a ``live.schedule.SegmentScheduler`` the closed segments are refined on the same lane between
 the window calls. The live map never reads the refined segments, so keyframes, poses and map are those of the run without T2
@@ -38,7 +41,7 @@ from live.controls import Settings
 from live.keyframes import KeyframeSelector
 from live.map import GlobalMap, agreement, align_window, frame_ranges, grid_by_frame, window_new_frames
 from live.preview import Previewer
-from live.source import FramePacket, StreamSource
+from live.source import FramePacket, LinkDelay, StreamSource
 from live.telemetry import Telemetry, coverage_cells
 from live.window import WindowCaller, WindowResult
 
@@ -201,8 +204,11 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
     drop = ws.late_policy == "drop"
     next_end, last_end = first, 0
     last_arrival = None
+    link = LinkDelay()
+    held_up: set = set()  # drop: frame ids of keyframes that a transport stall delivered late
     st.late = {"policy": ws.late_policy, "late_frame_s": ws.late_frame_s if drop else None, "n_frames_dropped_late": 0,
-               "n_keyframes_dropped": 0, "n_windows_skipped": 0, "dropped_keyframe_ids": [], "n_deferred_triggers": 0}
+               "n_keyframes_dropped": 0, "n_windows_skipped": 0, "dropped_keyframe_ids": [], "n_deferred_triggers": 0,
+               "n_keyframes_late_link": 0, "n_link_stalls": 0}
 
     def call_budget(n_frames: int) -> int:
         fp = ws.frame_points_max
@@ -212,7 +218,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
 
     pv = Previewer(st, caller, lambda n: int(np.ceil(ws.frame_points_max / N)) * n, camera, t1_model_s, on_preview, publisher) if ws.preview else None
 
-    def do_update(frames: list, trigger_arrival: float, plan: Optional[dict] = None, flush: bool = False) -> None:
+    def do_update(frames: list, trigger_arrival: float, plan: Optional[dict] = None, flush: bool = False, end: Optional[int] = None) -> None:
         nonlocal last_end
         idx = len(st.windows)
         if sched:
@@ -249,7 +255,7 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         if t1_model_s is not None:
             stages = {"infer": t1_model_s * len(frames) / N}
             st.telemetry.kf_wall_pending = 0.0
-        last_end = len(st.keyframes)
+        last_end = len(st.keyframes) if end is None else end
         if pv:
             pv.window_done()
         t_book = time.perf_counter()
@@ -263,8 +269,6 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
             rec["fill_wait_s"] = [max(0.0, trigger_arrival - arr[f]) for f in rec["new_frames"]]
         st.windows.append(rec)
         t_book = time.perf_counter() - t_book
-        if sched and info is not None:
-            sched.on_update(rec["new_frames"], idx, {p.frame_id: p.arrival for p in st.keyframes})
         if gm is not None and npts:
             t = time.perf_counter()
             st.snapshots.append(snapshot(st, idx, snapshot_cap))
@@ -273,29 +277,38 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
                 rec["publish"] = publisher.update(st, idx)
             if on_update:
                 on_update(st, idx)
+        if sched and info is not None:  # after the map has been handed out (L-009): writing a closed segment's points takes tens of ms
+            sched.on_update(rec["new_frames"], idx, {p.frame_id: p.arrival for p in st.keyframes})
 
     def fire_wait(end: int, trigger: FramePacket, flush: bool = False) -> None:
         frames, plan = window_frames(st, end)
         do_update(frames, trigger.arrival, plan, flush)
 
+    catching_up = False
+
     def fire_drop(trigger_arrival: Optional[float] = None, flush: bool = False) -> None:
         """drop policy: anchor = the last N-S integrated keyframes, new = the newest S pending ones; older pending
-        keyframes are dropped (never integrated). Before the first map: the newest ``first`` keyframes."""
-        nonlocal last_end
-        pend = st.keyframes[last_end:]
-        if last_end == 0:
-            keep_new = pend[-first:]
+        keyframes are dropped (never integrated). Before the first map: the newest ``first`` keyframes. After a transport stall: see above."""
+        from live.evaluate import load_report  # it imports this module
+
+        nonlocal catching_up
+        pend, k = st.keyframes[last_end:], first if last_end == 0 else S
+        late = catching_up or any(p.frame_id in held_up for p in pend)
+        if late and (load_report(st, 5)["load"] or 0.0) < 1.0:
+            keep_new = pend  # the pile came from the transport: in order, nothing dropped
         else:
-            keep_new = pend[-S:]
-        gone = pend[: len(pend) - len(keep_new)]
+            keep_new = [p for i, p in enumerate(pend) if i >= len(pend) - k or p.frame_id in held_up]
+        catching_up = late and len(keep_new) > k  # until nothing of the pile is left
+        kept = {p.frame_id for p in keep_new}
+        gone = [p for p in pend if p.frame_id not in kept]
         if gone:
             st.late["n_keyframes_dropped"] += len(gone)
             st.late["n_windows_skipped"] += int(np.ceil(len(gone) / S))  # calls the policy "wait" would have made for them
             st.late["dropped_keyframe_ids"] += [int(p.frame_id) for p in gone]
             st.keyframes = st.keyframes[:last_end] + keep_new
-        n = len(st.keyframes)
-        frames, plan = (keep_new, None) if last_end == 0 else window_frames(st, n)
-        do_update(frames, keep_new[-1].arrival if trigger_arrival is None else trigger_arrival, plan, flush)
+        n = last_end + min(k, len(keep_new))
+        frames, plan = (keep_new[:k], None) if last_end == 0 else window_frames(st, n)
+        do_update(frames, st.keyframes[n - 1].arrival if trigger_arrival is None else trigger_arrival, plan, flush and n == len(st.keyframes), n)
 
     def lane_busy_at(t: float) -> bool:
         return st.telemetry.lane_free > t + 1e-9
@@ -326,17 +339,21 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         if drop and not camera and pending() >= need() and not lane_busy_at(p.arrival):
             fire_drop()  # the lane freed up before this packet: process the newest keyframes that were waiting
         t = time.perf_counter()
+        stalled = link.add(p)
         if drop and p.arrival - p.t > ws.late_frame_s:
             st.late["n_frames_dropped_late"] += 1
             st.telemetry.packet(p.t, time.perf_counter() - t)
             last_arrival = p.arrival
             continue
-        d = sel.decide(p)
+        d = sel.decide(p, ws.start_fast and not st.glob_c2w)
         st.telemetry.packet(p.t, time.perf_counter() - t)
         last_arrival = p.arrival
         if d.keep:
             st.keyframes.append(p)
             st.kf_times.append(p.t)
+            if stalled:
+                held_up.add(p.frame_id)
+                st.late["n_keyframes_late_link"] += 1
             if pv:
                 pv.took(p)
             if not drop:
@@ -353,11 +370,13 @@ def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, sna
         end_pkt = st.keyframes[-1] if last_arrival is None else _end_packet(st.keyframes[-1], last_arrival)
         if not drop:
             fire_wait(n, end_pkt, True)
-        elif last_end == 0 or pending() > S:
-            fire_drop(end_pkt.arrival, True)  # backlog at the end: the newest keyframes, the stale ones dropped
         else:
+            while last_end == 0 or pending() > S:
+                fire_drop(end_pkt.arrival, True)  # backlog at the end: the newest keyframes, the stale ones dropped
+        if drop and pending():
             frames, plan = window_frames(st, len(st.keyframes))
             do_update(frames, end_pkt.arrival, plan, True)
+    st.late["n_link_stalls"] = link.n_stalls
     if sched:
         sched.finish(len(st.windows) - 1, {p.frame_id: p.arrival for p in st.keyframes})
     st.keyframe_summary = sel.summary()
