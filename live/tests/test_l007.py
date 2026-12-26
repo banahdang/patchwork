@@ -476,7 +476,7 @@ def test_photos_are_gone_before_the_upload(tmp_path, monkeypatch):
     async def go():
         s = serve.Serve(serve.parse_args(["--mode", "cpu", "--run", str(tmp_path / "run"), "--tag", "serve-t"]))
         s.checked, seen = True, []
-        s.srv = SimpleNamespace(results=asyncio.Queue(), session=None)
+        s.srv = LiveServer(ServerConfig(out=s.run_dir / "live"))
         left = lambda: sorted(p.name for p in s.run_dir.rglob("*.jpg"))  # noqa: E731
 
         async def one(sess, res):
@@ -494,7 +494,12 @@ def test_photos_are_gone_before_the_upload(tmp_path, monkeypatch):
             for q in (d / "rgb" / "1.jpg", s.run_dir / "live" / "_work" / "t2seg" / "2.jpg"):
                 q.parent.mkdir(parents=True)
                 q.write_bytes(b"x")
-            s.srv.results.put_nowait((SimpleNamespace(rec=SimpleNamespace(dir=d), state=1, snap=1), res))
+            sess = SimpleNamespace(rec=SimpleNamespace(dir=d), state=1, snap=1, cleaned=asyncio.Event(), derived_left=None)
+            s.srv.results.put_nowait((sess, res))
+            await asyncio.sleep(0.2)
+            assert seen[-1][0] == "numbers"  # the upload waits for the server's own clean-up (L-009 F2)
+            sess.derived_left = s.srv.clean_work()
+            sess.cleaned.set()
             await asyncio.wait_for(s.srv.results.join(), 5)
         t.cancel()
         assert seen == [("numbers", ["1.jpg", "2.jpg"]), ("upload", [])] * 2 and s._photos() == 0

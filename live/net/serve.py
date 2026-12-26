@@ -14,7 +14,8 @@ Order: model -> server with a random key -> cloudflared quick tunnel -> self che
     TUNNEL= | MODEL= | UPLOAD= | SERVER_END=             what happened, with the reason when something failed
 
 Photos: received frames exist only in ``<run>/live`` on this machine's own disk and are deleted as soon as their session's
-numbers are written (with ``--accuracy`` after the batch call, which has a time limit), before the upload. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
+numbers are written (with ``--accuracy`` after the batch call, which has a time limit), before the upload. What was made from them on the way (outputs of
+the calls, refined segments) goes at the end of the session too, however it ended: ``SESSION <n> disk: photos_left=0 derived_left=0``. ``<run>/public`` is all that is ever uploaded: numbers, point maps, no photos. The uploader
 (``tools/open_data/serve_upload.py``, a separate process) checks that again and refuses otherwise.
 """
 
@@ -276,7 +277,7 @@ def t2_line(name: str, res: dict, off: Optional[str] = None) -> Optional[str]:
     return (f"{name} t2: segments_ready={s['ready']}/{s['closed']} in_stream={s['ready_in_stream']} left_out={s['left_out']} failed={s['failed']} keyframes={s['keyframes_refined']} "
             f"steps={','.join(map(str, s['steps'])) or '-'} latency_median={f(s['latency_median_s'])} after_stream={f(s['after_stream_s'])} "
             f"t1_delay_mean={f(w['mean_ms'], 'ms', 0)} t1_delay_max={f(w['max_ms'], 'ms', 0)} delayed={w['n_delayed']}/{w['n']} preview_delay_max={f(p['max_ms'], 'ms', 0)}"
-            + (f" error={next((str(x['error'])[:120] for x in t['segments'] if x['error']), '')}" if s["failed"] or s["left_out"] else ""))
+            + (f" switched_off({s['switched_off']})" if s.get("switched_off") else "") + (f" error={next((str(x['error'])[:120] for x in t['segments'] if x['error']), '')}" if s["failed"] or s["left_out"] else ""))
 
 
 def short_text(o, n: int = 400):
@@ -385,7 +386,7 @@ class Serve:
             traceback.print_exc()
             self.log(f"SERVE=shutdown problem({type(exc).__name__}: {exc})")
         shutil.rmtree(self.run_dir / "live", ignore_errors=True)  # photos and work files
-        self.log(f"SERVE=ended({state}{', ' + self.why_end if self.why_end else ''}) sessions={self.n} photos_left_on_disk={self._photos()}")
+        self.log(f"SERVE=ended({state}{', ' + self.why_end if self.why_end else ''}) sessions={self.n} photos_left_on_disk={self._photos()} derived_left_on_disk={self._left(self.run_dir / 'live')[1]}")
         return EXIT.get(state, 1)
 
     def _signal(self, s) -> None:
@@ -394,7 +395,14 @@ class Serve:
 
     def _photos(self) -> int:
         """Pictures anywhere in the run folder, counted on the disk (QA L-007 L2)."""
-        return sum(p.suffix.lower() in PICTURES for p in self.run_dir.rglob("*"))
+        return self._left(self.run_dir)[0]
+
+    @staticmethod
+    def _left(folder: Path) -> tuple:
+        """-> (pictures, other files) below ``folder``."""
+        f = [p for p in folder.rglob("*") if p.is_symlink() or not p.is_dir()]
+        n = sum(p.suffix.lower() in PICTURES for p in f)
+        return n, len(f) - n
 
     # ------------------------------------------------------------------
     async def _serve(self) -> str:
@@ -403,7 +411,7 @@ class Serve:
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
                            weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
-                           max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s,
+                           max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
                            t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s)
         self.srv = LiveServer(cfg)
         port = await self.srv.start()
@@ -445,6 +453,9 @@ class Serve:
                 self.tunnel.protocols = self.tunnel.protocols[::-1]
         await asyncio.wait_for(self.srv.results.join(), 60)  # the check's own numbers are written before phones are counted
         self.checked = self.told = True
+        for d in (self.run_dir / "live" / "_synthetic").iterdir():  # the made-up scene: from here on only its poses are needed (stand-in method)
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
         if a.minutes:
             self.log(f"PHONE_URL={self.phone_url}")
             await self._upload()
@@ -592,10 +603,14 @@ class Serve:
                 self.log(f"SESSION: writing the numbers failed ({type(exc).__name__}: {exc})")
             finally:
                 shutil.rmtree(sess.rec.dir, ignore_errors=True)  # the photos
-                if self.srv.session is None:  # the next session clears these two itself
-                    for d in ("t2seg", "_stage"):
-                        shutil.rmtree(self.run_dir / "live" / "_work" / d, ignore_errors=True)
                 sess.state = sess.snap = None
+                try:
+                    await asyncio.wait_for(sess.cleaned.wait(), 30)  # the server deletes the work files, before the next session starts
+                except asyncio.TimeoutError:
+                    pass
+                photos, other = self._left(sess.rec.dir)
+                self.log(f"{'SESSION ' + str(self.n) if self.checked else 'SELFCHECK SESSION'} disk: photos_left={photos} "
+                         f"derived_left={'unknown(a call is still running)' if sess.derived_left is None else sess.derived_left + other}")
                 if sess.rec.dir.exists():
                     self.log(f"PHOTOS=not deleted yet ({sess.rec.dir.name}): tried again at the end")
             try:
@@ -694,6 +709,7 @@ def parse_args(argv=None):
     ap.add_argument("--max-session-s", type=float, default=300.0)
     ap.add_argument("--t2", action="store_true", help="refine finished segments while no frame waits")
     ap.add_argument("--t2-after-s", type=float, default=30.0, help="after the phone stopped, refine what is left for at most this long")
+    ap.add_argument("--t2-piece-s", type=float, default=1.0, help="while somebody films: a refinement piece without an answer for this long is given up and T2 is off for that session")
     ap.add_argument("--t2-stub-model", help="cpu only: setup_s,ms_per_step,finish_s of the stand-in")
     ap.add_argument("--accuracy", action="store_true", help="at the end of a session: live against one batch call on the same frames, then the photos are deleted (live.accuracy)")
     ap.add_argument("--accuracy-frames", type=int, default=60, help="most keyframes in that call; more: an even sample")

@@ -531,7 +531,7 @@ function summary(m) {
   const t2 = m.t2;
   row('r-t2', !!t2);
   if (t2) { $('d-t2').textContent = `${t2.ready} / ${t2.closed}곳`;
-    $('d-t2note').textContent = `${t2.latency_median_s == null ? '' : `구간이 끝난 뒤 ${t2.latency_median_s.toFixed(1)}초 (중앙값). `}찍는 동안 ${t2.ready_in_stream}곳. 초록 점으로 표시${t2.left_out ? `, 시간이 모자라 뺀 것 ${t2.left_out}곳` : ''}`; }
+    $('d-t2note').textContent = `${t2.latency_median_s == null ? '' : `구간이 끝난 뒤 ${t2.latency_median_s.toFixed(1)}초 (중앙값). `}찍는 동안 ${t2.ready_in_stream}곳. 초록 점으로 표시${t2.left_out ? `, ${t2.switched_off ? '정제가 멈춰' : '시간이 모자라'} 뺀 것 ${t2.left_out}곳` : ''}`; }
   const ac = m.accuracy, tr = ac && ac.trajectory;
   row('r-acc', !!ac);
   if (ac) { $('d-acc').textContent = tr ? `${tr.ate_pct.toFixed(2)} %` : '–';

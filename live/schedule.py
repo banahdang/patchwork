@@ -221,17 +221,23 @@ class BudgetScheduler(IdleScheduler):
     * **After the stream** the rest is worked off within ``after_s`` seconds, again with fewer steps if there are many; what still does
       not fit is left out and counted (``left_out``).
     * A worker that died is not restarted while somebody films (that would stop T1 for the whole start-up).
+    * **A worker that hangs**: T1 waits for a running piece, so while somebody films a piece may take ``piece_s`` seconds at most. After
+      that its process is killed and T2 stays off for the rest of the session (``switched_off`` in the summary). After the stream nobody
+      waits: a piece may then use what is left of ``after_s`` (not more than ``END_PIECE_S``).
 
     ``clock`` = milliseconds. Its pieces (``spans``) are compared with what T1 waited for in ``live.net.timing.t2_delay``."""
 
     MIN_CHUNK, MIN_STEPS, MIN_ROOM, MAX_GROW, SLACK_S, SETUP_EVERY_S = 5, 150, 0.2, 2, 0.05, 8.0
+    END_PIECE_S = 20.0
     USABLE = 0.6  # of the idle time; the rest is gaps too short for a piece (assumption, simulated)
     GUESS = {"setup": 0.4, "step": 0.013, "end": 0.2}  # s, until the first pieces are measured (L-005: 300 steps in 2.8-5.2 s)
 
     def __init__(self, cfg: SegmentSettings, st, worker, write: Callable, job: Callable, modelled: bool, clock: Callable, load: Callable,
-                 after_s: float = 30.0, on_ready: Optional[Callable] = None, stop: Callable = lambda: False):
+                 after_s: float = 30.0, on_ready: Optional[Callable] = None, stop: Callable = lambda: False,
+                 piece_s: float = 1.0):
         super().__init__(cfg, st.telemetry, worker, write, job, modelled)
         self.st, self.clock, self.lane_load, self.after_s, self.on_ready, self.stop = st, clock, load, after_s, on_ready, stop
+        self.piece_s = piece_s
         self.spans: list = []  # [start ms, end ms, segment, setup | steps | end]
         self.seen = {"setup": [], "step": [], "end": []}
         self.held_back = 0
@@ -241,9 +247,9 @@ class BudgetScheduler(IdleScheduler):
         self._tried_at, self._held_at = -np.inf, -1
         self._broken: Optional[str] = None
 
-    # ------------------------------------------------------------------ an error of T2 never reaches T1
-    def _give_up(self, exc: BaseException) -> None:
-        self._broken = f"{type(exc).__name__}: {str(exc)[:200]}"
+    # ------------------------------------------------------------------ an error of T2 does not stop T1 (a hanging piece holds it up for ``piece_s``)
+    def _give_up(self, exc) -> None:
+        self._broken = exc if isinstance(exc, str) else f"{type(exc).__name__}: {str(exc)[:200]}"
         print(f"[t2] off for the rest of this session: {self._broken}", file=sys.stderr, flush=True)
 
     def on_update(self, new_frames: list, update: int, arrivals: dict) -> None:
@@ -355,8 +361,14 @@ class BudgetScheduler(IdleScheduler):
         a, before = self.clock(), seg.pieces[-1][2] if seg.pieces else None
         if before is None:
             seg.real["started"] = a
+        limit = self.piece_s
+        if self.after:
+            limit = max(limit, min(self.END_PIECE_S, self.after_s - (a - self.stream_end_ms) / 1000.0))
+        self.worker.timeout_s = limit
         r = self._piece(seg, chunk)
         b = self.clock()
+        if r["done"] and not r.get("ok") and str(r.get("error")).startswith("TIMEOUT"):
+            self._give_up(f"a piece of segment {seg.index} gave no answer within {limit:.1f} s, its process was killed ({'after the stream' if self.after else 'while filming'})")
         what = "setup" if before is None and not r["done"] else "end" if r["done"] else "step"
         if r["done"]:
             if r.get("ok"):
@@ -412,7 +424,7 @@ class BudgetScheduler(IdleScheduler):
                  summary={"closed": len(self.segments), "ready": len(ok), "ready_in_stream": sum(not r["after_stream"] for r in ok), "left_out": len(self.left_out),
                           "failed": sum(s.ready is None for s in self.segments) - len(self.left_out), "keyframes_refined": sum(r["n_new"] for r in ok),
                           "latency_median_s": float(np.median(lat)) if lat else None, "latency_max_s": max(lat, default=None),
-                          "steps": [r["steps"] for r in ok], "pieces_held_back": self.held_back,
+                          "steps": [r["steps"] for r in ok], "switched_off": self._broken, "pieces_held_back": self.held_back,
                           "after_stream_s": None if self.stream_end_ms is None else max([(s.real["ready"] - self.stream_end_ms) / 1000.0 for s in self.segments if s.real["ready"] and s.real["after_stream"]], default=0.0),
                           "seconds_per": {k: self._s(k) for k, v in self.seen.items() if v}})
         return d

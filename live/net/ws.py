@@ -133,7 +133,7 @@ class WebSocket:
             try:
                 self.w.write(head + data)
                 await self.w.drain()
-            except (ConnectionError, OSError, RuntimeError) as exc:
+            except (ConnectionError, OSError, RuntimeError, AttributeError) as exc:  # AttributeError: asyncio's TLS transport after the other side has closed
                 self.closed = True
                 raise WsClosed(1006, type(exc).__name__) from None
         self.bytes_out += n

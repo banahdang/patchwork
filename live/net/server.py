@@ -44,6 +44,7 @@ from live.schedule import BudgetScheduler, SegmentSettings, job_of
 from live.window import accel_report
 
 WEB = Path(__file__).resolve().parent / "web"
+WORK_LOGS = {".log", ".pid"}  # of the worker processes: all that stays in the work folder between two sessions
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/xr.js": ("xr.js", "text/javascript; charset=utf-8")}
 HEADERS = ("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
@@ -94,6 +95,7 @@ class ServerConfig:
     t2_backend: str = "auto"
     t2_model: Optional[str] = None  # stub only: its modelled seconds, which it then really takes
     t2_after_s: float = 30.0  # after the phone stopped: refine what is left for at most this long
+    t2_piece_s: float = 1.0  # while somebody films: a refinement piece without an answer for this long is given up, T2 is off for that session
     t2_points: int = 8000  # of a refined segment, sent to the phone
     accuracy: bool = False  # L-009: at the end of a session, live against one batch call (live.accuracy)
     accuracy_frames: int = 60
@@ -182,7 +184,10 @@ class LiveSession:
         self.refining: set = set()  # tasks that read and send one
         self.after: Optional[str] = None  # what is computed after the stream: t2 | accuracy
         self.accuracy: Optional[dict] = None
+        self.over = False  # its result is out; the server only gets ready for the next one
+        self.derived_left: Optional[int] = None  # files made from the photos that could not be deleted (LiveServer.clean_work), set before ``done``
         self.done = asyncio.Event()
+        self.cleaned = asyncio.Event()
         self.stopped_by = None
         self.events: list = []
         self.thread = threading.Thread(target=self._pipeline, name="live-pipeline", daemon=True)
@@ -231,7 +236,7 @@ class LiveSession:
             self.loop.call_soon_threadsafe(self._send_refined, seg, root / "live" / f"seg{seg.index}" / "out")
 
         self.sched = BudgetScheduler(cfg, st, w, write, job_of(root, cfg), w.ready.get("backend") == "stub", server_ms, load, self.cfg.t2_after_s, ready,
-                                     lambda: self.server.stopping)
+                                     lambda: self.server.stopping, self.cfg.t2_piece_s)
         return self.sched
 
     def _send_refined(self, seg, folder: Path) -> None:
@@ -498,6 +503,7 @@ class LiveSession:
                 traceback.print_exc()
                 self.accuracy = {"schema": accuracy.SCHEMA, "status": "FAILED", "why": type(exc).__name__}
         self.after = "save"
+        await self.loop.run_in_executor(None, self.server.clean_work)  # nothing below reads it
         try:
             result = await self.loop.run_in_executor(None, self.save)
         except Exception as exc:  # noqa: BLE001
@@ -510,12 +516,15 @@ class LiveSession:
                                 "lane": result.get("lane"), "accel": result.get("accel"), "first_points": lat.get("first_points"), "t2": (result.get("t2_segments") or {}).get("summary"),
                                 "t2_t1_delay_ms": ((result.get("t2_segments") or {}).get("t1_delay_ms") or {}).get("windows"), "accuracy": self.accuracy,
                                 **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {})}))
+        self.over = True
         self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
         await self._send(final)
         self.server.last_result = result
         self.server.results.put_nowait((self, result))  # whoever reads it deletes the photos: before anything below
         if extra is not None and not extra.done():
             await asyncio.wait({extra})  # it still holds the model: no new session before it is back
+        self.derived_left = await self.loop.run_in_executor(None, self.server.clean_work)  # again: a call that was cut off may have written until now
+        self.cleaned.set()
         await self.server.revive()
         self.server.session = None
         self.done.set()
@@ -614,6 +623,17 @@ class LiveServer:
         while len(self.finals) > self.cfg.keep_finals:
             self.finals.pop(next(iter(self.finals)))
 
+    def clean_work(self) -> int:
+        """Deletes what a session leaves in the work folder: staged pictures, outputs of the calls, refined segments (QA L-009 F2). Only between
+        sessions. -> number of files that are still there, without the workers' logs."""
+        root = Path(self.cfg.out) / "_work"
+        for p in list(root.iterdir()) if root.is_dir() else []:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.suffix not in WORK_LOGS:
+                p.unlink(missing_ok=True)
+        return sum((p.is_file() or p.is_symlink()) and p.suffix not in WORK_LOGS for p in root.rglob("*"))
+
     async def start(self) -> int:
         c = self.cfg
         Path(c.out).mkdir(parents=True, exist_ok=True)
@@ -657,7 +677,7 @@ class LiveServer:
         env = dict(os.environ, PYTHONPATH=str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUNBUFFERED="1")
         kw = {"model": self.cfg.t2_model, "stub_sleep": True} if self.cfg.t2_model else {}
         w = RefineWorker(self.cfg.device, python_for_env("ff"), env, Path(self.cfg.out) / "_work" / "refine_worker.log", self.cfg.t2_backend,
-                         load_timeout_s=self.cfg.load_timeout_s, timeout_s=20.0, **kw)  # a piece takes tenths of a second; T1 waits for it
+                         load_timeout_s=self.cfg.load_timeout_s, **kw)  # how long a piece may take: BudgetScheduler
         w.start()
         self.refiner = w
 
@@ -686,7 +706,7 @@ class LiveServer:
         if self.caller is not None:
             await asyncio.get_running_loop().run_in_executor(None, self.caller.close)
         if self.refiner is not None:
-            await asyncio.get_running_loop().run_in_executor(None, self.refiner.stop)
+            self.refiner.stop(kill=True)  # it has nothing to save, and one that hangs would hold up the end
 
     # ------------------------------------------------------------------ HTTP
     async def _client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -804,6 +824,8 @@ class LiveServer:
                 sess = cur
             elif self.closing:
                 return await self._refuse(ws, "closing", "서버가 곧 꺼집니다. 새로 시작할 수 없습니다")
+            elif cur is not None and cur.over:  # its result is out; a worker process is being started again (QA L-009 F3)
+                return await self._refuse(ws, "preparing", "서버가 다음 촬영을 준비 중입니다. 잠시 기다려 주세요", 3)
             elif cur is not None:
                 return await self._refuse(ws, "busy", "다른 세션이 진행 중입니다", 5)
             else:

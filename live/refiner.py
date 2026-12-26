@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -237,11 +238,34 @@ class RefineWorker(ResidentWorker):
         self._open = None if done else {"id": rid}
         return {**r, "done": done, "wall_s": s, "s": float(r.get("model_s", s))}
 
+    ABORT_S = 5.0
+
+    def stop(self, kill: bool = False) -> None:
+        """``kill``: returns at once. The live map may be waiting for this call (a piece that gave no answer), so it is not held up until the
+        system has taken the process away; a thread does that."""
+        if not kill:
+            return super().stop()
+        p, log, self.proc, self._log = self.proc, self._log, None, None
+        if p is None:
+            return
+        self.pid_path.unlink(missing_ok=True)
+        p.kill()
+
+        def reap():
+            p.wait()
+            for s in (p.stdin, p.stdout, log):
+                try:
+                    s.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=reap, daemon=True).start()
+
     def abort(self) -> None:
-        """Give up the open job; the process stays for the next one."""
+        """Give up the open job; the process stays for the next one (killed when it gives no answer)."""
         if self._open is not None and self._open.get("op") != "begin" and self.alive:
             try:
-                self.request({"op": "abort", "id": self._open["id"]}, self.timeout_s)
+                self.request({"op": "abort", "id": self._open["id"]}, self.ABORT_S)
             except WorkerError:
                 pass  # it is gone or was stopped
         self._open = None

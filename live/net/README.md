@@ -71,6 +71,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 | `ACCEL=` `SETTINGS=` | 켜진 가속(`on(...)`) 또는 되돌아간 이유(`fell_back(...)`), 창·보폭·미리보기·늦은 프레임 정책 |
 | `SESSION n:` | 끝난 세션의 요약. `load`(부하율), `skipped_windows`(건너뛴 창), `dropped_keyframes`, `late_policy` 포함 |
 | `SESSION n server parts:` | 그 서버 구간의 분해(L-008), 갱신 메시지 크기, 미리보기를 켰으면 첫 표시까지와 잠정 점 수, `lane_load`(미리보기까지 넣은 처리기 사용률), `accel` |
+| `SESSION n disk:` | 세션 뒤 디스크에 남은 사진(`photos_left`)과 사진에서 만든 파일(`derived_left`: 색 점, 스플랫, 준비 폴더) 수. 둘 다 0이어야 한다. 끝의 `SERVE=ended`에도 `photos_left_on_disk`, `derived_left_on_disk`로 나온다 |
 | `MODEL=` `TUNNEL=` `CLOUDFLARED=` `UPLOAD=` `SERVER_END=` `SERVE=` | 단계별 상태와 실패 이유 |
 
 - 받은 사진은 작업의 디스크(`<run>/live`)에만 있고, 세션 수치를 적은 직후, 올리기 전에 지운다. 올라가는 폴더(`<run>/public`)에는 수치와 점 지도만 있다. `tools/open_data/serve_upload.py`가 이름, 크기, 내용(그림 서명, base64, 배열의 형과 길이)을 검사하고, 하나라도 어긋나면 전부 올리지 않는다. 사진을 숫자나 점 구름으로 바꿔 적은 것까지는 가려내지 못한다. `OUT_REPO`는 미리 만든 비공개 데이터셋이어야 하고, 없으면 만들지 않고 멈춘다. 그래서 이 방식으로 찍은 세션은 **다시 돌릴 수 없다**(재생에는 사진이 필요하다).
@@ -78,8 +79,8 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 - `SPENT_USD + JOB_TIMEOUT_MIN/60 × PRICE_PER_H`가 `BUDGET_CAP_USD`를 넘으면 시작하지 않는다(종료 코드 3).
 - 점 지도에는 색이 있다. 찍은 장소의 모양은 점 지도에서도 알아볼 수 있다.
 - `SERVE_PREVIEW=4`는 잠정 점을 켠다(기본 꺼짐). 폰의 끝 화면에 "첫 점까지", 잠정 점 수, 서버 부하율, 건너뛴 계산 수가 나온다.
-- `SERVE_T2=1`은 T1이 쉬는 틈에 구간 정제를 하고, 남은 것은 촬영이 끝난 뒤 최대 30초 처리한다(L-009, `live/README.md`). 폰에는 정제본을 **점으로** 보낸다(스플랫은 그리지 않는다). 정제 worker가 뜨지 않아도 라이브 지도는 돈다(`SETTINGS=... t2 off(이유)`). GPU에서는 이 연결을 아직 돌리지 않았다.
-- `SERVE_ACCURACY=1`은 세션 끝에 지도에 든 키프레임(60장 초과면 균등 표본)을 같은 모델에 한 번에 넣어 라이브와 비교한다. 결과는 `accuracy.json`과 `SESSION n accuracy:` 줄. **자기 일치도이며 정확도가 아니다.** 60초가 넘으면 포기하고 모델을 다시 띄운다. 성공, 실패, 포기 모두 그 뒤에 사진을 지운다.
+- `SERVE_T2=1`은 T1이 쉬는 틈에 구간 정제를 하고, 남은 것은 촬영이 끝난 뒤 최대 30초 처리한다(L-009, `live/README.md`). 폰에는 정제본을 **점으로** 보낸다(스플랫은 그리지 않는다). 정제 worker가 뜨지 않아도 라이브 지도는 돈다(`SETTINGS=... t2 off(이유)`). 촬영 중 한 조각이 `SERVE_T2_WAIT_S`(기본 1초) 안에 답하지 않으면 worker를 끊고 그 세션의 정제를 끈다(`switched_off(...)`). GPU에서는 이 연결을 아직 돌리지 않았다.
+- `SERVE_ACCURACY=1`은 세션 끝에 지도에 든 키프레임(60장 초과면 균등 표본)을 같은 모델에 한 번에 넣어 라이브와 비교한다. 결과는 `accuracy.json`과 `SESSION n accuracy:` 줄. **자기 일치도이며 정확도가 아니다.** 60초가 넘으면 포기하고 모델을 다시 띄운다. 성공, 실패, 포기 모두 그 뒤에 사진과 사진에서 만든 파일을 지운다. 작업 폴더에는 worker의 로그만 남는다.
 - `SESSION n first point:` 줄은 시작을 누른 때부터 첫 점까지를 나눈 것이다(`latency.first_points`). `later_by_preview`와 `later_by_window`는 그 뒤의 갱신을 온 길별로 나눈 중앙값이다. 10 / 2에서는 키프레임 둘 중 하나가 창과 함께 처음 보이므로, 둘을 섞은 `first_seen_newest`는 두 값 사이에 놓인다.
 - 이 컴퓨터에서 터널 없이 전체를 돌려 보기: `python3 -m live.net.serve --mode cpu --run /tmp/pw_serve --tag serve-test --public local --minutes 10`
 
@@ -130,7 +131,7 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 
 ## 6. 한계
 
-- 동시 세션 1개. 두 번째 폰은 "다른 세션이 진행 중"을 받고 5초마다 다시 시도한다.
+- 동시 세션 1개. 두 번째 폰은 "다른 세션이 진행 중"을 받고 5초마다 다시 시도한다. 앞 세션의 결과가 나간 뒤 worker를 다시 띄우는 동안에는 "서버가 다음 촬영을 준비 중"을 받고 3초마다 다시 시도한다.
 - 촬영 중 폰을 돌리면 이미지 크기가 바뀌어 그 프레임을 버린다.
 - getUserMedia 방식에는 자세와 내부 파라미터가 없다. WebXR 방식은 자세를 보내고 저장하며, 파이프라인은 그 자세를 키프레임 선택에만 쓴다(모델 입력이나 축척에는 쓰지 않는다).
 - 파이프라인이 갱신마다 지도 전체를 훑고 스냅숏을 쌓는다. 몇 분 넘는 촬영은 시험하지 않았다.

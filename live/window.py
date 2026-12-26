@@ -181,24 +181,22 @@ class WindowCaller:
     # ------------------------------------------------------------------ call
     def call(self, frames: Sequence[FramePacket], index: int) -> WindowResult:
         t0 = time.perf_counter()
-        inp = self.stage(frames, index)
-        t_stage = time.perf_counter() - t0
         out = self.work_dir / "_calls" / f"w{index:04d}" / "method_out"
-        if out.exists():
-            shutil.rmtree(out)
-        if self.runner == "worker":
-            res = self._call_worker(inp, out, index)
-        elif self.runner == "resident":
-            res = self._call_resident(inp, out, index)
-        else:
-            res = self._call_inproc(inp, out, index)
+        try:
+            inp = self.stage(frames, index)
+            t_stage = time.perf_counter() - t0
+            if out.exists():
+                shutil.rmtree(out)
+            res = getattr(self, f"_call_{self.runner}")(inp, out, index)
+            wall = time.perf_counter() - t0
+        finally:
+            if not self.keep_outputs:  # also after an error: what is in there was made from the pictures (QA L-009 F2)
+                shutil.rmtree(self.work_dir / "_stage" / f"w{index:04d}", ignore_errors=True)
+                shutil.rmtree(out.parent, ignore_errors=True)
         res.timing["stage"] = t_stage
-        res.timing["wall"] = time.perf_counter() - t0
+        res.timing["wall"] = wall
         known = sum(res.timing.get(k, 0.0) for k in ("stage", "load", "preprocess", "infer", "postprocess"))
         res.timing["overhead"] = max(0.0, res.timing["wall"] - known)
-        if not self.keep_outputs:
-            shutil.rmtree(self.work_dir / "_stage" / f"w{index:04d}", ignore_errors=True)
-            shutil.rmtree(out.parent, ignore_errors=True)
         self.n_calls += 1
         return res
 

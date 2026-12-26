@@ -34,7 +34,7 @@
 | `preview`(이진) | 서버를 `--preview`로 켰을 때, 미리보기 호출마다 | 아래(L-008). 모르는 페이지는 무시해도 된다 |
 | `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy`, L-009: `late_cause`(`link` = 전송이 막혔거나 늦게 온 것을 따라잡는 중, `server` = 계산이 밀림, 없으면 빈 값), `refined`·`segments`(정제된 / 닫힌 구간 수), `after`(정지 뒤 하는 일: `map`·`accuracy`·`save`) |
 | `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `dropped_late_frames`, `late_policy`), `accel`, L-009: `first_points`(첫 점까지의 분해), `t2`(정제 요약), `t2_t1_delay_ms`, `accuracy`(라이브와 배치의 **불일치**. 기준값과 비교한 정확도가 아니다) |
-| `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
+| `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`preparing`(앞 세션은 끝났고 worker를 다시 띄우는 중)·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
 | `refined`(이진) | 서버를 T2로 켰을 때, 구간 정제가 끝날 때마다(L-009) | 아래. 다시 접속하면 처음부터 다시 보낸다 |
 
 ### `map` 메시지

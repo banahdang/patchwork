@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import signal
 import subprocess
@@ -167,7 +168,7 @@ class Bench:
     def __init__(self, load=0.5, ms=10.0, after=30.0, **kw):
         self.t, self.ms, self.alive, self.jobs, self.aborted, self.stop = 0.0, ms, True, [], 0, False
         st = SimpleNamespace(telemetry=Telemetry(stream_t0=0.0), kf_times=[], keyframes=[], glob_c2w={}, settings=from_preset("preview"))
-        self.st, self.ready = st, []
+        self.st, self.ready, self.timeout_s = st, [], None
         self.s = BudgetScheduler(SegmentSettings(**kw), st, self, lambda seg: None, lambda seg: {"id": seg.index, "steps": seg.real["steps"]}, True,
                                  lambda: self.t, lambda: load, after, lambda seg: self.ready.append(seg.index), lambda: self.stop)
 
@@ -259,6 +260,59 @@ def test_an_error_of_t2_never_reaches_the_live_map():
     b.frames(45)
     b.s.finish(44, {i: i * 0.5 for i in range(45)})
     assert "no space" in b.s._broken and not b.s.spans and b.s.report(22.5)["summary"]["ready"] == 0
+
+
+def test_a_hanging_refiner_costs_the_live_map_one_second(tmp_path):
+    """QA L-009 F1: the T2 process stands still (SIGSTOP) while somebody films. T1 waits once, for the limit, then goes on without T2."""
+    from live.net.serve import synthetic
+
+    syn = synthetic(tmp_path / "syn", 400)
+    frames = [dict(syn["frames"][i % len(syn["frames"])], t=i * 0.35) for i in range(80)]
+    cfg = from_preset("preview", warm_start=3, preview=4, preview_first=2, kf_interval_s=0.35)
+
+    async def film(srv, port):
+        async def hang():
+            while not (srv.session and srv.session.sched and srv.session.sched._running):
+                await asyncio.sleep(0.01)
+            pid, late = srv.refiner.proc.pid, srv.session.sched.after
+            os.kill(pid, signal.SIGSTOP)
+            return pid, late
+
+        h = asyncio.create_task(hang())
+        rep = await FakePhone("127.0.0.1", port, token="k").run(frames)
+        pid, late = await asyncio.wait_for(h, 1)
+        await asyncio.wait_for(srv.session.done.wait() if srv.session else asyncio.sleep(0), 30)
+        assert srv.refiner.alive and srv.refiner.proc.pid != pid and not Path(f"/proc/{pid}").exists()  # a new one for the next session
+        return rep, srv.last_result, late
+
+    rep, res, late = with_server({"truth": syn["truth"]}, tmp_path / "s", film, settings=cfg, t2=True, t2_backend="stub", t2_model="0.2,8,0.1")
+    t2, d = res["t2_segments"], res["t2_segments"]["t1_delay_ms"]
+    waits = [b - a for a, b, *_ in t2_spans(res)]
+    assert not late and rep["final"]["error"] is None and res["source"]["released"] == 80 and all(w["status"] == "OK" for w in res["windows"])
+    assert max(d["windows"]["max_ms"], d["previews"]["max_ms"]) < 1300 and max(waits) >= 0.95
+    s = t2["summary"]
+    assert "gave no answer within 1.0 s" in s["switched_off"] and "while filming" in s["switched_off"] and s["failed"] == 1 and s["ready"] + s["left_out"] + 1 == s["closed"]
+    assert "switched_off(a piece of segment" in t2_line("S", res) and replay(res["session_dir"])["same"]
+
+
+def t2_spans(res) -> list:
+    return [x for x in res["t2_segments"]["lane"]["t2"]]
+
+
+def test_a_piece_may_take_a_second_while_filming_and_the_rest_of_the_time_after_it():
+    b = Bench(load=0.85)
+    b.frames(45)
+    b.s.finish(44, {i: i * 0.5 for i in range(45)})
+    assert b.s.END_PIECE_S >= b.timeout_s > 1.0  # nobody waits after the stream
+    b = Bench()
+    b.frames(24)
+    assert b.s.spans and b.timeout_s == 1.0
+    b.step = lambda chunk=None: {"done": True, "ok": False, "error": "TIMEOUT: no reply", "s": 1.0}
+    n = len(b.s.spans)
+    b.frames(30)
+    assert len(b.s.spans) == n + 1 and "no answer" in b.s._broken  # once, not once per piece
+    b.s.finish(53, {i: i * 0.5 for i in range(54)})
+    assert "no answer" in b.s.report(27.0)["summary"]["switched_off"]
 
 
 def test_t2_delay_counts_only_waiting_for_a_piece():
@@ -356,13 +410,99 @@ def test_a_comparison_that_goes_wrong_is_bounded_and_the_session_ends(synth, tmp
             second = await FakePhone("127.0.0.1", port, token="k", realtime=False).run(session_frames(synth["session"], 6))
             if "refused" not in second:
                 break
-            assert second["refused"]["code"] == "busy"  # the model is not back yet
+            assert second["refused"]["code"] == "preparing" and "준비 중" in second["refused"]["message"]  # the model is not back yet: nobody else films (QA F3)
             await asyncio.sleep(0.2)
         return rep["final"], took, second
 
     f, took, second = with_server(synth, tmp_path, film, accuracy=True, accuracy_timeout_s=1.0)
     assert f["error"] is None and f["digest"] and f["accuracy"]["status"] == ("SKIPPED" if how == "hangs" else "FAILED")
     assert "final" in second and (how == "fails" or took < 25)
+
+
+def test_while_the_model_comes_back_the_phone_is_told_so(synth, tmp_path, monkeypatch):
+    """QA L-009 F3: the result is out, a worker is being started again. Nobody films, so not "busy"."""
+    from live.net.server import LiveServer
+
+    real = LiveServer.revive
+
+    async def slow(self):
+        await asyncio.sleep(1.5)
+        await real(self)
+
+    monkeypatch.setattr(LiveServer, "revive", slow)
+
+    async def film(srv, port):
+        fr = session_frames(synth["session"], 8)
+        phone = lambda: FakePhone("127.0.0.1", port, token="k", realtime=False).run(fr)  # noqa: E731
+        await phone()
+        told = (await phone())["refused"]
+        await asyncio.sleep(1.7)
+        return told, await phone()
+
+    told, after = with_server(synth, tmp_path, film)
+    assert told["code"] == "preparing" and told["retry_s"] and "다음 촬영을 준비 중" in told["message"] and "final" in after
+
+
+DRIVER = """
+import os, signal, sys
+from live import accuracy
+from live.net import serve
+from live.window import WindowCaller
+how, real, n = sys.argv.pop(1), accuracy.compare, [0]
+def compare(st, caller, k=60):
+    n[0] += 1
+    if n[0] > 1:  # not the self check
+        pid = caller.resident.proc.pid
+        work = [os.path.join(d, x) for d, _, f in os.walk(caller.work_dir / "t2seg") for x in f]
+        print("INJECTED", how, "derived files now:", len(work), flush=True)
+        if how == "error":
+            read = caller._read_out
+            def broken(*a):
+                caller._read_out = read
+                raise RuntimeError("injected, after the call wrote its output")
+            caller._read_out = broken
+        if how in ("hang", "sigterm"):
+            os.kill(pid, signal.SIGSTOP)
+        if how == "killed":
+            os.kill(pid, signal.SIGKILL)
+        if how == "sigterm":
+            os.kill(os.getpid(), signal.SIGTERM)
+    return real(st, caller, k)
+accuracy.compare = compare
+sys.exit(serve.main(sys.argv[1:]))
+"""
+
+
+@pytest.mark.parametrize("how", ["ok", "error", "hang", "killed", "sigterm"])
+def test_nothing_made_from_the_photos_stays_after_a_session(synth, tmp_path, how):
+    """QA L-009 F2, on the disk: after a session only the files that may be uploaded are left (and the workers' logs, the stand-in's poses)."""
+    run = tmp_path / "run"
+    p = subprocess.Popen([sys.executable, "-c", DRIVER, how, "--mode", "gpu", "--method", "SYN-PTS", "--device", "cpu", "--public", "local", "--run", str(run), "--tag", "serve-t",
+                          "--minutes", "5", "--preview", "4", "--accuracy", "--accuracy-timeout-s", "3", "--t2", "--t2-stub-model", "0.1,2,0.05"],
+                         cwd=REPO, env=dict(os.environ, PYTHONPATH=str(REPO), PYTHONUNBUFFERED="1"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    o = Output(p)
+
+    def left():
+        return sorted(str(q.relative_to(run)) for q in run.rglob("*") if (q.is_symlink() or not q.is_dir()) and q.relative_to(run).parts[0] != "public")
+
+    try:
+        host, port, _, key = split_url(o.wait(r"^READY: ").split("PHONE_URL=")[1])
+        ph = FakePhone(host, port, token=key)
+        rep = asyncio.run(ph.run(session_frames(synth["session"])))
+        assert int(o.wait(r"^INJECTED ").split(": ")[1]) > 0 and rep["final"]["t2"]["ready"] >= 1  # there was something to delete
+        assert o.wait(r"^SESSION 1 disk:", 40) == "SESSION 1 disk: photos_left=0 derived_left=0"
+        want = {"ok": ("OK",), "error": ("FAILED",), "hang": ("SKIPPED", "FAILED"), "killed": ("OK", "FAILED"), "sigterm": ("SKIPPED",)}[how]  # killed: started again, or noticed only in the call
+        assert rep["final"]["accuracy"]["status"] in want
+        if how != "sigterm":
+            assert set(left()) <= {"live/_synthetic/truth_long.npz", "live/_work/refine_worker.log", "live/_work/refine_worker.pid", "live/_work/resident_worker.log", "live/_work/resident_worker.pid"}
+            p.send_signal(signal.SIGTERM)
+        assert p.wait(60) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+    o.wait(r"^SERVE=ended\(ok, signal SIGTERM\) sessions=1 photos_left_on_disk=0 derived_left_on_disk=0$", 5)
+    assert not left() and not check(run / "public") and not list(run.rglob("*.ply")) and not list(run.rglob("*.jpg"))
+    assert {q.name for q in (run / "public" / "session_01").iterdir()} == {"latency.json", "accuracy.json", "run.json", "clock.json", "map_points.npz", "timeline.html"}
 
 
 def test_serve_stage_with_t2_and_comparison(synth, tmp_path):
@@ -388,7 +528,7 @@ def test_serve_stage_with_t2_and_comparison(synth, tmp_path):
     finally:
         if p.poll() is None:
             p.kill()
-    o.wait(r"^SERVE=ended\(ok, signal SIGTERM\) sessions=1 photos_left_on_disk=0", 5)
+    o.wait(r"^SERVE=ended\(ok, signal SIGTERM\) sessions=1 photos_left_on_disk=0 derived_left_on_disk=0", 5)
     pub = tmp_path / "home" / "run" / "public"
     assert not check(pub) and not list((tmp_path / "home").glob("run/**/*.jpg"))
     a = json.loads((pub / "session_01" / "accuracy.json").read_text())
@@ -396,7 +536,7 @@ def test_serve_stage_with_t2_and_comparison(synth, tmp_path):
     assert {q.name for q in (pub / "session_01").iterdir()} == {"latency.json", "accuracy.json", "run.json", "clock.json", "map_points.npz", "timeline.html"}
 
 
-@pytest.mark.parametrize("env,msg", [({"SERVE_ACCURACY": "yes"}, "SERVE_ACCURACY must be 0 or 1"), ({"LIVE_START_FAST": "2"}, "LIVE_START_FAST must be 0 or 1"),
+@pytest.mark.parametrize("env,msg", [({"SERVE_ACCURACY": "yes"}, "SERVE_ACCURACY must be 0 or 1"), ({"LIVE_START_FAST": "2"}, "LIVE_START_FAST must be 0 or 1"), ({"SERVE_T2_WAIT_S": "0"}, "SERVE_T2_WAIT_S must be"),
                                      ({"SERVE_PREVIEW": "4", "LIVE_PREVIEW_FIRST": "9"}, "preview_first must be")])
 def test_new_settings_are_checked(tmp_path, env, msg):
     p = entry(tmp_path, env, stubs=None)

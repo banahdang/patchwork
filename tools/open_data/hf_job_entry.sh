@@ -36,6 +36,7 @@
 #   SERVE_MINUTES=30       time for phones after the self check; 0 = self check only
 #   JOB_TIMEOUT_MIN=60     the platform timeout of this job: everything ends 6 min before it
 #   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments in the pauses of T1, the rest after the session (one more GPU process)
+#   SERVE_T2_WAIT_S=1      while somebody films, a refinement piece without an answer for this long is given up and T2 is off for that session
 #   SERVE_ACCURACY=0       1 = after each session one batch call on its keyframes, live against batch (self-consistency, no ground truth),
 #                          at most 60 s, then the photos are deleted
 #   CLOUDFLARED_VERSION / CLOUDFLARED_SHA256 / CLOUDFLARED_URL   CLOUDFLARED_BIN = a binary that is already there
@@ -309,7 +310,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   BOOT_ARGS+=(--no-weights)   # only the live method's weights are fetched (step live_weights)
 fi
 if [ "$SERVE_PLAN" = 1 ]; then
-  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"
+  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"; SERVE_T2_WAIT_S="${SERVE_T2_WAIT_S:-1}"
   SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"
   # sha256 from the release notes of cloudflare/cloudflared 2026.10.7 (2026-10-30)
   CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.10.7}"
@@ -319,6 +320,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
   case "$SERVE_MODE" in cpu|gpu) ;; *) echo "ERROR: SERVE_MODE must be cpu or gpu (got '$SERVE_MODE')" >&2; exit 2 ;; esac
   case "$SERVE_ACCURACY" in 0|1) ;; *) echo "ERROR: SERVE_ACCURACY must be 0 or 1 (got '$SERVE_ACCURACY')" >&2; exit 2 ;; esac
   case "$SERVE_T2" in 0|1) ;; *) echo "ERROR: SERVE_T2 must be 0 or 1 (got '$SERVE_T2')" >&2; exit 2 ;; esac
+  [[ "$SERVE_T2_WAIT_S" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "ERROR: SERVE_T2_WAIT_S must be a whole number from 1 to 20 (got '$SERVE_T2_WAIT_S')" >&2; exit 2; }
   for _v in SERVE_MINUTES JOB_TIMEOUT_MIN SERVE_SESSION_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be a whole number (got '${!_v}')" >&2; exit 2; }
   done
@@ -878,7 +880,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
     [ "$SERVE_MODE" = gpu ] && { py="$FFPY"; args+=(--method "$LIVE_METHOD" --device "$LIVE_DEVICE"); live_env; }
     [ "$SERVE_MODE" = gpu ] || cd "$PW_REPO" || return 1
     [ "$SERVE_MODE" = gpu ] && [ -n "$LIVE_WEIGHTS" ] && args+=(--weights "$LIVE_WEIGHTS")
-    [ "$SERVE_T2" = 1 ] && args+=(--t2)
+    [ "$SERVE_T2" = 1 ] && args+=(--t2 --t2-piece-s "$SERVE_T2_WAIT_S")
     [ "$SERVE_ACCURACY" = 1 ] && args+=(--accuracy)
     args+=("${LIVE_OPTS[@]}")
     [ -n "$LIVE_WINDOW" ] && args+=(--window "$LIVE_WINDOW")
