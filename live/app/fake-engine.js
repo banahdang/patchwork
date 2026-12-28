@@ -146,10 +146,11 @@
 
   // ---------------------------------------------------------------- the server that is not there
   class FakeEngine {
-    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.lastTick = performance.now(); setInterval(() => this.tick(), 60); }
+    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.lastTick = performance.now(); this.timer = setInterval(() => this.tick(), 60); }
+    close() { clearInterval(this.timer); this.job = null; this.subs = []; }
     on(fn) { this.subs.push(fn); }
     emit(type, data) { for (const f of this.subs) f(type, data); }
-    power(on, minutes = 20) {
+    power(on, minutes = 10) {
       const s = this.server;
       if (!on) { if (this.job) this.cancel('server'); Object.assign(s, { state: 'off', step: 0, left: 0 }); }
       else if (s.state === 'off' || s.state === 'failed') Object.assign(s, { state: 'preparing', step: 0, prep: 0, since: 0, spent: 0, minutes, left: minutes * 60 });

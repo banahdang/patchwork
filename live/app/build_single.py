@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 
 def build() -> str:
     page = (HERE / "index.html").read_text(encoding="utf-8")
+    page = page.replace("<title>", '<meta name="live-draft" content="1">\n<title>', 1)  # one file has no server behind it: made-up data unless somebody enters an address
     page = page.replace('<link rel="stylesheet" href="style.css">', "<style>\n" + (HERE / "style.css").read_text(encoding="utf-8") + "</style>")
     return re.sub(r'<script src="([\w-]+\.js)"></script>', lambda m: "<script>\n" + (HERE / m[1]).read_text(encoding="utf-8").replace("</script", "<\\/script") + "</script>", page)
 

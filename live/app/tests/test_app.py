@@ -26,7 +26,8 @@ except ImportError:
 
 CHROME = next((p for p in (shutil.which("google-chrome"), shutil.which("chromium"), "/opt/pw-browsers/chromium") if p and Path(p).is_file()), None)
 pytestmark = pytest.mark.skipif(sync_playwright is None or CHROME is None, reason="needs playwright and Chrome")
-FLAGS = ["--no-sandbox", "--disable-background-networking", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+FLAGS = ["--no-sandbox", "--disable-background-networking", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"]  # the browser itself reaches nothing outside either
 CAMERA = ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"]
 PHONE, DESK = {"width": 380, "height": 780}, {"width": 1280, "height": 800}
 SHOTS = os.environ.get("PW_SHOTS")

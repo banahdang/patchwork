@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f1416">
 <link rel="icon" href="data:,">
-<title>실시간 3D 시험 (시안)</title>
+<title>실시간 3D 시험</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -48,7 +48,7 @@
           <label id="drop"><input id="file" type="file"><b id="dropt"></b><span id="droph"></span></label>
           <div id="picked" aria-live="polite"></div>
         </div>
-        <form id="opts" onsubmit="return false"></form>
+        <form id="opts"></form>
       </div>
     </section>
     <!-- 3 -->
@@ -56,7 +56,7 @@
       <div id="capintro" class="narrow">
         <h1>폰으로 찍으면 3D가 쌓입니다</h1>
         <ul class="rules">
-          <li class="first"><b>사람이 없는 본인 공간만 찍어 주세요</b><span>사람, 화면, 서류가 보이지 않게 하세요. 이 시안에서는 사진을 보내지 않습니다.</span></li>
+          <li class="first"><b>사람이 없는 본인 공간만 찍어 주세요</b><span id="capsend"></span></li>
           <li><b>폰을 세로로 드세요</b><span>찍는 동안 가로로 돌리지 않습니다.</span></li>
           <li><b>옆으로 천천히 움직이세요</b><span>한자리에서 돌기만 하면 3D가 잘 안 됩니다. 밝은 곳에서 30~40초가 좋습니다.</span></li>
         </ul>
@@ -64,7 +64,7 @@
           <label>초당 장수<select id="c-fps"><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
           <label>사진 긴 변<select id="c-side"><option>518</option><option selected>640</option><option>960</option></select></label>
           <label>위치(GPS) 함께 기록<input type="checkbox" id="c-gps"></label>
-          <p class="note">시안에서는 바꿔도 결과가 달라지지 않습니다.</p>
+          <p class="note" id="capsetnote">시안에서는 바꿔도 결과가 달라지지 않습니다.</p>
         </details>
         <p id="capwarn" class="bad" role="alert"></p>
         <button id="capgo" class="main wide">촬영 시작</button>
@@ -84,6 +84,7 @@
         <div id="stage">
           <div id="resbar"><div><h2 id="resname"></h2><p id="resstate" class="state" role="status"></p></div><button id="rescancel">그만두기</button></div>
           <ol id="steps"></ol>
+          <p id="mocknote" role="note" hidden></p>
           <div id="viewbox"><canvas id="view" aria-label="3D 점. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="viewhint">첫 점을 기다리는 중입니다</p>
             <button id="solid" aria-pressed="false">상태 색으로 보기</button>
             <div class="zoom"><button data-z="1.25" aria-label="확대">+</button><button data-z="0.8" aria-label="축소">−</button><button data-z="home" aria-label="처음 시점으로">처음</button></div></div>
@@ -110,6 +111,8 @@
 <dialog id="dlg"><div id="dlgbody"></div></dialog>
 <script src="fake-engine.js"></script>
 <script src="view3d.js"></script>
+<script src="frames.js"></script>
+<script src="engine-real.js"></script>
 <script src="store.js"></script>
 <script src="app.js"></script>
 </body>

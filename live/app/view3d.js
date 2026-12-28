@@ -11,8 +11,9 @@
   class Cloud {
     constructor() { this.clear(); }
     clear() { this.n = 0; this.cap = 4096; this.pos = new Float32Array(3 * this.cap); this.col = new Uint8Array(4 * this.cap); this.cams = new Map(); this.prov = new Map(); this.ref = new Map(); this.dirty = true; this.version = (this.version || 0) + 1; }
-    decode(h, buf, n, o0 = 0) {
-      const q = new Uint16Array(buf, o0, 3 * n), rgb = new Uint8Array(buf, o0 + 6 * n, 3 * n), pos = new Float32Array(3 * n), col = new Uint8Array(4 * n);
+    decode(h, buf, n, o0 = 0, small = false) {
+      const q = new Uint16Array(buf, o0, 3 * n), rgb = small ? new Uint8Array(3 * n) : new Uint8Array(buf, o0 + 6 * n, 3 * n), pos = new Float32Array(3 * n), col = new Uint8Array(4 * n);
+      if (small) new Uint16Array(buf, o0 + 6 * n, n).forEach((c, i) => { const r = c >> 11, g = (c >> 5) & 63, b = c & 31; rgb[3 * i] = (r << 3) | (r >> 2); rgb[3 * i + 1] = (g << 2) | (g >> 4); rgb[3 * i + 2] = (b << 3) | (b >> 2); });
       for (let k = 0; k < n; k++) { for (let d = 0; d < 3; d++) { pos[3 * k + d] = h.origin[d] + q[3 * k + d] * h.step[d]; col[4 * k + d] = rgb[3 * k + d]; } col[4 * k + 3] = 255; }
       return { pos, col, n };
     }
@@ -23,9 +24,11 @@
         for (const [f, n] of h.frames) { this.prov.set(f, { pos: a.pos.subarray(3 * o, 3 * (o + n)), col: a.col.subarray(4 * o, 4 * (o + n)), n }); o += n; }
         for (const c of h.cams || []) if (!this.cams.has(c[0])) this.cams.set(c[0], c.slice(1));
       } else if (h.type === 'refined') this.ref.set(h.segment, { ...this.decode(h, body, h.n), range: h.frame_range });
-      else if (h.type === 'map' && h.fmt !== 'compact') {
+      else if (h.type === 'map') {
         if (h.reset) { this.n = 0; this.cams.clear(); }
-        const removed = new Uint32Array(body, 0, h.n_removed), ids = new Uint32Array(body, 4 * h.n_removed, h.n), a = this.decode(h, body, h.n, 4 * (h.n_removed + h.n));
+        const removed = new Uint32Array(body, 0, h.n_removed), small = h.fmt === 'compact', nNew = small ? h.n_new : 0, o0 = 4 * (h.n_removed + h.n - nNew); let ids = new Uint32Array(body, 4 * h.n_removed, h.n - nNew);
+        if (small) { const all = new Uint32Array(h.n); for (let i = 0; i < nNew; i++) all[i] = h.first_id + i; all.set(ids, nNew); ids = all; } // new points come first, without their numbers
+        const a = this.decode(h, body, h.n, o0, small);
         let top = this.n; for (const i of ids) if (i >= top) top = i + 1;
         if (top > this.cap) { while (this.cap < top) this.cap *= 2; const p = new Float32Array(3 * this.cap), c = new Uint8Array(4 * this.cap); p.set(this.pos); c.set(this.col); this.pos = p; this.col = c; }
         this.n = top; for (const i of removed) this.col[4 * i + 3] = 0;
@@ -39,9 +42,9 @@
     get refN() { let n = 0; for (const v of this.ref.values()) n += v.n; return n; }
   }
 
-  class View {
+  class View { // opt.tint: colour by state from the start (the small map while filming); else the photo's own colour
     constructor(canvas, opt = {}) {
-      this.c = canvas; this.cloud = new Cloud(); this.show = { map: true, prov: true, ref: true, solid: false, path: true }; this.linked = []; this.eye = null; Object.assign(this, START, { center: null, radius: 1 });
+      this.c = canvas; this.cloud = new Cloud(); this.show = { map: true, prov: true, ref: true, solid: false, path: true }; this.linked = []; this.eye = null; this.tint = !!opt.tint; Object.assign(this, START, { center: null, radius: 1 });
       this.gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false });
       if (!this.gl) canvas.insertAdjacentHTML('afterend', '<p class="nogl">이 브라우저에서는 3D를 그릴 수 없습니다. 수치는 그대로 볼 수 있습니다.</p>'); else this.init();
       canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
@@ -96,7 +99,7 @@
       const size = this.eye ? h * 0.085 : h * this.radius * 0.02;
       const layer = (b, tint, k, s, round, solid = 0.88) => { if (!b.n) return; gl.uniform1f(this.u.w, this.show.solid ? solid : k); gl.uniform3f(this.u.t, ...tint); gl.uniform1f(this.u.s, size * s); gl.uniform1f(this.u.big, this.eye ? 26 : 10); gl.uniform1f(this.u.round, round ? 1 : 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, b.p); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ARRAY_BUFFER, b.c); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0); gl.drawArrays(gl.POINTS, 0, b.n); };
-      if (this.show.map) layer(this.b.map, [0.81, 0.85, 0.84], 0, 1, false, 0.7); if (this.show.ref) layer(this.b.ref, TINT.ref, 0.45, 1.2); if (this.show.prov) layer(this.b.prov, TINT.prov, 0.72, 1.5, true);
+      if (this.show.map) layer(this.b.map, [0.81, 0.85, 0.84], 0, 1, false, 0.7); if (this.show.ref) layer(this.b.ref, TINT.ref, this.tint ? 0.45 : 0, 1.2); if (this.show.prov) layer(this.b.prov, TINT.prov, this.tint ? 0.72 : 0.3, 1.5, true);
       if (this.show.path && this.b.path.n && !this.eye) { gl.disable(gl.DEPTH_TEST); gl.uniform1f(this.u.s, size * 1.6); gl.uniform1f(this.u.w, 1); gl.uniform3f(this.u.t, 0.55, 0.78, 0.95); gl.uniform1f(this.u.round, 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.b.path.p); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ARRAY_BUFFER, this.b.path.c); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0); gl.drawArrays(gl.LINE_STRIP, 0, this.b.path.n); }
     }
