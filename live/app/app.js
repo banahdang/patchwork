@@ -116,7 +116,7 @@
       ${p.size > LIMIT_GB * 1e9 ? `<div class="badbox"><p><b>파일이 너무 큽니다.</b> ${LIMIT_GB} GB보다 작은 파일을 고르거나 짧게 잘라 주세요.</p></div>` : ''}
       ${p.unread ? '<div class="warnbox"><p>이 브라우저가 파일 내용을 읽지 못했습니다. 아이폰의 고효율 형식일 수 있습니다. 그대로 올리면 서버에서 다시 확인합니다.</p></div>' : ''}
       ${p.mixed ? '<div class="warnbox"><p>크기가 다른 사진이 섞여 있습니다. 가장 많은 크기의 사진만 쓰입니다.</p></div>' : ''}${p.few ? '<div class="warnbox"><p>사진이 적습니다. 20장 넘게 넣어야 3D가 잘 나옵니다.</p></div>' : ''}
-      <p class="note">파일 이름: ${esc(p.name)}${p.files > 1 ? ` 외 ${p.files - 1}개` : ''}. 시안에서는 파일을 어디로도 보내지 않습니다.</p>`;
+      <p class="note">파일 이름: ${esc(p.name)}${p.files > 1 ? ` 외 ${p.files - 1}개` : ''}. <b>시안에서는 이 파일을 처리하지 않습니다.</b> 어디로도 보내지 않고, 결과 화면에는 예시 건물이 나옵니다.</p>`;
     for (const t of p.thumbs || []) el.querySelector('.thumbs').append(t);
   }
   $('picked').addEventListener('click', (e) => { if (e.target.closest('[data-p=cut]')) { A.pick.cut = true; drawUpload(); } });
@@ -226,7 +226,7 @@
     T = { rate, kf, end: Math.max(now, 0.1), delay: delays(r), load: r.events.filter((e) => e.msg && e.msg.type === 'status' && e.msg.load > 0).map((e) => ({ t: e.t, v: e.msg.load })), film: (nf + 1) / 2 / rate };
   }
   function drawAt() { // everything that follows the time cursor
-    const r = A.run, t = A.t; player.seek(t, !r.live); if (!r.live && !view.center) player.frame(); const c = view.cloud, any = c.n || c.provN;
+    const r = A.run, t = A.t; player.seek(t, !r.live); { let mn = $('mocknote'); if (!mn) { mn = document.createElement('p'); mn.id = 'mocknote'; mn.setAttribute('role', 'note'); mn.style.cssText = 'margin:10px 0;padding:10px 12px;border:1px dashed #f0b23e;border-radius:10px;color:#f3dca6;font-size:15px;line-height:1.45'; const box = $('view').parentNode; box.parentNode.insertBefore(mn, box); } const txt = r.kind === 'sample' ? '' : r.kind === 'camera' ? '시안이라 찍은 화면은 처리하지 않았습니다. 아래 3D는 예시 건물입니다. 진짜 3D는 엔진과 연결한 뒤부터 나옵니다.' : '시안이라 올린 파일은 처리하지 않았습니다. 아래 3D는 예시 건물입니다. 진짜 3D는 엔진과 연결한 뒤부터 나옵니다.'; mn.hidden = !txt; if (mn.textContent !== txt) mn.textContent = txt; } if (!r.live && !view.center) player.frame(); const c = view.cloud, any = c.n || c.provN;
     $('viewhint').hidden = !!any; if (!any) $('viewhint').textContent = r.live ? '첫 점을 기다리는 중입니다' : r.events.some((e) => e.buf) ? '이 시각에는 아직 점이 없습니다' : '점이 만들어지기 전에 끝났습니다';
     const lay = [['prov', '잠정', c.provN, '<circle cx="6" cy="8" r="4.5" fill="#f0b23e"/>'], ['map', '확정', c.n, '<path d="M2 4h8v8H2z" fill="#cfd8d6"/>'], ['ref', '다듬음', c.refN, '<path d="M6 1.5l5 6-5 6-5-6z" fill="#2fb67c"/>']];
     if ($('layers').children.length !== 3) $('layers').innerHTML = lay.map(([k]) => `<button data-l="${k}"></button>`).join('');
