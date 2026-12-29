@@ -261,6 +261,7 @@ class LatencyLog:
             "legs_ms": {k: _stats([r["legs_ms"][k] for r in (rows if k in LEGS[:2] else full)]) for k in LEGS},
             "total_ms": _stats([r["total_ms"] for r in full]),
             "total_newest_frame_ms": _stats([r["total_ms"] for r in newest.values()]),
+            "server_newest_frame_ms": _stats([r["legs_ms"]["server_wait"] + r["legs_ms"]["server_process"] + r["legs_ms"]["server_send_wait"] for r in newest.values()]),
             "server_breakdown": {"unit": "s", "clock": "server clock, measured", "parts": list(breakdown.PARTS), "newest_frame": breakdown.summary(sec(newest.values())),
                                  "all_keyframes": breakdown.summary(sec(full))},
             **extra,
@@ -272,3 +273,14 @@ class LatencyLog:
             "clock": self.clock.summary(),
             "frames": rows,
         }
+
+    @staticmethod
+    def without_live(lat: dict) -> dict:
+        """L-010, a film sent as fast as possible: "captured -> on the screen" has no meaning there (a picture waits in the queue because it was sent early), so these
+        numbers are taken out. What stays under ``queued_ms`` is the time from handing a picture over to seeing it, waiting included. The parts of the calls stay valid."""
+        out = {**lat, "live": False, "queued_ms": {"total_ms": lat["total_ms"], "total_newest_frame_ms": lat["total_newest_frame_ms"],
+                                                   "definition": "picture handed to the page's sender -> drawn, waiting in the queue included; NOT a live latency"}}
+        for k in ("total_ms", "total_newest_frame_ms", "server_newest_frame_ms", "first_seen_ms", "first_points", "legs_ms"):
+            if k in out:
+                out[k] = None
+        return out

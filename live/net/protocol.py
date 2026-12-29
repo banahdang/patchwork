@@ -23,19 +23,31 @@ from typing import Optional
 import numpy as np
 
 from contracts import conventions as cv
-from live.net import PROTOCOL, PROTOCOL_VERSION
+from live.net import ACCEPTED_VERSIONS, PROTOCOL, PROTOCOL_VERSION
 
 MAX_HEADER = 1 << 20
 MAX_SEQ = 999_999  # rgb/{frame_id:06d}.jpg
 MAX_PHONE_MS = 1e11  # performance.now(): three years
 MAX_SIDE = 4096  # px
-PLATFORMS = ("ios", "android")
+PLATFORMS = ("ios", "android", "desktop")
 REF_SPACES = ("local", "local-floor")
-MODES = ("gum", "webxr", "synthetic")  # getUserMedia | WebXR camera-access | fake phone
+MODES = ("gum", "webxr", "synthetic", "upload")  # getUserMedia | WebXR camera-access | fake phone | pictures the page took out of a chosen file (L-010)
+SOURCES = ("camera", "video", "images")  # L-010
+PACES = ("real", "max")  # of a video: as fast as it was filmed | as fast as it goes
+MAX_MEDIA_MS = 86_400_000.0  # a day
+OPTIONS = ("preset", "refine", "compare", "result")  # of hello.options; what a value may be is up to the server (live.net.server.LiveServer.choose)
 
 
 class ProtocolError(ValueError):
     pass
+
+
+class OptionError(ProtocolError):
+    """An option of the hello that this server does not do. ``allowed`` goes back to the client, the refused value never does."""
+
+    def __init__(self, field: str, message: str, allowed=()):
+        super().__init__(message)
+        self.field, self.allowed = field, list(allowed)
 
 
 def pack(header: dict, payload: bytes = b"") -> bytes:
@@ -113,9 +125,10 @@ def check_hello(h: dict) -> dict:
     h = plain(h)
     if h.get("type") != "hello" or h.get("protocol") != PROTOCOL:
         raise ProtocolError("first message must be hello of " + PROTOCOL)
-    if str(h.get("v", "")).split(".")[:2] != PROTOCOL_VERSION.split(".")[:2]:  # 0.x: a minor bump may break
-        raise ProtocolError(f"other protocol version, server speaks {PROTOCOL_VERSION}")
-    out = {"type": "hello", "protocol": PROTOCOL, "v": PROTOCOL_VERSION}
+    v = ".".join(str(h.get("v", "")).split(".")[:2])
+    if v not in ACCEPTED_VERSIONS:  # 0.x: a minor bump may break; this one did not
+        raise ProtocolError(f"other protocol version, server speaks {', '.join(ACCEPTED_VERSIONS)}")
+    out = {"type": "hello", "protocol": PROTOCOL, "v": v}
     if h.get("resume"):
         if not isinstance(h["resume"], str) or not _text(h["resume"], 64):
             raise ProtocolError("resume: not a key")
@@ -133,11 +146,32 @@ def check_hello(h: dict) -> dict:
     if not isinstance(dev, dict):
         raise ProtocolError("device missing")
     ref = cap.get("reference_space")
+    source, pace = cap.get("source") or ("video" if cap["mode"] == "upload" else "camera"), cap.get("pace") or "real"
+    if source not in SOURCES or (source == "camera" and cap["mode"] == "upload"):
+        raise OptionError("capture.source", "capture.source: not a known source, or it does not fit capture.mode", SOURCES)
+    paces = {"camera": ("real",), "video": PACES, "images": ("max",)}[source]
+    if source == "images" and cap.get("pace") is None:
+        pace = "max"
+    if pace not in paces:
+        raise OptionError("capture.pace", f"capture.pace: not possible for source {source}", paces)
     return {**out, "clock": {k: float(clk[k]) for k in ("t_ms", "utc_ms")}, "pose_convention": cv.CONVENTION_ID,
             "device": {"id": _text(dev.get("id"), 20), "model": _text(dev.get("model"), 40),
                        "platform": dev["platform"] if dev.get("platform") in PLATFORMS else None, "ua": _text(dev.get("ua"), 200)},
             "capture": {"mode": cap["mode"], **{k: _opt_num(cap, k, 0, hi) for k, hi in (("fps", 240), ("long_side", MAX_SIDE), ("quality", 1))},
-                        "reference_space": ref if ref in REF_SPACES else None}}
+                        "reference_space": ref if ref in REF_SPACES else None, "source": source, "pace": pace},
+            **({"options": check_options(h["options"])} if h.get("options") is not None else {})}
+
+
+def check_options(o) -> dict:
+    """The known options with values of the right type. Anything else is refused, not ignored: the client asked for something it would not get."""
+    if not isinstance(o, dict):
+        raise OptionError("options", "options: not an object", OPTIONS)
+    if any(k not in OPTIONS for k in o):
+        raise OptionError("options", "options: unknown option", OPTIONS)
+    for k, v in o.items():
+        if not isinstance(v, str if k == "preset" else bool):
+            raise OptionError(k, f"options.{k}: must be {'a name' if k == 'preset' else 'true or false'}", () if k == "preset" else (True, False))
+    return dict(o)
 
 
 def _fixed(v, digits: int) -> float:
@@ -160,6 +194,7 @@ class FrameIn:
     projection: Optional[list] = None
     gps: Optional[dict] = None
     dropped: int = 0  # frames the phone skipped so far
+    t_media: Optional[float] = None  # L-010: ms inside the video (source video / images); ``t`` is then this time
 
     def c2w(self) -> Optional[np.ndarray]:
         return None if self.pose is None else cv.pose_to_matrix(*self.pose)
@@ -173,7 +208,8 @@ def parse_frame(h: dict, payload: bytes) -> FrameIn:
     seq = int(num(h, "seq", 0, MAX_SEQ))
     w, hh = int(num(h, "w", 16, MAX_SIDE)), int(num(h, "h", 16, MAX_SIDE))
     tc, ts = num(h, "t_capture", 0, MAX_PHONE_MS), num(h, "t_send", 0, MAX_PHONE_MS)
-    f = FrameIn(seq, _fixed(tc / 1000.0, 6), tc, ts, w, hh, payload, plain(str(h.get("t_capture_src", "")))[:24], dropped=int(num(h, "dropped", 0)) if "dropped" in h else 0)
+    f = FrameIn(seq, _fixed(tc / 1000.0, 6), tc, ts, w, hh, payload, plain(str(h.get("t_capture_src", "")))[:24], dropped=int(num(h, "dropped", 0)) if "dropped" in h else 0,
+                t_media=num(h, "t_media", 0, MAX_MEDIA_MS) if h.get("t_media") is not None else None)
     if h.get("pose") is not None:
         p = h["pose"]
         if not isinstance(p, dict):

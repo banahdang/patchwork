@@ -449,7 +449,7 @@ from live import accuracy
 from live.net import serve
 from live.window import WindowCaller
 how, real, n = sys.argv.pop(1), accuracy.compare, [0]
-def compare(st, caller, k=60):
+def compare(st, caller, k=60, *more):
     n[0] += 1
     if n[0] > 1:  # not the self check
         pid = caller.resident.proc.pid
@@ -467,7 +467,7 @@ def compare(st, caller, k=60):
             os.kill(pid, signal.SIGKILL)
         if how == "sigterm":
             os.kill(os.getpid(), signal.SIGTERM)
-    return real(st, caller, k)
+    return real(st, caller, k, *more)
 accuracy.compare = compare
 sys.exit(serve.main(sys.argv[1:]))
 """

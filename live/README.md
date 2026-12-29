@@ -42,6 +42,7 @@ ReplaySource ──패킷──▶ KeyframeSelector ──키프레임──▶ 
 | `preview.py` | 창 사이의 짧은 미리보기 호출, 잠정 점(L-008, 기본 꺼짐) |
 | `publish.py` · `options.py` | 재생에서도 폰에 보낼 메시지를 만들어 시간·크기를 잼 · 지연 옵션(`live.run`과 서버 공용) (L-008) |
 | `accuracy.py` | 폰 세션 끝에서 라이브와 배치의 **불일치**를 잼(L-009). 기준값과 비교한 정확도가 아니다 |
+| `disagree.py` | 라이브와 배치가 **어디서** 벌어지는지(L-010): 시간 곡선, 거리별, 이음매별, 무엇을 배치 값으로 바꾸면 사라지는지 |
 | `lat_grid.py` · `lat_page.py` | 지연 설정 비교: 장면마다 모델 적재 1회로 여러 설정 → 표(json, html, md) (L-008) |
 | `net/` | 실제 카메라 연결(L-006)과 빌린 서버에서 띄우기(L-007). `net/README.md` |
 | `run.py` | CLI, 결과 JSON(`live-run/0.2-draft`) |

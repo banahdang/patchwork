@@ -33,7 +33,12 @@ from live.net.ws import WsClosed, connect
 class FakePhone:
     def __init__(self, host: str, port: int, token: Optional[str] = None, skew_ms: float = 0.0, drift_ppm: float = 0.0, realtime: bool = True,
                  encode_ms: float = 0.0, draw_ms: float = 0.0, drop: Sequence[int] = (), swap: Sequence[int] = (), cut_after: Sequence[int] = (),
-                 reconnect_s: float = 0.2, mode: str = "synthetic", ssl=None, pad_to: int = 0, max_unacked: int = 1000, addr: Optional[str] = None):
+                 reconnect_s: float = 0.2, mode: str = "synthetic", ssl=None, pad_to: int = 0, max_unacked: int = 1000, addr: Optional[str] = None,
+                 source: str = "camera", pace: str = "real", options: Optional[dict] = None, v: str = PROTOCOL_VERSION):
+        """``source`` = video | images (L-010): the frames carry their time inside the film. ``pace`` = max: sent without waiting, but not further ahead of the
+        calculation than the server advises (``welcome.max_ahead``)."""
+        self.source, self.pace, self.options, self.v = source, pace, options, v
+        self.backlog = 0
         self.addr = addr  # connect to this IP address instead of looking ``host`` up
         self.host, self.port, self.token, self.ssl = host, port, token, ssl
         self.skew, self.drift, self.realtime = skew_ms, drift_ppm * 1e-6, realtime
@@ -62,11 +67,12 @@ class FakePhone:
         return self.skew + (time.perf_counter() - self._t0) * 1000.0 * (1.0 + self.drift)
 
     def hello(self) -> dict:
-        h = {"type": "hello", "protocol": PROTOCOL, "v": PROTOCOL_VERSION, "token": self.token}
+        h = {"type": "hello", "protocol": PROTOCOL, "v": self.v, "token": self.token}
         if self.resume:
             return {**h, "resume": self.resume}
         return {**h, "device": {"id": "fake", "model": "fake phone (python)", "platform": "android", "ua": "live.net.fake_phone"},
-                "clock": {"t_ms": self.now(), "utc_ms": time.time() * 1000.0}, "pose_convention": cv.CONVENTION_ID, "capture": {"mode": self.mode, "fps": None}}
+                "clock": {"t_ms": self.now(), "utc_ms": time.time() * 1000.0}, "pose_convention": cv.CONVENTION_ID, "capture": {"mode": self.mode, "fps": None, **({} if self.source == "camera" else {"source": self.source, "pace": self.pace})},
+                **({"options": self.options} if self.options is not None else {})}
 
     async def _open(self) -> None:
         self.ws = await connect(self.host, self.port, ssl=self.ssl, addr=self.addr)
@@ -103,11 +109,13 @@ class FakePhone:
                 elif k == "ack":
                     self.unacked.pop(h["seq"], None)
                     self.acks.append(h)
+                    self.backlog = h.get("backlog", 0)
                 elif k == "welcome":
                     self.resume, self.welcome = h["resume"], h
                     self.up.set()
                 elif k == "status":
                     self.statuses.append(h)
+                    self.backlog = h.get("backlog", 0)
                 elif k == "final":
                     self.final = h
                     self.finished.set()
@@ -188,7 +196,10 @@ class FakePhone:
             for i in order:
                 fr = frames[i]
                 nominal = start + (fr["t"] - frames[0]["t"]) * 1000.0
-                if self.realtime:
+                film, ahead = self.source != "camera", (self.welcome or {}).get("max_ahead") or 30
+                while film and self.pace == "max" and (self.backlog + len(self.unacked) > ahead) and self.up.is_set() and not self.finished.is_set():
+                    await asyncio.sleep(0.01)
+                if self.realtime and not (film and self.pace == "max"):
                     wait = nominal - self.now()
                     if wait > 0:
                         await asyncio.sleep(wait / 1000.0)
@@ -198,6 +209,8 @@ class FakePhone:
                 if self.encode_ms:
                     await asyncio.sleep(self.encode_ms / 1000.0)
                 h = {"type": "frame", "seq": i, "t_capture": tc, "t_send": self.now() if self.realtime else tc, "w": fr["w"], "h": fr["h"], "t_capture_src": "synthetic"}
+                if film:
+                    h.update(t_media=(fr["t"] - frames[0]["t"]) * 1000.0, t_capture_src="media")
                 h.update({k: fr[k] for k in ("pose", "projection", "gps") if k in fr})
                 msg = P.pack(h, fr["jpeg"] + b"\0" * max(0, self.pad_to - len(fr["jpeg"])))
                 self.unacked[i] = msg
@@ -219,6 +232,35 @@ class FakePhone:
             pinger.cancel()
             await self.ws.close()
         return {"final": self.final, "maps": self.maps, "previews": self.previews, "sync": self.sync.summary(), "n_connects": self.n_connects}
+
+
+async def http_get(host: str, port: int, path: str, token: Optional[str] = None, verb: str = "GET", ssl=None) -> tuple:
+    """-> (status, headers, body) of the server's HTTP side (``/api/...``, L-010)."""
+    r, w = await asyncio.open_connection(host, port, ssl=ssl)
+    try:
+        w.write(f"{verb} {path} HTTP/1.1\r\nHost: {host}\r\n{f'Authorization: Bearer {token}' + chr(13) + chr(10) if token else ''}Connection: close\r\n\r\n".encode())
+        await w.drain()
+        data = await r.read()
+    finally:
+        w.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    return int(lines[0].split(" ")[1]), {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}, body
+
+
+async def fetch_result(host: str, port: int, token: Optional[str], result: dict, ssl=None) -> dict:
+    """Every file of ``final.result``, part by part -> {name: bytes}; the checksums must fit."""
+    import hashlib
+
+    out = {}
+    for f in result["files"]:
+        parts = [await http_get(host, port, f"{result['path']}{f['name']}?part={k}", token, ssl=ssl) for k in range(f["parts"])]
+        if any(c != 200 for c, _, _ in parts):
+            raise OSError(f"{f['name']}: answers {[c for c, _, _ in parts]}")
+        out[f["name"]] = b"".join(b for _, _, b in parts)
+        if len(out[f["name"]]) != f["bytes"] or hashlib.sha256(out[f["name"]]).hexdigest() != f["sha256"]:
+            raise OSError(f"{f['name']}: damaged")
+    return out
 
 
 def session_frames(session_dir, limit: Optional[int] = None) -> list:
@@ -272,10 +314,24 @@ def main(argv=None) -> int:
     ap.add_argument("--url", required=True, help="the page address, with #t=<key> if the server uses one")
     ap.add_argument("--session", required=True, type=Path)
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--source", default="camera", choices=P.SOURCES)
+    ap.add_argument("--pace", default="real", choices=P.PACES, help="with --source video: as fast as filmed, or as fast as it goes")
+    ap.add_argument("--preset"), ap.add_argument("--no-refine", action="store_true"), ap.add_argument("--no-compare", action="store_true")
+    ap.add_argument("--result", type=Path, help="ask for the result files and write them to this folder")
     a = ap.parse_args(argv)
     host, port, tls, key = split_url(a.url)
-    ph = FakePhone(host, port, token=key, ssl=client_tls() if tls else None)
-    r = asyncio.run(ph.run(session_frames(a.session, a.limit), timeout=600))
+    opt = {**({"preset": a.preset} if a.preset else {}), **({"refine": False} if a.no_refine else {}), **({"compare": False} if a.no_compare else {}), **({"result": True} if a.result else {})}
+    ph = FakePhone(host, port, token=key, ssl=client_tls() if tls else None, source=a.source, pace="max" if a.source == "images" else a.pace, options=opt or None)
+
+    async def go():
+        r = await ph.run(session_frames(a.session, a.limit), timeout=600)
+        if a.result and ((r.get("final") or {}).get("result") or {}).get("id"):
+            a.result.mkdir(parents=True, exist_ok=True)
+            for n, b in (await fetch_result(host, port, key, r["final"]["result"], client_tls() if tls else None)).items():
+                (a.result / n).write_bytes(b)
+        return r
+
+    r = asyncio.run(go())
     if "refused" in r:
         print(f"[fake phone] refused: {r['refused']}")
         return 1

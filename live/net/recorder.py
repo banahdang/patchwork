@@ -157,7 +157,7 @@ class SessionRecorder:
         env = "indoor" if int(self.scene_code[1:]) >= 9 else "outdoor"
         m = {
             "schema_version": "1.2.0", "session_id": self.session_id, "session_uuid": str(uuid.uuid4()), "region_id": REGION, "area_id": self.area_id,
-            "device": {"id": self.device_id, "model": self.model, "platform": "android" if android else "ios"},
+            "device": {"id": self.device_id, "model": self.model, "platform": "desktop" if dev.get("platform") == "desktop" else "android" if android else "ios"},
             "app": {"name": "patchwork-live-net", "version": str(self.hello.get("v")), "mode": self.hello["capture"]["mode"],
                     "runtime": str(dev.get("ua") or "")[:120]},
             "time": {"start_utc": _iso(int(utc(fr[0]) - 1)), "end_utc": _iso(int(utc(fr[-1]) + 1)), "timezone": self.tz},

@@ -14,6 +14,7 @@ from live.controls import from_preset
 from recon.eval.accel_names import GROUPS, SWITCHES, canonical
 
 FORMATS = ("full", "compact")
+SESSION_PRESETS = "preview,balanced,precise"  # L-010: what a phone session may ask for
 
 
 def add(ap, net: bool = False) -> None:
@@ -38,6 +39,17 @@ def settings_kw(a, net: bool = False) -> dict:
     out = {"accel": a.accel, "preview": a.preview, "preview_anchors": a.preview_anchors, "preview_every": a.preview_every, "kf_interval_s": a.kf_interval,
            "preview_first": a.preview_first, "start_fast": a.start_fast}
     return {**out, "window": a.window, "stride": a.stride} if net else out
+
+
+def session_presets(a, **kw) -> dict:
+    """L-010: name -> Settings of the presets a session may choose besides the server's own (``--session-presets``). ``--window`` / ``--stride`` belong to the server's
+    own preset; everything else (previews, switches, late policy) is the same for all."""
+    from live.controls import PRESETS
+
+    names = [n.strip() for n in a.session_presets.split(",") if n.strip()]
+    if any(n not in PRESETS for n in names):
+        raise ValueError(f"--session-presets: only {', '.join(PRESETS)}")
+    return {n: from_preset(n, **kw, **settings_kw(a)) for n in names if n != a.preset}
 
 
 # ---------------------------------------------------------------------------------------------- points of the latency grid (live.lat_grid)

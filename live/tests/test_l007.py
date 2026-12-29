@@ -426,7 +426,7 @@ def test_what_a_phone_writes_about_itself_is_reduced_to_known_fields(synth, tmp_
         return srv.results.get_nowait()
 
     sess, res = with_server(synth, tmp_path, go)
-    assert set(res["device"]) == {"id", "model", "platform", "ua"} and set(res["capture"]) == {"mode", "fps", "long_side", "quality", "reference_space"}
+    assert set(res["device"]) == {"id", "model", "platform", "ua"} and set(res["capture"]) == {"mode", "fps", "long_side", "quality", "reference_space", "source", "pace"}  # the last two are names out of a fixed list (L-010)
     assert res["capture"]["fps"] == 2 and res["capture"]["quality"] is res["capture"]["reference_space"] is res["device"]["platform"] is None
     assert res["device"]["model"].startswith("SM-S911B") and len(res["device"]["model"]) <= 40 and len(res["device"]["ua"]) <= 200
     write_public(tmp_path / "public" / "session_01", sess, res)

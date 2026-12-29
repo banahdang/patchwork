@@ -268,6 +268,7 @@ class BudgetScheduler(IdleScheduler):
 
     def finish(self, update: int, arrivals: dict) -> None:
         self.after, self.stream_end_ms = True, self.clock()
+        self.after_s = self.after_s() if callable(self.after_s) else self.after_s  # L-010: may depend on how long the stream took
         try:
             self._finish(update, arrivals)
         except Exception as exc:  # noqa: BLE001

@@ -230,7 +230,7 @@ addEventListener('resize', requestDraw);
 const S = { phase: 'idle' }; // idle | connecting | running | stopping
 window.liveNet = S; // for the headless test and remote debugging
 function reset() {
-  Object.assign(S, { ws: null, resume: null, seq: 0, sent: 0, dropped: 0, lost: 0, unacked: new Map(), capT: new Map(), rtt: [], offset: null, maps: 0, previews: 0, nTotal: 0, seen: -1, final: null,
+  Object.assign(S, { ws: null, pre: null, resume: null, seq: 0, sent: 0, dropped: 0, lost: 0, unacked: new Map(), capT: new Map(), rtt: [], offset: null, maps: 0, previews: 0, nTotal: 0, seen: -1, final: null,
     last: null, tries: 0, wantStop: false, encoding: false, capture: null, gps: null, gpsWatch: null, timers: [], cameraTimeSource: null,
     lasts: [], firsts: [], prov: new Set(), provPoints: 0, newest: null, tStart: null, maxS: null, hiddenAt: null, skips: 0, skipAt: null, offAt: null, why: '', tTap: null, tCam: null, refined: 0 });
 }
@@ -255,12 +255,15 @@ function hello() {
 const text = (o) => { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o)); };
 const ping = () => text({ type: 'ping', t0: now() });
 
+const dial = () => { const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`); ws.binaryType = 'arraybuffer'; return ws; };
 function connect() {
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-  ws.binaryType = 'arraybuffer';
+  // L-010: the line was opened together with the camera; without a hello the server closes it after 10 s (a slow answer to the camera question): then a new one
+  const ws = S.pre && S.pre.readyState <= 1 ? S.pre : dial();
+  S.pre = null;
   S.ws = ws;
   let refused = null;
-  ws.onopen = () => ws.send(JSON.stringify(hello()));
+  const greet = () => ws.send(JSON.stringify(hello()));
+  if (ws.readyState === 1) greet(); else ws.onopen = greet;
   ws.onmessage = (e) => {
     const t = now();
     if (typeof e.data !== 'string') return onMap(e.data, t);
@@ -446,6 +449,7 @@ async function start() {
   if (!key() && ((await health()) || {}).needs_key) return abort('주소가 잘렸습니다. 받은 주소를 # 뒤까지 그대로 여세요');
   if (S.run !== run || S.phase !== 'connecting') return;
   $('go').textContent = '정지'; $('go').className = 'on'; $('opt').disabled = true;
+  S.pre = dial(); // says nothing yet: no session starts before the camera is open
   state('카메라를 여는 중', 'warn'); say('');
   try {
     if (o.mode === 'webxr') {
@@ -504,6 +508,7 @@ function idle() {
   S.phase = 'idle'; clearInterval(S.pinger); S.timers.forEach(clearTimeout);
   closeCapture();
   if (S.ws) { S.ws.onclose = null; S.ws.close(); S.ws = null; }
+  if (S.pre) { S.pre.close(); S.pre = null; }
   $('go').textContent = '시작'; $('go').className = ''; $('go').disabled = false; $('opt').disabled = false;
   requestDraw();
 }

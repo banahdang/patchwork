@@ -17,10 +17,12 @@ import json
 import secrets
 import shutil
 import ssl
+import subprocess
 import sys
 import threading
+import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -29,21 +31,24 @@ import numpy as np
 from live import accuracy, options
 from live.breakdown import compute_parts
 from live.controls import PRESETS, Settings, from_preset
-from live.evaluate import load_report
-from live.net import PROTOCOL, PROTOCOL_VERSION, SCHEMA
+from live.evaluate import keyframe_report, load_report
+from live.net import ACCEPTED_VERSIONS, PROTOCOL, PROTOCOL_VERSION, SCHEMA
 from live.net import protocol as P
 from live.net.observe import ObservedCaller, run_observed
 from live.net.recorder import SessionRecorder
+from live.net.result import Results, build
 from live.net.source import NetworkSource
 from live.net.timing import ClockSync, LatencyLog, server_ms, t2_delay
 from live.net.ws import WebSocket, WsClosed, parse_headers, upgrade_response
 from live.preview import PREVIEW_INDEX, quality
 from live.publish import map_snapshot
+from live.refiner import STUB_MODEL
 from live.run import GRID_POINTS_PER_FRAME, _clean, run_digest
 from live.schedule import BudgetScheduler, SegmentSettings, job_of
-from live.window import accel_report
+from live.window import REPO, accel_report
 
 WEB = Path(__file__).resolve().parent / "web"
+APP = Path(__file__).resolve().parents[1] / "app"  # the front end; may be missing: then there is no /app/
 WORK_LOGS = {".log", ".pid"}  # of the worker processes: all that stays in the work folder between two sessions
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/xr.js": ("xr.js", "text/javascript; charset=utf-8")}
@@ -51,6 +56,8 @@ HEADERS = ("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferr
            "Permissions-Policy: camera=(self), geolocation=(self), xr-spatial-tracking=(self)\r\n"
            "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; "
            "connect-src 'self' ws: wss:\r\n")
+APP_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json"}
+REFINED_POINTS = 100_000  # of a segment in the result files (the live message has ``t2_points``)
 MAX_CLOCK_SAMPLES = 5000  # of a session (the page sends one every 2 s)
 
 
@@ -100,6 +107,35 @@ class ServerConfig:
     accuracy: bool = False  # L-009: at the end of a session, live against one batch call (live.accuracy)
     accuracy_frames: int = 60
     accuracy_timeout_s: float = 60.0
+    # L-010
+    presets: dict = field(default_factory=dict)  # name -> Settings a session may ask for besides ``settings`` (options.session_presets)
+    started_at: Optional[float] = None  # unix time from which this machine costs money; None = the start of the server
+    price_per_h: Optional[float] = None  # USD
+    commit: Optional[str] = None  # None = asked from git
+    max_result_bytes: int = 32 * 2 ** 20
+    result_part_bytes: int = 2 ** 20
+    result_keep_s: float = 600.0
+    keep_results: int = 2
+    max_ahead: int = 30  # advice for clients that send faster than real time: hold on while ``backlog`` is above this
+    app_dir: Path = APP  # the front end, served at /app/ if it is there
+
+
+def code_version() -> str:
+    """The commit of this code: git, else the note in the bundle, else "unknown"."""
+    try:
+        r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            d = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no", "--", "live", "recon", "contracts"], capture_output=True, text=True, timeout=10)
+            return r.stdout.strip() + ("+changes" if d.stdout.strip() else "")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        for ln in (REPO / "BUNDLE_INFO.txt").read_text(encoding="utf-8").splitlines()[:5]:
+            if ln.startswith("git HEAD: "):
+                return ln[10:22]
+    except OSError:
+        pass
+    return "unknown"
 
 
 class AuthGuard:
@@ -150,14 +186,22 @@ def refined_points(folder: Path, cap: int) -> tuple:
 class LiveSession:
     """One capture: outlives a dropped connection for ``resume_timeout_s``."""
 
-    def __init__(self, server: "LiveServer", hello: dict):
+    def __init__(self, server: "LiveServer", hello: dict, chosen: dict):
+        """``chosen``: from ``LiveServer.choose``."""
         cfg = server.cfg
+        self.settings, self.options = chosen["settings"], chosen["options"]
         self.server, self.cfg, self.loop = server, cfg, asyncio.get_running_loop()
         self.token = secrets.token_urlsafe(16)
         self.rec = SessionRecorder(cfg.out, hello, **cfg.recorder)
         self.clock = ClockSync()
         self.log = LatencyLog(self.clock)
-        self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr, t_hello=server_ms())
+        cap = self.rec.hello["capture"]
+        self.source, self.pace = cap.get("source") or "camera", cap.get("pace") or "real"
+        self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr, t_hello=server_ms(), pace=None if self.source == "camera" else self.pace)
+        c, w = server.caller, self.settings.window  # the preset may ask for more points per call than the server's own
+        c.frame_points_max, c.input_long_side, c.frame_grid_max = w.frame_points_max, w.input_long_side, GRID_POINTS_PER_FRAME if self.settings.map.align == "points" else 0
+        self.first_recv: Optional[float] = None
+        self.kept_refined: list = []  # [(segment, points, colours)] for the result files
         self.enc = P.DeltaEncoder(cfg.max_points, cfg.send_format)
         self.ws: Optional[WebSocket] = None
         self.detached_at: Optional[float] = None
@@ -165,6 +209,7 @@ class LiveSession:
         self.bytes_in = 0
         self.last_ws: Optional[WebSocket] = None
         self.n_connections = 0
+        self.greeted: Optional[dict] = None  # the first connection as the server saw it (L-010)
         self.snap: Optional[P.MapSnapshot] = None  # newest, set by the pipeline thread
         self.new_map, self.shown = asyncio.Event(), asyncio.Event()
         self.map_id = 0
@@ -184,6 +229,7 @@ class LiveSession:
         self.refining: set = set()  # tasks that read and send one
         self.after: Optional[str] = None  # what is computed after the stream: t2 | accuracy
         self.accuracy: Optional[dict] = None
+        self.cancelled = False  # L-010: the client wants no result
         self.over = False  # its result is out; the server only gets ready for the next one
         self.derived_left: Optional[int] = None  # files made from the photos that could not be deleted (LiveServer.clean_work), set before ``done``
         self.done = asyncio.Event()
@@ -192,7 +238,7 @@ class LiveSession:
         self.events: list = []
         self.thread = threading.Thread(target=self._pipeline, name="live-pipeline", daemon=True)
         self.tasks = [asyncio.create_task(c) for c in (self._ticker(), self._map_sender(), self._finisher())]
-        if cfg.settings.window.preview:
+        if self.settings.window.preview:
             self.tasks.insert(0, asyncio.create_task(self._preview_sender()))
         self.pipeline_done = asyncio.Event()
         self.thread.start()
@@ -203,11 +249,11 @@ class LiveSession:
         c.on_call = self._on_call
         try:
             kw = {}
-            if self.server.refiner is not None and self.server.refiner.alive:
+            if self.options["refine"] and self.server.refiner is not None and self.server.refiner.alive:
                 kw = {"keep_points": True, "scheduler": self._t2}
-            if self.cfg.settings.window.preview:
+            if self.settings.window.preview:
                 kw["on_preview"] = self._on_preview
-            self.state = run_observed(self.src, self.cfg.settings, c, self._on_update, **kw)
+            self.state = run_observed(self.src, self.settings, c, self._on_update, **kw)
         except BaseException as exc:  # noqa: BLE001 - the recording must still be saved
             self.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
@@ -235,9 +281,17 @@ class LiveSession:
         def ready(seg):
             self.loop.call_soon_threadsafe(self._send_refined, seg, root / "live" / f"seg{seg.index}" / "out")
 
-        self.sched = BudgetScheduler(cfg, st, w, write, job_of(root, cfg), w.ready.get("backend") == "stub", server_ms, load, self.cfg.t2_after_s, ready,
-                                     lambda: self.server.stopping, self.cfg.t2_piece_s)
+        self.sched = BudgetScheduler(cfg, st, w, write, job_of(root, cfg), w.ready.get("backend") == "stub", server_ms, load, self._after_s, ready,
+                                     lambda: self.server.stopping or self.cancelled, self.cfg.t2_piece_s)
         return self.sched
+
+    def _after_s(self) -> float:
+        """How long the refinement may go on after the last picture. A film sent faster than real time has had fewer pauses for it: then as long as
+        the whole does not take longer than the film."""
+        s = self.cfg.t2_after_s
+        if self.pace == "max" and self.first_recv is not None:
+            s = max(s, self.src.media_s - (server_ms() - self.first_recv) / 1000.0)
+        return s
 
     def _send_refined(self, seg, folder: Path) -> None:
         async def go():
@@ -247,6 +301,9 @@ class LiveSession:
                         "t2_latency_s": (seg.real["ready"] - seg.real["closed"]) / 1000.0}
                 msg = P.pack(*P.encode_refined(info, P_, C))
                 self.refined.append(msg)
+                if self.options["result"]:
+                    P_, C, _ = await self.loop.run_in_executor(None, refined_points, folder, REFINED_POINTS)
+                    self.kept_refined.append((seg.index, P_.astype(np.float32), C))
                 await self._send(msg)
             except Exception as exc:  # noqa: BLE001 - the segment is refined, only its picture is missing
                 self.events.append({"t": server_ms(), "event": "refined_not_sent", "index": seg.index, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
@@ -318,7 +375,8 @@ class LiveSession:
         self.preview_shown.set()
         await ws.send(P.dumps({"type": "welcome", "protocol": PROTOCOL, "v": PROTOCOL_VERSION, "session_id": self.rec.session_id, "resume": self.token,
                                "resumed": resumed, "next_seq": self.src.next_seq, "t_server": server_ms(), "method": self.cfg.method,
-                               "preset": self.cfg.settings.preset, "window": self.cfg.settings.window.window, "stride": self.cfg.settings.window.stride,
+                               "preset": self.settings.preset, "window": self.settings.window.window, "stride": self.settings.window.stride,
+                               "options": self.options, "settings": self.server.describe(self.settings, self.options["refine"], self.options["compare"]), "source": self.source, "pace": self.pace, "max_ahead": self.cfg.max_ahead, "ends_in_s": self.server.left_s(),
                                "resume_timeout_s": self.cfg.resume_timeout_s, "max_session_s": self.cfg.max_session_s}))
         if self.snap is not None:
             self.new_map.set()
@@ -369,6 +427,9 @@ class LiveSession:
             self.stopped_by = "phone"
             last = m.get("last_seq")
             self.src.finish(None if last is None else int(P.num(m, "last_seq", -1, P.MAX_SEQ)), t)
+        elif k == "cancel":  # L-010: no result wanted. A model call that is running is finished, nothing new is started
+            self.cancelled, self.stopped_by = True, "cancel"
+            self.src.discard()
         # unknown types: ignored (a newer phone page may send more)
 
     async def on_binary(self, data: bytes, t: float) -> None:
@@ -380,8 +441,9 @@ class LiveSession:
         self.last_frame = t
         verdict = self.src.push(f, t)
         if verdict == "ok":
+            self.first_recv = self.first_recv or t
             self.log.frame(f.seq, f.t_capture, f.t_send, t, n)
-        await self._send(P.dumps({"type": "ack", "seq": f.seq, "t_recv": t, "result": verdict}))
+        await self._send(P.dumps({"type": "ack", "seq": f.seq, "t_recv": t, "result": verdict, "backlog": self.src.backlog}))
 
     # ------------------------------------------------------------------ background tasks
     async def _ticker(self) -> None:
@@ -422,7 +484,7 @@ class LiveSession:
         s = self.src.stats
         fps = (self.rec.hello.get("capture") or {}).get("fps") or 2
         done, of = self.sched.progress() if self.sched is not None else (0, 0)
-        return {"type": "status", "late_cause": self._late_cause(now), "refined": done, "segments": of, "after": self.after or ("map" if self.src.closed else None), "load": self.lane.get("load"), "late_policy": self.cfg.settings.window.late_policy, "skipped_windows": self.lane.get("skipped_windows", 0),
+        return {"type": "status", "late_cause": self._late_cause(now), "refined": done, "segments": of, "after": self.after or ("map" if self.src.closed else None), "load": self.lane.get("load"), "late_policy": self.settings.window.late_policy, "pace": self.pace, "taken": self.src.taken, "skipped_windows": self.lane.get("skipped_windows", 0),
                 "behind_s": self.src.backlog / max(0.1, float(fps)), "t_server": now, "received": s["received"], "released": s["released"], "lost": s["lost"], "late": s["late"],
                 "rejected": s["rejected"], "backlog": self.src.backlog, "busy_ms": None if self.busy_since is None else now - self.busy_since,
                 "last_call_ms": self.last_load, "failed_calls": self.failed_calls,
@@ -430,6 +492,8 @@ class LiveSession:
 
     def _late_cause(self, now: float) -> Optional[str]:
         """Why the picture on the phone lags, if it does: ``link`` = the frames came late (or do not come), ``server`` = the windows cannot keep up."""
+        if self.pace == "max":
+            return None  # pictures that wait are the plan, nobody is late
         s, fps = self.src, (self.rec.hello.get("capture") or {}).get("fps") or 2
         if s.stats["received"] and not s.closed and now - self.last_frame > max(1500.0, 3000.0 / fps):
             return "link"  # nothing arrives
@@ -489,13 +553,13 @@ class LiveSession:
         await self.pipeline_done.wait()
         self.src.close()  # the pipeline may have died on its own
         for _ in range(100):  # let the last map reach the screen
-            if self.ws is None or self.snap is None or (self.covered >= self.snap.update and self.shown.is_set()):
+            if self.cancelled or self.ws is None or self.snap is None or (self.covered >= self.snap.update and self.shown.is_set()):
                 break
             await asyncio.sleep(0.05)
-        if self.refining:
+        if self.refining and not self.cancelled:
             await asyncio.wait(set(self.refining), timeout=20.0)
         extra = None
-        if self.cfg.accuracy:
+        if self.options["compare"] and not self.cancelled:
             self.after = "accuracy"
             try:
                 extra = await self._accuracy()
@@ -510,12 +574,16 @@ class LiveSession:
             traceback.print_exc()
             result = {"error": f"{type(exc).__name__}: {exc}"}
         lat = result.get("latency") or {}
-        final = P.dumps(_clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
+        head = _clean({"type": "final", "session_id": self.rec.session_id, "error": self.error or result.get("error"), "stopped_by": self.stopped_by,
                                 "n_frames": self.src.stats["released"], "n_keyframes": lat.get("n_keyframes"), "digest": result.get("digest"),
                                 "total_ms": lat.get("total_ms"), "total_newest_frame_ms": lat.get("total_newest_frame_ms"), "legs_ms": lat.get("legs_ms"),
                                 "lane": result.get("lane"), "accel": result.get("accel"), "first_points": lat.get("first_points"), "t2": (result.get("t2_segments") or {}).get("summary"),
                                 "t2_t1_delay_ms": ((result.get("t2_segments") or {}).get("t1_delay_ms") or {}).get("windows"), "accuracy": self.accuracy,
-                                **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {})}))
+                                **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {}),
+                                "server_ms": lat.get("server_newest_frame_ms"), "options": self.options, "input": result.get("input"), "keyframes": result.get("keyframes")})
+        if self.options["result"] and not self.cancelled:
+            head["result"] = await self.loop.run_in_executor(None, self._result_files, head)
+        final = P.dumps(head)
         self.over = True
         self.server.keep_final(self.token, final)  # a phone that lost the network just now asks for it (QA L-006 M2)
         await self._send(final)
@@ -526,10 +594,36 @@ class LiveSession:
         self.derived_left = await self.loop.run_in_executor(None, self.server.clean_work)  # again: a call that was cut off may have written until now
         self.cleaned.set()
         await self.server.revive()
-        self.server.session = None
+        self.server.session, self.server.last_used = None, time.time()
         self.done.set()
         for t in self.tasks[:-1]:
             t.cancel()
+
+    def _result_files(self, final: dict) -> dict:
+        """The files for the client, kept in memory -> their description, or {"id": None, "why"}."""
+        try:
+            s = self.settings
+            numbers = {**{k: v for k, v in final.items() if k != "type"}, "engine": {"v": PROTOCOL_VERSION, "commit": self.server.commit, "method": self.cfg.method},
+                       "settings": {"preset": s.preset, "window": s.window.window, "stride": s.window.stride, "preview": s.window.preview}}
+            files = build(self.state, sorted(self.kept_refined, key=lambda r: r[0]), numbers, self.cfg.max_result_bytes)
+            n = sum(map(len, files.values()))
+            if n > self.cfg.max_result_bytes:
+                return {"id": None, "why": f"larger than {self.cfg.max_result_bytes / 2 ** 20:.0f} MiB"}
+            d = self.server.files.put(files)
+            self.loop.call_soon_threadsafe(self.loop.call_later, self.cfg.result_keep_s + 1.0, self.server.files.purge)
+            return d
+        except Exception as exc:  # noqa: BLE001 - the session itself went well
+            traceback.print_exc()
+            return {"id": None, "why": type(exc).__name__}
+
+    def input(self) -> Optional[dict]:
+        """How a film or a set of pictures was sent. None for a camera."""
+        if self.source == "camera":
+            return None
+        end = self.snap.t_ready if self.snap is not None else None
+        wall = None if end is None or self.first_recv is None else (end - self.first_recv) / 1000.0
+        return {"source": self.source, "pace": self.pace, "media_s": self.src.media_s, "wall_s": wall, "speed_x": self.src.media_s / wall if wall else None,
+                "definition": "media_s = first to last picture in the film's time; wall_s = first picture at the server to the last map; speed_x = media_s / wall_s"}
 
     async def _accuracy(self) -> Optional[asyncio.Future]:
         """Sets ``self.accuracy``. Bounded: a call that takes too long loses its process. Returns the running job if even that did not end it."""
@@ -539,7 +633,7 @@ class LiveSession:
             return None
         limit, timeout = self.cfg.accuracy_timeout_s, c.timeout_s
         c.timeout_s = min(timeout, limit)
-        job = asyncio.ensure_future(self.loop.run_in_executor(None, accuracy.compare, self.state, c, self.cfg.accuracy_frames))
+        job = asyncio.ensure_future(self.loop.run_in_executor(None, accuracy.compare, self.state, c, self.cfg.accuracy_frames, limit))
         end = server_ms() + 1000.0 * limit
         while not job.done() and server_ms() < end and not self.server.stopping:
             await asyncio.wait({job}, timeout=0.25)
@@ -561,22 +655,25 @@ class LiveSession:
         st, cfg = self.state, self.cfg
         folder = self.rec.finalize()
         lat = self.log.result()
+        if self.pace == "max":
+            lat = self.log.without_live(lat)
         digest = run_digest(st) if st is not None else None
         res = _clean({
             "schema": SCHEMA, "session_id": self.rec.session_id, "session_dir": str(self.rec.dir), "stopped_by": self.stopped_by, "error": self.error,
             "device": self.rec.hello.get("device"), "capture": self.rec.hello.get("capture"),
             "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device},
-            "settings": cfg.settings.as_dict(), "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections,
+            "settings": self.settings.as_dict(), "options": self.options, "input": self.input(), "keyframes": None if st is None else keyframe_report(st),
+            "source": self.src.describe(), "phone_dropped": self.phone_dropped, "n_connections": self.n_connections, "connection": self.greeted,
             "latency": lat, "events": self.events, "digest": digest,
             "t2_segments": None if st is None or st.scheduler is None else {**st.scheduler.report(st.stream_end),
                                                                             "t1_delay_ms": t2_delay(self.log.updates, self.log.frames, self.sched.spans, self.log.previews)},
             **({"accuracy": self.accuracy} if self.accuracy else {}),
-            "lane": None if st is None else load_report(st), "accel": None if st is None else accel_report(cfg.settings.window.accel, st.windows, self.server.caller.accel_off),
+            "lane": None if st is None else load_report(st), "accel": None if st is None else accel_report(self.settings.window.accel, st.windows, self.server.caller.accel_off),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
-            **({"previews": st.previews, "preview_quality": quality(st)} if st is not None and cfg.settings.window.preview else {}),
+            **({"previews": st.previews, "preview_quality": quality(st)} if st is not None and self.settings.window.preview else {}),
             "timing_dependent": ["latency", "server_virtual_clock", "events", "source.lost / late (which frames were released)"],
-            "deterministic_given_released_frames": ["digest"] if cfg.settings.window.late_policy == "wait" else [],
+            "deterministic_given_released_frames": ["digest"] if self.settings.window.late_policy == "wait" else [],
         })
         if folder is None:
             return res
@@ -584,7 +681,7 @@ class LiveSession:
         (net / "latency.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
         c = self.server.caller
         (net / "run.json").write_text(json.dumps(_clean({
-            "schema": SCHEMA, "digest": digest, "settings": cfg.settings.as_dict(),
+            "schema": SCHEMA, "digest": digest, "settings": self.settings.as_dict(),
             "method": {"code": cfg.method, "runner": cfg.runner, "device": cfg.device, "weights": cfg.weights,
                        "truth": str(Path(cfg.truth).resolve()) if cfg.truth else None, "frame_grid_max": c.frame_grid_max}}), indent=1), encoding="utf-8")
         (net / "clock.json").write_text(json.dumps({"columns": ["t0_phone", "t1_server", "t2_server", "t3_phone"], "samples": self.clock.samples}), encoding="utf-8")
@@ -616,7 +713,62 @@ class LiveServer:
         self.stopping = False  # True: end the running session quickly, without the extra work after it
         self.refiner_error: Optional[str] = None
         self.refiner = None
+        self.commit = cfg.commit or code_version()
+        self.started_at = cfg.started_at or time.time()
+        self.last_used = time.time()  # end of the last session. Asking for the state or for a page is not using the server
+        self.ends_at: Optional[float] = None  # unix time, set by whoever ends the server (live.net.serve)
+        self.files = Results(cfg.result_keep_s, cfg.keep_results, cfg.result_part_bytes)
         self.counts = {"refused_tcp": 0, "refused_pending": 0, "auth_failed": 0, "auth_blocked": 0}
+
+    # ------------------------------------------------------------------ L-010: what a session may choose, what the server says about itself
+    def _refines(self) -> bool:
+        return self.refiner is not None and self.refiner.alive
+
+    def choose(self, hello: dict) -> dict:
+        """``hello.options`` within what this server was started with -> {settings, options}; ``OptionError`` for anything else. Without options: the server's own settings."""
+        c, o = self.cfg, hello.get("options") or {}
+        own, name = c.settings.preset, o.get("preset")
+        s = c.settings if name in (None, own) else c.presets.get(name)
+        if s is None:
+            raise P.OptionError("preset", "options.preset: this server does not offer it", self.preset_names())
+        for k, there in (("refine", self._refines()), ("compare", c.accuracy)):
+            if o.get(k) and not there:
+                raise P.OptionError(k, f"options.{k}: this server was started without it", (False,))
+        if hello["capture"].get("source", "camera") != "camera" and s.window.late_policy != "wait":  # a film is calculated completely, however long it takes
+            s = replace(s, window=replace(s.window, late_policy="wait"))
+        return {"settings": s, "options": {"preset": s.preset, "refine": bool(o.get("refine", c.t2 and self._refines())), "compare": bool(o.get("compare", c.accuracy)),
+                                           "result": bool(o.get("result", False))}}
+
+    def preset_names(self) -> list:
+        own = self.cfg.settings.preset
+        return [own] + [k for k in self.cfg.presets if k != own]
+
+    def has_app(self) -> bool:
+        return (Path(self.cfg.app_dir) / "index.html").is_file()
+
+    def describe(self, s: Settings, t2: bool, accuracy_: bool) -> dict:
+        w = s.window
+        return {"preset": s.preset, "window": w.window, "stride": w.stride, "t2": t2, "preview": w.preview, "accuracy": accuracy_}
+
+    def left_s(self) -> Optional[float]:
+        return None if self.ends_at is None else max(0.0, self.ends_at - time.time())
+
+    def about(self) -> dict:
+        """``GET /api/server``."""
+        c, s, now = self.cfg, self.session, time.time()
+        up = max(0.0, now - self.started_at)
+        state = "error" if self.load_error else "closing" if self.closing else "preparing" if not self.ready.is_set() else "ready" if s is None else "preparing" if s.over else "busy"
+        return _clean({
+            "v": PROTOCOL_VERSION, "accepts": list(ACCEPTED_VERSIONS), "commit": self.commit, "instance": self.instance, "state": state, "error": self.load_error,
+            "now": now, "started_at": self.started_at, "up_s": up, "ends_at": self.ends_at, "left_s": self.left_s(), "idle_s": 0.0 if s is not None else now - self.last_used,
+            "price_per_h": c.price_per_h, "spent_usd": None if c.price_per_h is None else c.price_per_h * up / 3600.0, "spent_is": "estimate: price x time since the start, not the bill",
+            "method": c.method, "stand_in": c.method.startswith("SYN-"), "settings": self.describe(c.settings, self._refines(), c.accuracy),
+            "choices": {"preset": {k: {"window": x.window.window, "stride": x.window.stride} for k, x in ((k, c.presets.get(k, c.settings) if k != c.settings.preset else c.settings) for k in self.preset_names())},
+                        "refine": [False, True] if self._refines() else [False], "compare": [False, True] if c.accuracy else [False], "result": [False, True],
+                        "source": {"camera": ["real"], "video": list(P.PACES), "images": ["max"]}},
+            "limits": {"session_s": c.max_session_s, "frames": c.max_frames, "session_bytes": c.max_session_bytes, "message_bytes": c.max_message_bytes, "result_bytes": c.max_result_bytes},
+            "session": None if s is None else {"running_s": (server_ms() - s.t_start) / 1000.0, "received": s.src.stats["received"], "taken": s.src.taken, "stopped": s.src.closed or s.stopped_by is not None,
+                                               "after": s.after, "preset": s.settings.preset, "source": s.source}})
 
     def keep_final(self, token: str, msg: str) -> None:
         self.finals[token] = msg
@@ -734,6 +886,9 @@ class LiveServer:
                 await w.drain()
                 peer = (w.get_extra_info("peername") or ("?",))[0]
                 return await self._ws(WebSocket(r, w, client=False, max_size=self.cfg.max_hello_bytes), hdr.get("cf-connecting-ip", peer)[:64])
+            if path.startswith("/api/"):
+                peer = (w.get_extra_info("peername") or ("?",))[0]
+                return await self._api(w, parts[0], path, parts[1].partition("?")[2], hdr, hdr.get("cf-connecting-ip", peer)[:64])
             if parts[0] not in ("GET", "HEAD"):
                 return await self._http(w, 405, b"", "text/plain")
             if path == "/healthz":
@@ -743,21 +898,73 @@ class LiveServer:
             if path in STATIC:
                 name, ctype = STATIC[path]
                 return await self._http(w, 200, (WEB / name).read_bytes(), ctype, parts[0] == "HEAD")
+            if self.has_app() and (path == "/app" or path.startswith("/app/")):
+                return await self._app_file(w, path, parts[0] == "HEAD")
             await self._http(w, 404, b"not found", "text/plain")
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, OSError):
             w.close()
 
+    async def _app_file(self, w, path: str, head_only: bool) -> None:
+        """Files directly in ``app_dir``, by name: no sub-folders, no other types."""
+        name = path[5:] or "index.html"
+        if path == "/app":  # the relative addresses of the page need the slash
+            w.write(f"HTTP/1.1 302 Found\r\nLocation: /app/\r\nContent-Length: 0\r\nConnection: close\r\n{HEADERS}\r\n".encode())
+            await w.drain()
+            return w.close()
+        f = Path(self.cfg.app_dir) / name
+        kind = APP_TYPES.get(f.suffix)
+        if "/" in name or "\\" in name or name.startswith(".") or kind is None or f.is_symlink() or not f.is_file():
+            return await self._http(w, 404, b"not found", "text/plain")
+        await self._http(w, 200, f.read_bytes(), kind, head_only)
+
+    async def _api(self, w, verb: str, path: str, query: str, hdr: dict, who: str) -> None:
+        """``GET /api/server``, ``GET /api/results/<id>/[<name>[?part=k]]``. Key: ``Authorization: Bearer <key>``; wrong ones count as in the hello."""
+
+        async def say(code: int, o: dict):
+            await self._http(w, code, json.dumps(o, ensure_ascii=False).encode(), "application/json", verb == "HEAD")
+
+        if verb not in ("GET", "HEAD"):
+            return await say(405, {"code": "method"})
+        if self.cfg.token:
+            if self.guard.blocked(who):
+                self.counts["auth_blocked"] += 1
+                return await say(429, {"code": "too_many", "message": "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 다시 하세요"})
+            kind, _, key = hdr.get("authorization", "").partition(" ")
+            if kind.lower() != "bearer" or not hmac.compare_digest(key.strip().encode("utf-8", "replace"), self.cfg.token.encode()):
+                if key:  # a request without any key is a mistake, not a guess
+                    self.guard.fail(who)
+                    self.counts["auth_failed"] += 1
+                return await say(401, {"code": "token", "message": "접속 열쇠가 없거나 틀립니다"})
+        if path == "/api/server":
+            return await say(200, self.about())
+        p = path.split("/")  # "", api, results, id, name
+        if len(p) == 5 and p[2] == "results":
+            if not p[4]:
+                d = self.files.describe(p[3])
+                return await say(200 if d else 404, d or {"code": "gone", "message": "결과가 없습니다. 끝난 뒤 정해진 시간이 지나면 지워집니다"})
+            part = None
+            if query:
+                k, _, v = query.partition("=")
+                if k != "part" or not (v.isascii() and v.isdigit() and len(v) < 7):
+                    return await say(400, {"code": "part", "message": "part: a number from 0"})
+                part = int(v)
+            got = self.files.get(p[3], p[4], part)
+            if got is None:
+                return await say(404, {"code": "gone", "message": "결과가 없습니다. 끝난 뒤 정해진 시간이 지나면 지워집니다"})
+            return await self._http(w, 200, got[0], got[1], verb == "HEAD")
+        await say(404, {"code": "not_found"})
+
     async def _http(self, w, code: int, body: bytes, ctype: str, head_only: bool = False) -> None:
-        text = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}[code]
+        text = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 429: "Too Many Requests"}[code]
         w.write(f"HTTP/1.1 {code} {text}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n{HEADERS}\r\n".encode()
                 + (b"" if head_only else body))
-        await w.drain()
+        await asyncio.wait_for(w.drain(), 120.0)  # a client that stops reading does not hold its place for ever
         w.close()
 
     # ------------------------------------------------------------------ WebSocket
-    async def _refuse(self, ws: WebSocket, code: str, message: str, retry_s: Optional[float] = None) -> None:
+    async def _refuse(self, ws: WebSocket, code: str, message: str, retry_s: Optional[float] = None, **more) -> None:
         try:
-            await asyncio.wait_for(ws.send(P.dumps({"type": "error", "code": code, "message": message, "retry_s": retry_s})), 5.0)
+            await asyncio.wait_for(ws.send(P.dumps({"type": "error", "code": code, "message": message, "retry_s": retry_s, **more})), 5.0)
         except asyncio.TimeoutError:
             return ws.abort()
         await ws.close(1008 if retry_s is None else 1013, code)
@@ -796,6 +1003,9 @@ class LiveServer:
             if why:
                 raise why
             hello = P.check_hello(hello)
+        except P.OptionError as exc:
+            await self._refuse(ws, "bad_options", str(exc)[:200], field=exc.field, allowed=exc.allowed)
+            return None
         except (P.ProtocolError, RecursionError) as exc:
             await self._refuse(ws, "bad_hello", str(exc)[:200])
             return None
@@ -805,15 +1015,22 @@ class LiveServer:
     async def _ws(self, ws: WebSocket, who: str = "") -> None:
         self._conns.add(ws)
         sess: Optional[LiveSession] = None
+        t_open = server_ms()
         try:
             hello = await self._hello(ws, who)
+            t_hello = server_ms()
             if hello is None:
                 return
             if self.load_error:
                 return await self._refuse(ws, "model", self.load_error)
             if not self.ready.is_set():
                 return await self._refuse(ws, "loading", "모델을 준비하고 있습니다", 3)
-            cur = self.session
+            cur, chosen = self.session, None
+            if not hello.get("resume"):
+                try:
+                    chosen = self.choose(hello)
+                except P.OptionError as exc:
+                    return await self._refuse(ws, "bad_options", str(exc)[:200], field=exc.field, allowed=exc.allowed)
             if hello.get("resume"):
                 key = str(hello["resume"])
                 if key in self.finals:  # it ended while the phone was away: here is the result
@@ -829,8 +1046,9 @@ class LiveServer:
             elif cur is not None:
                 return await self._refuse(ws, "busy", "다른 세션이 진행 중입니다", 5)
             else:
-                sess = self.session = LiveSession(self, hello)
+                sess = self.session = LiveSession(self, hello, chosen)
             await sess.attach(ws, bool(hello.get("resume")))
+            sess.greeted = sess.greeted or {"open_to_hello_ms": t_hello - t_open, "hello_to_welcome_ms": server_ms() - t_hello}
             while True:
                 msg = await ws.recv()
                 t = sess.last_heard = server_ms()  # the whole message is in
@@ -880,6 +1098,10 @@ def parse_args(argv=None):
     ap.add_argument("--resume-timeout", type=float, default=30.0)
     ap.add_argument("--reorder-wait", type=float, default=0.4)
     ap.add_argument("--scene-code", default="S9", choices=[f"S{i}" for i in range(1, 13)], help="written to meta.json")
+    ap.add_argument("--session-presets", default=options.SESSION_PRESETS, help="presets a session may choose in its hello besides --preset, joined with commas; empty = none")
+    ap.add_argument("--accuracy", action="store_true", help="at the end of a session: live against one batch call (live.accuracy)")
+    ap.add_argument("--t2", action="store_true", help="refine finished segments in the pauses (needs a GPU; with --device cpu a stand-in)")
+    ap.add_argument("--app", type=Path, default=APP, help="folder of the front end, served at /app/ (default: live/app, if it is there)")
     options.add(ap, net=True)
     a = ap.parse_args(argv)
     if a.token is None and not a.no_token and (a.host not in ("127.0.0.1", "localhost", "::1") or a.behind_proxy):
@@ -893,13 +1115,16 @@ async def amain(a) -> None:
     cfg = ServerConfig(out=a.out, method=a.method, runner=a.runner, device=a.device, truth=a.truth, weights=a.weights, host=a.host, port=a.port, token=a.token,
                        cert=a.cert, key=a.key, resume_timeout_s=a.resume_timeout, reorder_wait_s=a.reorder_wait, recorder={"scene_code": a.scene_code},
                        settings=from_preset(a.preset, warm_start=a.warm_start, late_policy=a.late_policy, **options.settings_kw(a, net=True)),
-                       max_points=a.send_max_points, send_format=a.send_format)
+                       presets=options.session_presets(a, warm_start=a.warm_start, late_policy=a.late_policy), app_dir=a.app, accuracy=a.accuracy, t2=a.t2,
+                       t2_model=STUB_MODEL if a.t2 and a.device == "cpu" else None, max_points=a.send_max_points, send_format=a.send_format)
     srv = LiveServer(cfg)
     port = await srv.start()
     frag = f"#t={a.token}" if a.token else ""
     print(f"[server] http{'s' if a.cert else ''}://{a.host}:{port}/{frag}", flush=True)
     if a.token:
         print(f"[server] phone address = <public https address>/{frag}", flush=True)
+    if srv.has_app():
+        print(f"[server] front end: http{'s' if a.cert else ''}://{a.host}:{port}/app/{frag}", flush=True)
     stop = asyncio.Event()
     for s in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(s, stop.set)

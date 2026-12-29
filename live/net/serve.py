@@ -7,6 +7,7 @@ Order: model -> server with a random key -> cloudflared quick tunnel -> self che
 -> phones -> end (``--minutes`` or SIGTERM). Lines for whoever reads the job log start with a fixed word:
 
     TUNNEL_URL=https://....trycloudflare.com             the address without the key, before anything is checked
+    APP_URL=https://....trycloudflare.com/app/#t=<key>   the front end, next to PHONE_URL=, if live/app is there
     PHONE_URL=https://....trycloudflare.com/#t=<key>     only after SELFCHECK=ok; again whenever it changes, and once a minute while nobody films
     SELFCHECK=ok ... | SELFCHECK=fail(<stage>: <reason>)
     SESSION <n>: frames=... e2e_newest_median=... uplink=... server=... downlink=...
@@ -45,7 +46,7 @@ import numpy as np
 from live import accuracy, options
 from live.controls import from_preset
 from live.net.fake_phone import FakePhone, client_tls, session_frames, split_url
-from live.net.server import LiveServer, LiveSession, ServerConfig
+from live.net.server import APP, LiveServer, LiveSession, ServerConfig
 from live.net.ws import USER_AGENT, WsClosed
 from live.refiner import STUB_MODEL
 from live.run import _clean
@@ -222,7 +223,7 @@ async def fetch_health(url: str, addr: Optional[str] = None, timeout: float = 10
 def newest_numbers(lat: dict) -> dict:
     """Medians over the newest frame of every update (the number to compare with the L-002..L-004 latency)."""
     newest = {}
-    for r in lat.get("frames") or []:
+    for r in (lat.get("frames") or []) if lat.get("live", True) else []:  # a film sent as fast as possible has no live latency (L-010)
         if r["total_ms"] is not None:
             newest[r["update"]] = r
     med = lambda v: statistics.median(v) if v else None  # noqa: E731
@@ -245,6 +246,17 @@ def session_line(name: str, res: dict) -> str:
             f"phone={re.sub(r'[^A-Za-z0-9 _.()-]', '', str(dev.get('model')))[:30].strip().replace(' ', '_')} ended_by={res['stopped_by']} error={str(res.get('error'))[:200]}")
 
 
+def keyframes_line(name: str, res: dict) -> Optional[str]:
+    """L-010: why the screen was updated as often as it was, what the session chose, and how a film was sent."""
+    k, i, o = res.get("keyframes"), res.get("input"), res.get("options") or {}
+    if not k:
+        return None
+    f = lambda v, d=2: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    return (f"{name} keyframes: chosen={k['chosen']}/{k['seen']} " + " ".join(f"{a}={b}" for a, b in sorted(k["reasons"].items())) + f" interval_median={f(k['interval_median_s'])}s updates={k['updates']} "
+            f"preset={o.get('preset')} refine={o.get('refine')} compare={o.get('compare')} result={o.get('result')}"
+            + (f" source={i['source']} pace={i['pace']} media={f(i['media_s'], 1)}s wall={f(i['wall_s'], 1)}s speed={f(i['speed_x'])}x" if i else ""))
+
+
 def parts_line(name: str, res: dict) -> str:
     """L-008: the server share of ``session_line`` in its parts (medians over the newest frame of every update)."""
     n = newest_numbers(res.get("latency") or {})
@@ -263,8 +275,9 @@ def first_line(name: str, res: dict) -> Optional[str]:
     if not fp:
         return None
     s = fp["session"]
+    g = res.get("connection")
     st = " ".join(f"later_by_{k}={v['total_ms']['median']:.0f}ms({v['n']}x)" for k, v in fp["steady"].items())
-    return f"{name} first point: total={s['total_ms']:.0f}ms from={s['from'].replace(' ', '_')} by={s['via']}({s['n_keyframes']} keyframes) " + " ".join(f"{k}={v:.0f}" for k, v in s["parts_ms"].items()) + f" {st}"
+    return f"{name} first point: total={s['total_ms']:.0f}ms from={s['from'].replace(' ', '_')} by={s['via']}({s['n_keyframes']} keyframes) " + " ".join(f"{k}={v:.0f}" for k, v in s["parts_ms"].items()) + f" {st}" + (f" server_side_of_connect={g['hello_to_welcome_ms']:.0f}ms" if g else "")
 
 
 def t2_line(name: str, res: dict, off: Optional[str] = None) -> Optional[str]:
@@ -353,6 +366,11 @@ class Serve:
     def phone_url(self) -> str:
         return f"{self.url}/#t={self.key}"
 
+    def _tell(self) -> None:
+        self.log(f"PHONE_URL={self.phone_url}")
+        if self.srv.has_app():
+            self.log(f"APP_URL={self.url}/app/#t={self.key}")
+
     def left(self) -> float:
         return float("inf") if self.end is None else self.end - time.time()
 
@@ -411,9 +429,11 @@ class Serve:
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
                            weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
-                           max_frames=min(1500, int(a.max_session_s * 5)), call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
+                           max_frames=min(1500, int(a.max_session_s * 5)), presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
+                           started_at=a.job_start or self.t0, price_per_h=a.price_per_h, app_dir=a.app, call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
                            t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s)
         self.srv = LiveServer(cfg)
+        self.srv.ends_at = a.hard_end or None  # known better after the self check
         port = await self.srv.start()
         t = time.monotonic()
         self.log(f"MODEL=loading ({a.method}, {a.runner}, {a.device})")
@@ -428,7 +448,7 @@ class Serve:
         ws = cfg.settings.window
         self.log(f"ACCEL={accel_text(accel_report(ws.accel, [{'worker': c} for c in (su.get('accel_warmup') or {}).get('calls', [])], self.srv.caller.accel_off))}")
         t2 = "off" if not a.t2 else f"off({self.srv.refiner_error})" if self.srv.refiner is None else f"on({self.srv.refiner.ready.get('backend')}, warm-up {self.srv.refiner.ready.get('warmup_s') or 0:.0f} s{', warm-up error ' + str(self.srv.refiner.ready['warmup_error'])[:200] if self.srv.refiner.ready.get('warmup_error') else ''})"
-        self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} preview_first {ws.preview_first or 'off'} late_policy {ws.late_policy} t2 {t2} accuracy {'on' if a.accuracy else 'off'}")
+        self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} preview_first {ws.preview_first or 'off'} late_policy {ws.late_policy} t2 {t2} accuracy {'on' if a.accuracy else 'off'} session_presets {'+'.join(self.srv.preset_names())} commit {self.srv.commit}")
         self._sink = asyncio.create_task(self._sessions())
         self.tunnel = LocalAddress(port) if a.public == "local" else Tunnel(a.cloudflared, port, self.log, self.run_dir / "logs" / "cloudflared.txt")
         for k in range(2):
@@ -457,11 +477,12 @@ class Serve:
             if d.is_dir():
                 shutil.rmtree(d, ignore_errors=True)
         if a.minutes:
-            self.log(f"PHONE_URL={self.phone_url}")
+            self._tell()
             await self._upload()
         self.end = time.time() + a.minutes * 60
         if a.hard_end:
             self.end = min(self.end, a.hard_end)
+        self.srv.ends_at = self.end
         if self.left() < MIN_LEFT_S and a.minutes:
             self.log(f"SERVER_END=no time left for phones ({self.left():.0f} s): the job timeout is too short for the preparation")
             return "time"
@@ -569,7 +590,7 @@ class Serve:
                     bad = 0
                     if not self.told:
                         self.told = True
-                        self.log(f"PHONE_URL={self.phone_url}")
+                        self._tell()
                 except Exception as exc:  # noqa: BLE001
                     bad += 1
                     self.log(f"TUNNEL=no answer through the public address ({bad}/3: {type(exc).__name__}: {str(exc)[:120]})")
@@ -586,7 +607,7 @@ class Serve:
                 self.log("TUNNEL=new address " + ("answers" if why is None else f"does not answer: {why}"))
                 self.told = why is None
                 if self.told:
-                    self.log(f"PHONE_URL={self.phone_url}")
+                    self._tell()
                 bad, last_note, last_probe = 0, time.monotonic(), time.monotonic()
             elif s is None and now - last_note > 60:
                 last_note = now
@@ -632,9 +653,11 @@ class Serve:
         if "source" not in res:
             self.log(f"{name}: saving failed: {res.get('error')}")
             return
+        if res.get("stopped_by") == "cancel":
+            return self.log(f"{name}: cancelled by the client after {res['source']['released']} frames: nothing of it is kept")
         self.log(session_line(name, res))
         self.log(parts_line(name, res))
-        for ln in (first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None):
+        for ln in (keyframes_line(name, res), first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None):
             if ln:
                 self.log(ln)
         if self.checked:
@@ -706,6 +729,10 @@ def parse_args(argv=None):
     ap.add_argument("--weights")
     ap.add_argument("--preset", default="preview")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--session-presets", default=options.SESSION_PRESETS, help="presets a session may choose in its hello besides --preset, joined with commas; empty = none")
+    ap.add_argument("--price-per-h", type=float, help="USD, for the estimate in GET /api/server")
+    ap.add_argument("--job-start", type=float, default=0.0, help="unix time since when the machine costs money; default: now")
+    ap.add_argument("--app", type=Path, default=APP, help="folder of the front end, served at /app/ (default: live/app, if it is there)")
     ap.add_argument("--max-session-s", type=float, default=300.0)
     ap.add_argument("--t2", action="store_true", help="refine finished segments while no frame waits")
     ap.add_argument("--t2-after-s", type=float, default=30.0, help="after the phone stopped, refine what is left for at most this long")

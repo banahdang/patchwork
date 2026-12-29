@@ -267,6 +267,13 @@ def load_report(live: LiveState, last: int = 0) -> dict:
             "dropped_late_frames": late.get("n_frames_dropped_late", 0), "late_link_keyframes": late.get("n_keyframes_late_link", 0)}
 
 
+def keyframe_report(live: LiveState) -> dict:
+    """L-010: how many frames became keyframes and why the others did not. The screen is updated once per ``stride`` keyframes, so a camera that hardly moves
+    (``image_still``) gives fewer updates."""
+    s, dt = live.keyframe_summary, np.diff(live.kf_times)
+    return {"seen": s["n_seen"], "chosen": s["n_keyframes"], "reasons": s["reasons"], "interval_median_s": float(np.median(dt)) if len(dt) else None, "updates": len(live.windows)}
+
+
 def timing_metrics(live: LiveState, telemetry: dict, input_fps: Optional[float] = None) -> dict:
     """Time numbers for the real-data comparison (from the run telemetry and the window records)."""
     ok = [w for w in live.windows if w.get("status") == "OK"]

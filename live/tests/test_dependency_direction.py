@@ -17,6 +17,7 @@ LIVE_ALLOWED = {"contracts", "recon", "live", "numpy", "scipy", "PIL", "pytest"}
 # optional imports inside try/except, only where the module runs in a method environment (L-002 resident server:
 # seeding and cache release of torch when the wrapper uses it)
 LIVE_OPTIONAL = {"live/resident.py": {"torch"},
+                 "live/app/tests/test_app.py": {"playwright"},  # F-001, comes with the front end branch
                  "live/tests/test_net_browser.py": {"playwright"}}  # L-006: headless check of the phone page, skipped without it
 
 
@@ -95,6 +96,8 @@ def test_import_scan_sees_dynamic_imports(tmp_path):
 
 def test_optional_imports_are_guarded(tmp_path):
     for rel, names in LIVE_OPTIONAL.items():
+        if not (REPO / rel).is_file():
+            continue
         assert not _unguarded(REPO / rel, names), f"{rel}: optional imports outside try/except"
     f = tmp_path / "m.py"
     f.write_text("import torch\ntry:\n    import torch\nexcept ImportError:\n    pass\n")

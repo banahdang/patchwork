@@ -21,7 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Iterator, Optional
 
-from live.net.protocol import FrameIn
+from live.net.protocol import FrameIn, ProtocolError
 from live.net.recorder import SessionRecorder
 from live.net.timing import ClockSync
 from live.source import FramePacket, LinkDelay, ReplaySource, StreamSource
@@ -29,7 +29,9 @@ from live.source import FramePacket, LinkDelay, ReplaySource, StreamSource
 
 class NetworkSource(StreamSource):
     def __init__(self, recorder: SessionRecorder, clock: ClockSync, reorder_wait_s: float = 0.4, need_pose: bool = False,
-                 t_hello: Optional[float] = None):
+                 t_hello: Optional[float] = None, pace: Optional[str] = None):
+        """``pace`` (L-010): None = a camera; "real" / "max" = frames taken out of a file, their time is ``t_media``, the time inside the video."""
+        self.pace = pace
         self.t_hello = t_hello  # server clock, ms, when the phone said hello: a rough clock until the first ping is in
         self.rec, self.clock, self.reorder_wait_s, self.need_pose = recorder, clock, float(reorder_wait_s), need_pose
         self.q: "queue.Queue" = queue.Queue()
@@ -41,6 +43,7 @@ class NetworkSource(StreamSource):
         self._end_since = 0.0
         self.closed = False
         self.taken = 0  # by the pipeline
+        self._first_t: Optional[float] = None
         self.idle = None  # called in the pipeline thread while no frame waits -> did it do something? (T2 pieces)
         self.link = LinkDelay()
         self.stalled_at = -float("inf")  # server ms of the last frame that came much later than usual
@@ -52,6 +55,10 @@ class NetworkSource(StreamSource):
         """Take one frame (``t_recv`` = server clock, ms). Returns what happened to it."""
         if self.closed:
             return "closed"
+        if self.pace:
+            if f.t_media is None and self.pace == "max":
+                raise ProtocolError("t_media missing: at pace max a frame needs its time inside the film")
+            f.t = float(f"{(f.t_media if f.t_media is not None else f.t_capture - self.rec.pair[0]) / 1000.0:.6f}")  # real pace: the page's clock runs like the film
         if f.seq in self._buf or f.seq in self.rec.stored:
             self.stats["duplicate"] += 1
             return "duplicate"  # resent after a reconnect
@@ -120,9 +127,15 @@ class NetworkSource(StreamSource):
             self.stats["rejected"]["time_order"] = self.stats["rejected"].get("time_order", 0) + 1
             return
         off = self.clock.offset(f.t_capture)
-        a = f.t if off is None else (now - off) / 1000.0  # when the pipeline could have it, on the phone clock
+        if self.pace == "max":
+            a = f.t  # no camera is waiting: the pipeline's clock is the video's, as if it had been filmed over a link without delay
+        elif self.pace:
+            a = f.t if off is None else f.t + (now - off - f.t_capture) / 1000.0  # in the video's time: shown on the page + transport
+        else:
+            a = f.t if off is None else (now - off) / 1000.0  # when the pipeline could have it, on the phone clock
         a = float(f"{max(a, f.t, self._last_arrival):.6f}")
         self._last_t, self._last_arrival = f.t, a
+        self._first_t = f.t if self._first_t is None else self._first_t
         image = self.rec.store(f, a, t_recv, now)
         self.stats["released"] += 1
         p = FramePacket(f.seq, f.t, image, a, f.c2w(), f.intrinsics, {"t_recv_ms": t_recv})
@@ -136,10 +149,26 @@ class NetworkSource(StreamSource):
         self._end_since = now
         self.tick(now)
 
+    def discard(self) -> None:
+        """L-010: the client gave up. What waits is thrown away and the stream ends."""
+        self._buf.clear()
+        try:
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+        self.closed = True
+        self.q.put(None)  # also when it was closed before: the end mark went with the rest
+
     def close(self) -> None:
         if not self.closed:
             self.closed = True
             self.q.put(None)
+
+    @property
+    def media_s(self) -> float:
+        """First to last released frame, seconds of the capture clock (of a film: its own time)."""
+        return 0.0 if self._first_t is None else self._last_t - self._first_t
 
     @property
     def backlog(self) -> int:
@@ -161,7 +190,8 @@ class NetworkSource(StreamSource):
 
     def describe(self) -> dict:
         return {"kind": "NetworkSource", "session_id": self.rec.session_id, "reorder_wait_s": self.reorder_wait_s,
-                "clock": "phone clock; arrival = release time on the server converted with the ping offset", **self.stats}
+                "clock": "phone clock; arrival = release time on the server converted with the ping offset" if not self.pace else
+                         "time inside the video; arrival = " + ("the same (pace max: nobody waits)" if self.pace == "max" else "+ transport delay"), **self.stats}
 
 
 class RecordedSource(ReplaySource):

@@ -40,6 +40,7 @@
 #   SERVE_ACCURACY=0       1 = after each session one batch call on its keyframes, live against batch (self-consistency, no ground truth),
 #                          at most 60 s, then the photos are deleted
 #   CLOUDFLARED_VERSION / CLOUDFLARED_SHA256 / CLOUDFLARED_URL   CLOUDFLARED_BIN = a binary that is already there
+#   SERVE_PRESETS=preview,balanced,precise   what a session may choose in its hello (L-010); empty = only the server's own
 #   SERVE_PREVIEW=4        quick preview of 4 frames between two windows (provisional points, yellow on the phone); empty / 0 = off
 #   When the windows cannot keep up they queue (LIVE_LATE_POLICY=wait, as everywhere; drop = skip to the newest keyframes, but keep those
 #   that only a transport stall delayed); load and skipped windows are in the SESSION lines and on the phone's last screen
@@ -311,7 +312,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
 fi
 if [ "$SERVE_PLAN" = 1 ]; then
   SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"; SERVE_T2_WAIT_S="${SERVE_T2_WAIT_S:-1}"
-  SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"
+  SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"; SERVE_PRESETS="${SERVE_PRESETS-preview,balanced,precise}"
   # sha256 from the release notes of cloudflare/cloudflared 2026.10.7 (2026-10-30)
   CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.10.7}"
   CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256:-1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872}"
@@ -319,6 +320,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
   CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-}"
   case "$SERVE_MODE" in cpu|gpu) ;; *) echo "ERROR: SERVE_MODE must be cpu or gpu (got '$SERVE_MODE')" >&2; exit 2 ;; esac
   case "$SERVE_ACCURACY" in 0|1) ;; *) echo "ERROR: SERVE_ACCURACY must be 0 or 1 (got '$SERVE_ACCURACY')" >&2; exit 2 ;; esac
+  [[ "$SERVE_PRESETS" =~ ^((preview|balanced|precise)(,(preview|balanced|precise))*)?$ ]] || { echo "ERROR: SERVE_PRESETS must be names out of preview,balanced,precise joined with commas, or empty (got '$SERVE_PRESETS')" >&2; exit 2; }
   case "$SERVE_T2" in 0|1) ;; *) echo "ERROR: SERVE_T2 must be 0 or 1 (got '$SERVE_T2')" >&2; exit 2 ;; esac
   [[ "$SERVE_T2_WAIT_S" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "ERROR: SERVE_T2_WAIT_S must be a whole number from 1 to 20 (got '$SERVE_T2_WAIT_S')" >&2; exit 2; }
   for _v in SERVE_MINUTES JOB_TIMEOUT_MIN SERVE_SESSION_S; do
@@ -451,7 +453,7 @@ echo "step,start_utc,seconds,status" > "$RUN/timings.csv"
   [ "$LIVE_PLAN" = 1 ] && [ -n "$LIVE_LAT_GRID" ] && echo "live latency grid: every scene $LIVE_LAT_GRID first scene ${LIVE_LAT_FIRST:-nothing more} curve=${LIVE_LAT_CURVE:-none} keyframe every ${LIVE_LAT_KF_S} s timeout $LIVE_LAT_TIMEOUT_S s"
   [ -n "${LIVE_CHECK:-}" ] && echo "live settings: $LIVE_CHECK"
   [ "${#LIVE_OPTS[@]}" -gt 0 ] && echo "live latency options: ${LIVE_OPTS[*]}"
-  [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 accuracy=$SERVE_ACCURACY public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
+  [ "$SERVE_PLAN" = 1 ] && echo "serve: mode=$SERVE_MODE minutes=$SERVE_MINUTES job_timeout_min=$JOB_TIMEOUT_MIN session_s=$SERVE_SESSION_S t2=$SERVE_T2 accuracy=$SERVE_ACCURACY session_presets=${SERVE_PRESETS:-none} public=$SERVE_PUBLIC cloudflared=$CLOUDFLARED_VERSION"
   echo "path=$PATH nvcc=$(command -v nvcc || echo none) cuda_home=${CUDA_HOME:-none}"
 } | tee "$RUN/plan.txt"
 
@@ -882,6 +884,7 @@ if [ "$SERVE_PLAN" = 1 ]; then
     [ "$SERVE_MODE" = gpu ] && [ -n "$LIVE_WEIGHTS" ] && args+=(--weights "$LIVE_WEIGHTS")
     [ "$SERVE_T2" = 1 ] && args+=(--t2 --t2-piece-s "$SERVE_T2_WAIT_S")
     [ "$SERVE_ACCURACY" = 1 ] && args+=(--accuracy)
+    args+=(--session-presets "$SERVE_PRESETS" --price-per-h "$PRICE_PER_H" --job-start "$T_START")
     args+=("${LIVE_OPTS[@]}")
     [ -n "$LIVE_WINDOW" ] && args+=(--window "$LIVE_WINDOW")
     [ -n "$LIVE_STRIDE" ] && args+=(--stride "$LIVE_STRIDE")
