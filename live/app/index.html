@@ -14,7 +14,7 @@
   <header>
     <strong id="title">시작</strong>
     <span id="srvchip" class="chip"></span>
-    <button id="fake" type="button" aria-haspopup="dialog">시안: 가짜 자료</button>
+    <button id="fake" type="button" aria-haspopup="dialog">시안 (가짜 자료)</button>
   </header>
   <nav id="nav" aria-label="화면">
     <button data-go="home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg><span>시작</span></button>
@@ -24,6 +24,7 @@
     <button data-go="records"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>기록</span></button>
   </nav>
   <main>
+    <p id="band" role="note"></p>
     <!-- 1 -->
     <section id="home" class="screen">
       <div class="cols">
@@ -63,6 +64,7 @@
         <details class="more"><summary>촬영 설정</summary>
           <label>초당 장수<select id="c-fps"><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
           <label>사진 긴 변<select id="c-side"><option>518</option><option selected>640</option><option>960</option></select></label>
+          <div id="capopts"></div>
           <label>위치(GPS) 함께 기록<input type="checkbox" id="c-gps"></label>
           <p class="note" id="capsetnote">시안에서는 바꿔도 결과가 달라지지 않습니다.</p>
         </details>

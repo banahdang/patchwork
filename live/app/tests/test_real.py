@@ -3,8 +3,8 @@ building, the transport is real), in headless Chrome. Not Safari, not a phone, n
 
     python3 -m pytest -q live/app/tests/test_real.py          PW_SHOTS=<folder> also writes the screenshots
 
-The server only hands out the old phone page today. The tests add live/app to its list of files IN THE TEST PROCESS (``app_files``): the
-one change the engine needs (엔진_요청.md, 1). Everything else, the security headers included, is the server as it is.
+The server is as it is, the security headers included. ``Old`` is the server of the commit before protocol 0.2, out of git, with live/app added to the
+files it hands out.
 """
 
 import asyncio
@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -30,12 +31,10 @@ from live.refiner import STUB_MODEL
 
 pytestmark = pytest.mark.skipif(sync_playwright is None or CHROME is None or not shutil.which("ffmpeg"), reason="needs playwright, Chrome and ffmpeg")
 APP = Path(__file__).resolve().parents[1]
-CTYPE = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 KEY = "key-1"
 
 
-def app_files():
-    return {"/app/": (str(APP / "index.html"), CTYPE[".html"]), **{f"/app/{p.name}": (str(p), CTYPE[p.suffix]) for p in APP.iterdir() if p.suffix in CTYPE}}
+OLD = "1746efd"  # the last commit that speaks 0.1
 
 
 class Engine:
@@ -95,9 +94,31 @@ def world(tmp_path_factory):
     return {"truth": syn["truth"], "films": d}
 
 
-@pytest.fixture(autouse=True)
-def served(monkeypatch):
-    monkeypatch.setattr(S, "STATIC", {**S.STATIC, **app_files()})
+class Old:
+    """The 0.1 server as its own process, with live/app beside its old page."""
+
+    def __init__(self, tmp, truth):
+        tar = subprocess.run(["git", "-C", str(APP.parents[1]), "archive", OLD, "--format=tar"], capture_output=True)
+        if tar.returncode:
+            pytest.skip(f"commit {OLD} is not in this clone")
+        root = tmp / "old"
+        root.mkdir()
+        subprocess.run(["tar", "-x", "-C", str(root)], input=tar.stdout, check=True)
+        go = f"""import sys
+from pathlib import Path
+from live.net import server as S
+T = {{".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}}
+A = Path({str(APP)!r})
+S.STATIC = {{**S.STATIC, "/app/": (str(A / "index.html"), T[".html"]), **{{f"/app/{{p.name}}": (str(p), T[p.suffix]) for p in A.iterdir() if p.suffix in T}}}}
+sys.exit(S.main(sys.argv[1:]))"""
+        self.p = subprocess.Popen([sys.executable, "-c", go, "--out", str(tmp / "out"), "--truth", str(truth), "--port", "0", "--token", KEY], cwd=root, stdout=subprocess.PIPE, text=True)
+        self.url = re.search(r"http://[^/]+", self.p.stdout.readline())[0]
+        while "model ready" not in self.p.stdout.readline():
+            assert self.p.poll() is None
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait(30)
 
 
 @contextmanager
@@ -144,12 +165,22 @@ FULL = dict(settings=from_preset("preview", warm_start=3, preview=4), runner="re
 
 def test_film_to_record(world, tmp_path):
     """The whole way: film -> pictures -> the real server -> 3D -> last numbers -> downloads -> record -> the same file again."""
-    e = Engine(tmp_path / "out", world["truth"], **FULL)
+    e = Engine(tmp_path / "out", world["truth"], **FULL, price_per_h=1.8, started_at=time.time() - 600)
+    e.srv.ends_at = time.time() + 1499
     try:
         with page_at(f"{e.url}/app/#t={KEY}") as p:
             until(p, "LIVE.engine.real && LIVE.engine.server.state === 'on'")
             home = p.inner_text("#server")
-            assert "서버 켜짐" in home and home.count("아직 알 수 없음") == 2 and "10분" in home
+            assert "서버 켜짐" in home and "꺼지는 시각" in home and "$1.80" in home and "켤 때의 기본값은 10분" in home and "아직 알 수 없음" not in home, home
+            left, spent = p.inner_text("#left"), float(p.inner_text("#spent")[1:])
+            assert re.fullmatch(r"2[34]:\d\d", left) and 0.29 < spent < 0.32, (left, spent)  # 25 min to go, 10 min at 1.80 behind it: the server's own values
+            p.wait_for_timeout(1500)
+            assert p.inner_text("#left") != left
+            for s in ("home", "upload", "capture", "records"):  # before anything is sent, on every screen
+                p.click(f"nav [data-go={s}]")
+                assert "이 서버는 시험용 모델입니다. 3D는 예시 건물입니다" in p.inner_text("#band") and p.inner_text("#fake") == "시험 모델 (가짜 3D)"
+            p.click("nav [data-go=home]")
+            assert KEY not in p.url and p.evaluate("location.hash") == ""  # not in the address bar either
             tidy(p)
             shot(p, "진짜1_시작")
             p.click(".choices [data-kind=video]")
@@ -157,11 +188,12 @@ def test_film_to_record(world, tmp_path):
             p.wait_for_selector("#picked .facts")
             assert "약 24장" in p.inner_text("#picked")
             until(p, "document.querySelectorAll('.thumbs canvas').length === 4")
+            assert "예시 건물이 3D로" in p.inner_text("#opts") and p.inner_text("#upgo") == "시험 모델로 시작" and "서버에는 파일을 보관하지 않습니다" in p.inner_text("#picked")
             tidy(p)
             shot(p, "진짜2_올리기")
             go(p)
             until(p, "LIVE.A.run.events.some(e => e.buf)")
-            assert "연결 시험용" in p.inner_text("#mocknote") and p.inner_text("#fake") == "연결 시험용 서버"
+            assert "예시 건물입니다" in p.inner_text("#mocknote") and p.inner_text("#fake") == "시험 모델 (가짜 3D)"
             until(p, "LIVE.engine.job && LIVE.engine.job.t > 8")
             tidy(p)
             shot(p, "진짜3_진행")
@@ -178,18 +210,24 @@ def test_film_to_record(world, tmp_path):
             print("NUMBERS", json.dumps({"page": r["page"], "how": r["how"], "newest": r["f"]["total_newest_frame_ms"], "load": r["f"]["lane"]["load"], "t2": r["f"]["t2"]["ready"]}, ensure_ascii=False))
             p.click("#numbers summary")
             t = p.inner_text("#numbers")
-            assert "라이브와 한꺼번에 계산의 차이" in t and "올라가는 길" in t and "미터가 아닙니다" in t
-            n = p.evaluate("(() => { const c = new Live3D.Cloud(); for (const e of LIVE.A.run.events) if (e.buf) c.apply(e.buf); let k = 0; for (let i = 0; i < c.n; i++) if (c.col[4 * i + 3]) k++; return [k, c.refN, c.provN]; })()")
-            assert n[0] > 1000 and n[1] > 0
-            for key, suffix in (("map", ".ply"), ("json", ".json"), ("html", ".html")):
+            assert "실시간과 한꺼번에 계산의 차이" in t and "올라가는 길" in t and "미터가 아닙니다" in t
+            n = p.evaluate("(() => { const c = new Live3D.Cloud(); for (const e of LIVE.A.run.events) if (e.buf) c.apply(e.buf); let k = 0; for (let i = 0; i < c.n; i++) if (c.col[4 * i + 3]) k++; return [k, c.refN, c.provN, c.alive]; })()")
+            assert n[0] == n[3] > 1000 and n[1] > 0
+            until(p, "LIVE.A.run.bundle && LIVE.A.run.bundle.state === 'have'", 10)
+            assert r["f"]["input"]["pace"] == "real" and e.srv.last_result and "모든 점" in p.inner_text("#downloads")
+            for key, suffix in (("map", ".ply"), ("all", ".all"), ("json", ".json"), ("html", ".html")):
                 with p.expect_download() as d:
                     p.click(f"[data-d={key}]")
                 d.value.save_as(tmp_path / (key + suffix))
-                assert d.value.suggested_filename.startswith("연결시험_마당")
+                assert d.value.suggested_filename.startswith("시험모델_마당")
             head, body = (tmp_path / "map.ply").read_bytes().split(b"end_header\n", 1)
-            assert f"element vertex {n[0]}".encode() in head and len(body) == 15 * n[0]
+            assert f"element vertex {n[0]}".encode() in head and len(body) == 15 * n[0]  # exactly what is on the screen
+            most, sure = server_ply((tmp_path / "all.all").read_bytes(), e)
+            print("POINTS on the screen", n[0], "in the server's file", most, "of these with the map's own filter", sure)
+            assert sure == n[0] <= most
+            assert int(re.sub(r"\D", "", p.inner_text("#layers [data-l=map] b"))) == n[0]
             j = json.loads((tmp_path / "json.json").read_text())
-            assert j["fake"] is False and j["server"]["method"].startswith("SYN-") and len(j["delay_drawn"]) >= 5 and KEY not in json.dumps(j)
+            assert j["fake"] is False and j["server"]["method"].startswith("SYN-") and len(j["delay_drawn"]) >= 5 and KEY not in json.dumps(j) and j["mode"] == "stand" and j["server_numbers"]["digest"] == j["final"]["digest"]
             # the same file again: no choosing, no second extraction, the very same bytes
             first = {f.name: f.read_bytes() for f in next((tmp_path / "out" / "zz-misc").iterdir()).joinpath("rgb").iterdir()}
             p.evaluate("window.before = LIVE.SRC.get(LIVE.A.run.id).source")
@@ -213,9 +251,19 @@ def test_film_to_record(world, tmp_path):
             p.click("#cmpback")
             p.click(".rec [data-r=open]")
             until(p, "!document.getElementById('resbody').hidden")
+            assert p.evaluate("LIVE.A.run.bundle.state") == "have" and "모든 점" in p.inner_text("#downloads")  # kept on this device
             assert p.locator("[data-d=again]").count() == 0 and "파일을 다시 고르세요" in p.inner_text("#downloads")
     finally:
         e.stop()
+
+
+def server_ply(data, e, preset="preview"):
+    """map.ply of the server -> (all its points, those the page shows: the filter of live.publish.map_snapshot)."""
+    head, body = data.split(b"end_header\n", 1)
+    a = np.frombuffer(body, [("p", "<f4", 3), ("c", "u1", 3), ("conf", "<f4"), ("views", "<i4")])
+    assert f"element vertex {len(a)}".encode() in head
+    m = {**{e.cfg.settings.preset: e.cfg.settings}, **e.cfg.presets}[preset].map  # each preset has its own
+    return len(a), int(((a["conf"] >= m.conf_min) & (a["views"] >= m.min_views)).sum())
 
 
 def decode(jpeg):
@@ -276,7 +324,7 @@ def test_camera(world, tmp_path):
             p.click("#capgo")
             until(p, "LIVE.engine.job && LIVE.engine.job.first.length >= 6")
             tidy(p)
-            assert "연결 시험용 가짜 3D" in p.inner_text("#maptag")
+            assert "예시 건물 (찍은 장소가 아님)" in p.inner_text("#maptag")
             shot(p, "진짜_폰_촬영")
             p.click("#capstop")
             assert p.evaluate("document.getElementById('video').srcObject") is None
@@ -323,11 +371,20 @@ def test_wrong_key_no_key_and_server_gone(world, tmp_path):
     port = e.srv.port
     try:
         with page_at(f"{e.url}/app/#t=wrong", PHONE, quiet=False) as p:
-            pick_and_go(p, world)
-            until(p, "!LIVE.A.run.live")
-            assert "접속 열쇠가 틀립니다" in p.inner_text("#resstate")
+            until(p, "LIVE.engine.server.badKey")
+            assert "접속 열쇠가 틀립니다" in p.inner_text("#server")
             tidy(p)
             shot(p, "오류_열쇠틀림")
+            p.wait_for_timeout(1500)
+            p.click("[data-s=check]")
+            p.wait_for_timeout(500)
+            assert e.srv.counts["auth_failed"] == 1  # a wrong key is not tried again and again: that would lock the address
+            p.click("nav [data-go=upload]")
+            p.set_input_files("#file", str(world["films"] / "마당.mp4"))
+            p.wait_for_selector("#picked .facts")
+            p.click("#upgo")
+            p.wait_for_selector("#dlg >> text=접속 열쇠가 틀립니다")
+            p.click("#dlg [data-act=no]")
             p.click("#fake")  # the right address, pasted
             p.fill("#addr", "ftp://x")
             p.click("[data-act=go]")
@@ -338,6 +395,7 @@ def test_wrong_key_no_key_and_server_gone(world, tmp_path):
             pick_and_go(p, world)
             until(p, "LIVE.A.run.events.some(e => e.buf)")
             p.click("#rescancel")
+            assert "여기까지만 하고 끝내기" in p.inner_text("#dlg") and "바로 그만두기" in p.inner_text("#dlg")
             shot(p, "그만두기")
             p.click("[data-act=y]")
             until(p, "!LIVE.A.run.live")
@@ -386,13 +444,20 @@ def test_server_ends_the_session_and_busy(world, tmp_path):
     e = Engine(tmp_path / "out", world["truth"], max_session_s=8.0)
     try:
         with page_at(f"{e.url}/app/#t={KEY}", quiet=False) as p:
-            pick_and_go(p, world)
+            ready(p, "마당.mp4", world)
+            assert "8초까지" in p.inner_text("#picked")  # the server's own limit, said before the start
+            p.click("[data-p=cut]")
+            p.evaluate("LIVE.engine.plan = () => ({ fps: 2, side: 640, first_s: 300 })")  # and if more is sent all the same
+            p.evaluate("LIVE.engine.limits.session_s = 300")
+            go(p)
             until(p, "LIVE.engine.job && LIVE.engine.job.t > 1")
             q = p.context.new_page()
             q.goto(f"{e.url}/app/#t={KEY}")
             q.wait_for_selector("#app", state="visible")
             until(q, "LIVE.engine.server.state === 'busy'")
-            pick_and_go(q, world)
+            ready(q, "마당.mp4", world)
+            q.click("[data-p=cut]")
+            go(q)
             until(q, "LIVE.A.run.conn === 'waiting'")
             assert "다른 세션이 진행 중" in q.inner_text("#resstate")
             until(q, "!LIVE.A.run.live", 90)  # its turn came by itself
@@ -412,10 +477,14 @@ def test_from_another_address(world, tmp_path):
     e = Engine(tmp_path / "out", world["truth"], send_format="compact")
     try:
         with page_at(f"{f.as_uri()}?server={e.url}#t={KEY}", quiet=False) as p:
-            assert p.evaluate("LIVE.engine.real") is not True and p.input_value("#addr") == f"{e.url}/#t={KEY}"
+            assert p.evaluate("LIVE.engine.real") is not True and p.input_value("#addr") == e.url and "받아 두었습니다" in p.inner_text("#addrkey") and KEY not in p.inner_text("#dlg")
             shot(p, "주소넣기")
             p.click("[data-act=go]")
+            p.wait_for_selector("#dlg >> text=서버에 닿았습니다")
+            shot(p, "주소옮기기")
+            p.click("[data-act=stay]")
             until(p, "LIVE.engine.real && LIVE.engine.server.state === 'reachable'")
+            assert p.inner_text("#fake") == "모델 모름"
             pick_and_go(p, world)
             until(p, "!LIVE.A.run.live")
             r = p.evaluate("(() => { const c = new Live3D.Cloud(); for (const e of LIVE.A.run.events) if (e.buf) c.apply(e.buf); const s = [0, 0, 0]; for (let i = 0; i < c.n; i++) for (let d = 0; d < 3; d++) s[d] = Math.max(s[d], Math.abs(c.pos[3 * i + d])); return { f: LIVE.A.run.final, n: c.n, s, fmt: LIVE.A.run.events.find(e => e.buf).head.fmt }; })()")
@@ -452,4 +521,236 @@ def test_slow_link_leaves_pictures_out_and_says_so(world, tmp_path):
             assert "건너뛰었습니다" in p.inner_text("#resstate") and r["page"]["rtt_median_ms"] > 150
     finally:
         e.do(net.stop())
+        e.stop()
+
+
+def ready(p, name, world):
+    p.click("nav [data-go=upload]")
+    p.click(".seg [data-kind=video]")
+    p.set_input_files("#file", str(world["films"] / name))
+    p.wait_for_selector("#picked .facts")
+
+
+def test_fast_and_options(world, tmp_path):
+    """As fast as possible: no delay anywhere, a speed instead, every picture arrives; and the settings of the run are the chosen ones."""
+    two = {k: from_preset(k, warm_start=3, preview=4) for k in ("balanced",)}
+    e = Engine(tmp_path / "out", world["truth"], **FULL, presets=two)
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}") as p:
+            until(p, "LIVE.engine.choices")
+            ready(p, "마당.mp4", world)
+            names = p.evaluate("[...document.querySelectorAll('#opts [name=preset]')].map(x => x.value)")
+            assert names == ["preview", "balanced"] and p.locator("#opts [name=refine]").is_checked() and p.locator("#opts [name=compare]").is_checked()  # only what is offered, set as the server is
+            p.click("#opts [value=balanced]")
+            p.click("#opts [name=compare]")
+            p.click("#opts [value=max]")
+            tidy(p)
+            shot(p, "최대1_올리기")
+            go(p)
+            until(p, "LIVE.A.run.phase === 'map' && LIVE.A.run.n > 0", 30)
+            shot(p, "최대2_진행")
+            until(p, "!LIVE.A.run.live", 90)
+            until(p, "LIVE.A.run.bundle.state === 'have'", 10)
+            r = p.evaluate("({f: LIVE.A.run.final, w: LIVE.A.run.server, page: LIVE.A.run.page})")
+            f = r["f"]
+            assert f["options"] == {"preset": "balanced", "refine": True, "compare": False, "result": True} and r["w"]["window"] == 15 and f["accuracy"] is None
+            assert f["n_frames"] == r["page"]["sent"] == 24 and r["page"]["dropped"] == 0
+            assert f["input"]["source"] == "video" and f["input"]["pace"] == "max" and abs(f["input"]["media_s"] - 11.5) < 0.1 and f["total_newest_frame_ms"] is None
+            assert r["page"]["shown_ms"] is None and r["page"]["first_ms"] is None
+            t = p.inner_text("#stats")
+            assert f"{f['input']['speed_x']:.1f}" in t and "배" in t and "촬영→화면" not in t and "처리 속도" in p.inner_text("#cap1")
+            p.click("#numbers summary")
+            assert "처리 속도" in p.inner_text("#numbers") and "촬영에서 화면까지" not in p.inner_text("#numbers")
+            print("MAX", json.dumps(f["input"]))
+            tidy(p)
+            shot(p, "최대3_끝")
+            n = int(re.sub(r"\D", "", p.inner_text("#layers [data-l=map] b")))
+            with p.expect_download() as d:
+                p.click("[data-d=all]")
+            assert server_ply(Path(d.value.path()).read_bytes(), e, "balanced")[1] == n
+            # the same file at its real speed: chosen on the upload screen, the pictures are not taken out again
+            p.evaluate("window.before = LIVE.SRC.get(LIVE.A.run.id).source")
+            p.click("nav [data-go=upload]")
+            p.click("#opts [value=real]")
+            go(p)
+            until(p, "LIVE.engine.job && LIVE.engine.job.src === window.before && LIVE.engine.job.t > 9")
+            p.click("#rescancel")
+            p.click("[data-act=end]")  # stop: the last numbers and the files still come
+            until(p, "!LIVE.A.run.live", 60)
+            until(p, "LIVE.A.run.bundle.state === 'have'", 10)
+            r = p.evaluate("({f: LIVE.A.run.final, cut: LIVE.A.run.cut, state: document.getElementById('resstate').innerText})")
+            assert r["cut"] is False and r["f"]["stopped_by"] == "phone" and r["f"]["n_frames"] < 24 and "여기까지만 하고 끝냈습니다" in r["state"]
+            p.click("nav [data-go=records]")
+            until(p, "document.querySelectorAll('.rec').length === 2")
+            assert "처리 속도" in p.inner_text("#reclist") and "시험 모델" in p.inner_text("#reclist")
+            for c in p.query_selector_all(".rec input"):
+                c.check()
+            p.click("#cmpgo")
+            p.wait_for_selector("#cmptable td")
+            assert "서로 견줄 수 없습니다" in p.inner_text("#cmptable") and "촬영에서 화면까지" in p.inner_text("#cmptable") and "처리 속도" in p.inner_text("#cmptable")
+            tidy(p)
+    finally:
+        e.stop()
+
+
+def test_cancel_frees_the_server(world, tmp_path):
+    e = Engine(tmp_path / "out", world["truth"], **FULL)
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}") as p:
+            until(p, "LIVE.engine.choices")
+            pick_and_go(p, world)
+            until(p, "LIVE.engine.job && LIVE.engine.job.t > 4")
+            p.click("#rescancel")
+            p.click("[data-act=y]")
+            t0 = time.monotonic()
+            until(p, "!LIVE.A.run.live")
+            go(p) if p.locator("#upgo").is_visible() else p.click("[data-d=again]")
+            until(p, "LIVE.engine.job && LIVE.engine.job.welcome", 20)
+            took = time.monotonic() - t0
+            first = e.srv.last_result
+            assert first is not None
+            until(p, "!LIVE.A.run.live", 60)
+            assert p.evaluate("LIVE.A.run.final.n_frames") == 24 and e.srv.last_result is not first
+            print("CANCEL to the next session's welcome:", round(took, 2), "s")
+            assert took < 8
+            # after everything is sent, while the rest is worked out: only the hard end is offered
+            p.click("[data-d=again]")
+            until(p, "LIVE.engine.job && LIVE.engine.job.stopped", 40)
+            p.click("#rescancel")
+            assert p.locator("[data-act=end]").count() == 0
+            p.click("[data-act=y]")
+            until(p, "!LIVE.A.run.live")
+            for _ in range(100):
+                if e.srv.session is None:
+                    break
+                p.wait_for_timeout(50)
+            assert e.srv.session is None and KEY not in p.content()
+    finally:
+        e.stop()
+
+
+def test_old_server(world, tmp_path):
+    """0.1: works as before; what it cannot do is not shown. The same from another address, where its version is found out by asking."""
+    from live.app.build_single import build
+
+    e = Old(tmp_path, world["truth"])
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}") as p:
+            until(p, "LIVE.engine.server.state === 'on'")
+            assert "예전 버전의 서버" in p.inner_text("#server") and "꺼지는 시각" not in p.inner_text("#server") and p.inner_text("#fake") == "모델 모름"
+            tidy(p)
+            shot(p, "옛서버_시작")
+            ready(p, "마당.mp4", world)
+            assert p.locator("#opts [name]").count() == 0 and "실제 속도로만" in p.inner_text("#opts")
+            go(p)
+            until(p, "LIVE.A.run.server")
+            assert p.inner_text("#fake") == "시험 모델 (가짜 3D)"
+            until(p, "!LIVE.A.run.live", 60)
+            r = p.evaluate("({f: LIVE.A.run.final, page: LIVE.A.run.page, w: LIVE.A.run.server})")
+            assert r["w"]["v"] == "0.1" and r["f"]["n_frames"] == 24 == r["page"]["sent"] and r["f"]["total_newest_frame_ms"]["median"] > 0
+            assert "이 화면이 받은" not in p.inner_text("#downloads") and p.locator("[data-d=map]").count() == 1
+            p.click("[data-d=again]")
+            until(p, "LIVE.engine.job && LIVE.engine.job.t > 3")
+            p.click("#rescancel")
+            assert "하던 계산을 마저" in p.inner_text("#dlg")
+            p.click("[data-act=y]")
+            until(p, "!LIVE.A.run.live")
+        f = tmp_path / "LIVE.html"
+        f.write_text(build(), encoding="utf-8")
+        with page_at(f.as_uri(), quiet=False) as p:
+            p.click("[data-s=connect]")
+            p.fill("#addr", f"{e.url}/#t={KEY}")
+            p.click("[data-act=go]")
+            p.click("[data-act=stay]")
+            p.click("nav [data-go=upload]")
+            p.click(".seg [data-kind=photos]")
+            p.set_input_files("#file", [str(x) for x in sorted(world["films"].glob("s0[01]*"))])
+            p.wait_for_selector("#picked .facts")
+            go(p)
+            until(p, "!LIVE.A.run.live", 90)
+            r = p.evaluate("({f: LIVE.A.run.final, o: LIVE.A.run.opts, v: LIVE.engine.server.v})")
+            assert r["v"] == "0.1" and r["o"]["pace"] == "real" and r["f"]["n_frames"] == 20, r
+    finally:
+        e.stop()
+
+
+def test_change_to_another_server(world, tmp_path):
+    """F5: out of the page of one server to the next one, by its address; the key is not on the screen."""
+    a, b = Engine(tmp_path / "a", world["truth"]), Engine(tmp_path / "b", world["truth"])
+    try:
+        with page_at(f"{a.url}/app/#t={KEY}", PHONE) as p:
+            until(p, "LIVE.engine.choices")
+            p.click("[data-s=connect]")
+            assert p.input_value("#addr") == a.url
+            p.fill("#addr", f"{b.url}/#t={KEY}")
+            p.locator("#addr").blur()
+            assert p.input_value("#addr") == b.url and "받아 두었습니다" in p.inner_text("#addrkey")
+            p.click("[data-act=go]")
+            p.wait_for_selector("[data-act=move]")
+            tidy(p)
+            p.click("[data-act=stay]")  # stays here: a live connection only
+            until(p, "LIVE.engine.server.state === 'reachable'")
+            p.click("[data-s=connect]")
+            p.click("[data-act=go]")
+            p.click("[data-act=move]")
+            until(p, f"location.origin === {json.dumps(b.url)} && window.LIVE && LIVE.engine && LIVE.engine.choices")
+            assert KEY not in p.url and p.evaluate("LIVE.engine.same") is True
+    finally:
+        a.stop()
+        b.stop()
+
+
+def test_asking_stops_when_nobody_is_there(world, tmp_path):
+    e = Engine(tmp_path / "out", world["truth"])
+    asked = []
+    say = e.srv.about
+    e.srv.about = lambda: (asked.append(time.monotonic()), say())[1]
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}") as p:
+            until(p, "LIVE.engine.choices")
+            p.wait_for_timeout(21500)
+            gaps = np.diff(asked)
+            assert len(asked) == 3 and ((gaps > 9) & (gaps < 11.5)).all(), gaps
+            p.evaluate("LIVE.engine.used -= 121000")
+            p.wait_for_timeout(12000)
+            assert len(asked) == 3 and "확인을 멈췄습니다" in p.inner_text("#server")
+            p.click("#title")
+            p.wait_for_timeout(1500)
+            assert len(asked) == 4
+    finally:
+        e.stop()
+
+
+def test_a_real_model_says_so(world, tmp_path):
+    """The third state. There is no real model here: only what the page makes of the server's words is checked."""
+    e = Engine(tmp_path / "out", world["truth"])
+    say = e.srv.about
+    e.srv.about = lambda: {**say(), "stand_in": False, "method": "DA3-SMALL"}
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}", PHONE) as p:
+            until(p, "LIVE.engine.choices")
+            for s in ("home", "upload", "capture", "records"):
+                p.click(f"nav [data-go={s}]")
+                assert "진짜 서버입니다" in p.inner_text("#band") and p.inner_text("#fake") == "진짜 서버" and "시험" not in p.inner_text("#band")
+                tidy(p)
+            p.click("nav [data-go=upload]")
+            shot(p, "진짜서버_폰_올리기")
+    finally:
+        e.stop()
+
+
+def test_refused_option_is_explained(world, tmp_path):
+    e = Engine(tmp_path / "out", world["truth"])
+    say = e.srv.about
+    e.srv.about = lambda: (lambda a: {**a, "choices": {**a["choices"], "refine": [False, True]}})(say())  # the refiner died after the page asked
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}") as p:
+            until(p, "LIVE.engine.choices")
+            ready(p, "마당.mp4", world)
+            p.click("#opts [name=refine]")
+            go(p)
+            until(p, "!LIVE.A.run.live")
+            t = p.inner_text("#resstate")
+            assert "다듬기" in t and "쓸 수 있는 것: 끔" in t
+    finally:
         e.stop()

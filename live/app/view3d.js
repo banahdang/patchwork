@@ -10,7 +10,7 @@
   // points without the drawing: also used for the downloads
   class Cloud {
     constructor() { this.clear(); }
-    clear() { this.n = 0; this.cap = 4096; this.pos = new Float32Array(3 * this.cap); this.col = new Uint8Array(4 * this.cap); this.cams = new Map(); this.prov = new Map(); this.ref = new Map(); this.dirty = true; this.version = (this.version || 0) + 1; }
+    clear() { this.n = this.alive = 0; this.cap = 4096; this.pos = new Float32Array(3 * this.cap); this.col = new Uint8Array(4 * this.cap); this.cams = new Map(); this.prov = new Map(); this.ref = new Map(); this.dirty = true; this.version = (this.version || 0) + 1; }
     decode(h, buf, n, o0 = 0, small = false) {
       const q = new Uint16Array(buf, o0, 3 * n), rgb = small ? new Uint8Array(3 * n) : new Uint8Array(buf, o0 + 6 * n, 3 * n), pos = new Float32Array(3 * n), col = new Uint8Array(4 * n);
       if (small) new Uint16Array(buf, o0 + 6 * n, n).forEach((c, i) => { const r = c >> 11, g = (c >> 5) & 63, b = c & 31; rgb[3 * i] = (r << 3) | (r >> 2); rgb[3 * i + 1] = (g << 2) | (g >> 4); rgb[3 * i + 2] = (b << 3) | (b >> 2); });
@@ -25,14 +25,14 @@
         for (const c of h.cams || []) if (!this.cams.has(c[0])) this.cams.set(c[0], c.slice(1));
       } else if (h.type === 'refined') this.ref.set(h.segment, { ...this.decode(h, body, h.n), range: h.frame_range });
       else if (h.type === 'map') {
-        if (h.reset) { this.n = 0; this.cams.clear(); }
+        if (h.reset) { this.n = this.alive = 0; this.col.fill(0); this.cams.clear(); }
         const removed = new Uint32Array(body, 0, h.n_removed), small = h.fmt === 'compact', nNew = small ? h.n_new : 0, o0 = 4 * (h.n_removed + h.n - nNew); let ids = new Uint32Array(body, 4 * h.n_removed, h.n - nNew);
         if (small) { const all = new Uint32Array(h.n); for (let i = 0; i < nNew; i++) all[i] = h.first_id + i; all.set(ids, nNew); ids = all; } // new points come first, without their numbers
         const a = this.decode(h, body, h.n, o0, small);
         let top = this.n; for (const i of ids) if (i >= top) top = i + 1;
         if (top > this.cap) { while (this.cap < top) this.cap *= 2; const p = new Float32Array(3 * this.cap), c = new Uint8Array(4 * this.cap); p.set(this.pos); c.set(this.col); this.pos = p; this.col = c; }
-        this.n = top; for (const i of removed) this.col[4 * i + 3] = 0;
-        ids.forEach((i, k) => { for (let d = 0; d < 3; d++) { this.pos[3 * i + d] = a.pos[3 * k + d]; this.col[4 * i + d] = a.col[4 * k + d]; } this.col[4 * i + 3] = 255; });
+        this.n = top; for (const i of removed) { if (this.col[4 * i + 3]) this.alive--; this.col[4 * i + 3] = 0; }
+        ids.forEach((i, k) => { for (let d = 0; d < 3; d++) { this.pos[3 * i + d] = a.pos[3 * k + d]; this.col[4 * i + d] = a.col[4 * k + d]; } if (!this.col[4 * i + 3]) this.alive++; this.col[4 * i + 3] = 255; });
         for (const c of h.cams) this.cams.set(c[0], c.slice(1));
         if (!h.more) for (const f of [...this.prov.keys()]) if (f <= h.tracking.newest_frame) this.prov.delete(f);
       }
@@ -118,11 +118,13 @@
   // messages with their time -> what the screen shows at time t
   class Player {
     constructor(view) { this.view = view; this.load([]); }
-    load(events) { this.events = events; this.i = 0; this.t = 0; this.view.cloud.clear(); this.view.center = null; this.view.goal = null; this.view.basis = null; this.view.request(); }
+    load(events) { this.events = events; this.i = 0; this.t = 0; this.mapped = false; this.view.cloud.clear(); this.view.center = null; this.view.goal = null; this.view.basis = null; this.view.request(); }
     seek(t, whole) { // whole: the finished result sets centre and size once, they do not move while scrubbing
-      if (t < this.t) { this.i = 0; this.view.cloud.clear(); }
+      if (t < this.t) { this.i = 0; this.mapped = false; this.view.cloud.clear(); }
       let changed = t < this.t; this.t = t;
-      while (this.i < this.events.length && this.events[this.i].t <= t + 1e-6) { const e = this.events[this.i++]; if (e.buf) { this.view.cloud.apply(e.buf); changed = true; } }
+      while (this.i < this.events.length && this.events[this.i].t <= t + 1e-6) { const e = this.events[this.i++]; if (!e.buf) continue; const h = this.view.cloud.apply(e.buf); changed = true;
+        if (h.type === 'map' && !this.mapped) { this.mapped = true; if (!whole) this.view.basis = this.view.center = null; } // a preview before the first map has its own directions: look again from the map's
+      }
       if (changed) { if (!whole) this.view.fit(false); this.view.request(); }
     }
     frame() { this.seek(Infinity, true); this.view.fit(true); }

@@ -23,7 +23,7 @@
   class Source {
     constructor(kind, files, o = {}) { this.kind = kind; this.files = files; this.o = { ...DEFAULTS, ...o }; this.list = []; this.total = 0; this.done = false; this.error = null; this.skipped = { size: 0, unread: 0, same: 0 }; this.how = ''; this.onstep = null; }
     get key() { return JSON.stringify(this.o); }
-    get length() { return this.done ? (this.list.length ? this.list[this.list.length - 1].ts : 0) : this.total / this.o.fps; }
+    get length() { return this.done ? (this.list.length ? this.list[this.list.length - 1].ts : 0) : this.total * (this.o.step || 1 / this.o.fps); }
     left() { return this.done ? 0 : this.list.length < 3 ? Infinity : (this.total - this.list.length) * (now() - this.t0) / this.list.length / 1000; }
     run() { // again after a stop: from the beginning; twice at the same time: the same work
       if (this.done || this.busy) return this.busy || Promise.resolve();
@@ -72,14 +72,14 @@
       }
     }
 
-    async photos() { // by name, a fixed step apart. The server takes one size per session: the most frequent one after scaling
-      const { fps, side, first_s } = this.o, files = [...this.files].sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true })).slice(0, Math.floor(first_s * fps)), p = new Painter(this.o), sizes = new Map(), of = [];
+    async photos() { // by name, a fixed step apart (o.step seconds, at most o.most photos). The server takes one size per session: the most frequent one after scaling
+      const { fps, side } = this.o, step = this.o.step || 1 / fps, files = [...this.files].sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true })).slice(0, this.o.most || Math.floor(this.o.first_s * fps)), p = new Painter(this.o), sizes = new Map(), of = [];
       const load = async (f, use) => { const url = URL.createObjectURL(f), im = new Image(); try { const w = event(im, 'load', 15000); im.src = url; await w; return await use(im); } finally { URL.revokeObjectURL(url); } };
       this.total = files.length; this.step();
       for (const f of files) { if (this.stopped) return; let k = null; try { k = await load(f, (im) => fit(im.naturalWidth, im.naturalHeight, side).join('x')); sizes.set(k, (sizes.get(k) || 0) + 1); } catch { this.skipped.unread++; } of.push(k); }
       const top = [...sizes].sort((a, b) => b[1] - a[1])[0]; if (!top) throw fail('unread', 'no picture');
       const use = files.filter((_, i) => of[i] === top[0]); this.skipped.size = files.length - this.skipped.unread - use.length; this.total = use.length; this.t0 = now();
-      for (const f of use) { if (this.stopped) return; await load(f, async (im) => { const [w, h] = p.draw(im, im.naturalWidth, im.naturalHeight); await this.add(p, w, h, this.list.length / fps); }); }
+      for (const f of use) { if (this.stopped) return; await load(f, async (im) => { const [w, h] = p.draw(im, im.naturalWidth, im.naturalHeight); await this.add(p, w, h, this.list.length * step); }); }
     }
   }
 

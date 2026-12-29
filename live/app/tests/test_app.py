@@ -60,7 +60,8 @@ def opened(url, size=PHONE, flags=(), speed=4):
 def wide(page):  # nothing sticks out to the side; every visible button is at least 44 px high
     assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0
     assert page.evaluate("[...document.querySelectorAll('button, select')].filter(b => b.offsetParent && b.getBoundingClientRect().height < 43.5).map(b => b.outerHTML)") == []
-    assert page.locator("#fake").is_visible()  # "made-up data" is always on the screen
+    assert page.locator("#fake").is_visible() and "가짜 자료" in page.inner_text("#fake")  # "made-up data" is always on the screen
+    assert "예시 건물" in page.inner_text("#mocknote") if page.locator("#mocknote").is_visible() else page.locator("#band").is_visible() or page.locator("#caplive").is_visible()
 
 
 def shot(page, name):
@@ -111,10 +112,8 @@ def test_upload_to_records(page_file, film, tmp_path):
         p.wait_for_function("document.querySelectorAll('.thumbs canvas').length === 4")
         wide(p)
         shot(p, "폰2_올리기")
-        p.click("text=정밀")
-        p.click("text=최대 속도")
-        p.click("text=균형")
-        p.click("text=실제 속도")
+        for v in ("precise", "max", "balanced", "real"):
+            p.click(f"#opts [value={v}]")
         p.click("#upgo")
         p.wait_for_selector("#steps li.now")
         p.wait_for_function("document.querySelectorAll('#layers b').length === 3 && LIVE.A.run.events.some(e => e.buf)")
@@ -163,13 +162,13 @@ def test_photos_and_wrong_files(page_file, film, tmp_path):
         p.set_input_files("#file", [str(f) for f in sorted(film.glob("p*.jpg"))])
         p.wait_for_selector("#picked .facts")
         assert "360 × 640" in p.inner_text("#picked") and re.search(r"2[789]장", p.inner_text("#picked"))
-        p.click("text=최대 속도")
+        assert "언제나 최대 속도" in p.inner_text("#opts")
         shot(p, "책상1_올리기")
         p.click("#upgo")  # the server is off: asked, then started by itself
         p.click("[data-act=on]")
         p.wait_for_selector("#server .prep")
         finished(p)
-        assert "최대 속도" in p.inner_text("#chart1") and "배" in p.inner_text("#stats")
+        assert "처리 속도" in p.inner_text("#cap1") and "장/초" in p.inner_text("#stats") and p.locator("#chart1 path").count() > 2
         (tmp_path / "a.pdf").write_bytes(b"%PDF")
         (tmp_path / "broken.mp4").write_bytes(b"not a film")
         p.click("nav [data-go=upload]")
@@ -229,6 +228,14 @@ def test_trouble(page_file):
         p.wait_for_selector("text=일부러 낸 오류")
         shot(p, "검토_오류")
         wide(p)
+        dev(p, "on")
+        p.click("#sample")
+        p.wait_for_function("LIVE.engine.job && LIVE.engine.job.t > 6")
+        p.click("#rescancel")
+        shot(p, "검토_그만두기")
+        p.click("[data-act=end]")  # stop: still the last numbers
+        finished(p)
+        assert p.evaluate("LIVE.A.run.cut") is False and "여기까지만" not in p.inner_text("#steps") and p.evaluate("LIVE.A.run.final.n_frames") < 40
         dev(p, "on")
         p.click("#sample")
         p.wait_for_function("LIVE.engine.job && LIVE.engine.job.t > 5")

@@ -132,21 +132,21 @@
     for (let s = 1; s <= Math.floor(total); s++) {
       const ct = Math.min(span, s * rate), got = Math.min(Math.floor(span * FPS) + 1, Math.floor(ct * FPS) + 1), stopped = s > wall(span), done = refined.filter((r) => r.t <= s).length, closed = Math.min(nSeg, Math.floor(ct / 8));
       out.push({ t: s, msg: { type: 'status', received: got, released: got, lost: 0, late: 0, rejected: {}, backlog: Math.round(lag), busy_ms: 0, last_call_ms: Math.round(480 * pr.load / 0.56), failed_calls: 0, tracking: conf.length && s < conf[0][1] ? 'waiting' : 'ok',
-        load: stopped ? 0 : load(ct), skipped_windows: skipped && s > span * 0.6 ? skipped : 0, behind_s: o.slow ? +Math.min(6, Math.max(0, ct - 4) * 0.28).toFixed(1) : 0, late_policy: 'wait', late_cause: o.slow && s > 8 ? 'server' : '', refined: done, segments: stopped ? nSeg : closed,
+        load: stopped ? 0 : load(ct), taken: got, skipped_windows: skipped && s > span * 0.6 ? skipped : 0, behind_s: o.slow ? +Math.min(6, Math.max(0, ct - 4) * 0.28).toFixed(1) : 0, late_policy: 'wait', late_cause: o.slow && s > 8 ? 'server' : '', refined: done, segments: stopped ? nSeg : closed,
         after: !stopped ? null : done < nSeg ? 'map' : 'accuracy', rtt_ms: Math.round(230 * (0.85 + 0.4 * hash(s, 8))) } }); // rtt: the page itself measures it (ping), here for the fake only
     }
     out.sort((a, b) => a.t - b.t);
     const ms = delays.map((d) => d.ms), t2 = nSeg ? { closed: nSeg, ready: nSeg, ready_in_stream: refined.filter((r) => r.t <= wall(span)).length, latency_median_s: median(refined.map((r) => r.t2_latency_s)), left_out: 0 } : null;
     const final = { type: 'final', session_id: `fake-${o.preset}`, n_frames: Math.floor(span * FPS) + 1, n_keyframes: N, digest: 'fake', stopped_by: 'phone', error: null, total_ms: stat(all), total_newest_frame_ms: stat(ms),
-      server_ms: Math.round((stat(ms) || { median: 0 }).median - 340), rtt_ms: 235, legs_ms: null, lane: { load: load(3), lane_load: load(3), skipped_windows: skipped, dropped_keyframes: 0, dropped_late_frames: 0, late_policy: 'wait' }, t2,
-      accuracy: o.accuracy === false ? null : { status: 'OK', trajectory: { ate_pct: +({ preview: 1.42, balanced: 0.97, precise: 0.71 }[o.preset] * (0.9 + 0.2 * hash(N, 3))).toFixed(2), are_deg: 0.6 } } };
+      server_ms: Math.round((stat(ms) || { median: 0 }).median - 340), rtt_ms: 235, legs_ms: null, input: o.kind === 'camera' ? null : { source: o.kind === 'photos' ? 'images' : 'video', pace: max ? 'max' : 'real', media_s: span, wall_s: endMap, speed_x: span / endMap }, lane: { load: load(3), lane_load: load(3), skipped_windows: skipped, dropped_keyframes: 0, dropped_late_frames: 0, late_policy: 'wait' }, t2,
+      accuracy: o.compare === false ? null : { status: 'OK', trajectory: { ate_pct: +({ preview: 1.42, balanced: 0.97, precise: 0.71 }[o.preset] * (0.9 + 0.2 * hash(N, 3))).toFixed(2), are_deg: 0.6 } } };
     out.push({ t: total, msg: final });
     return { events: out, total, span: wall(span), rate, final };
   }
 
   // ---------------------------------------------------------------- the server that is not there
   class FakeEngine {
-    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.lastTick = performance.now(); this.timer = setInterval(() => this.tick(), 60); }
+    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.modern = true; this.settings = { preset: 'preview', t2: true, accuracy: true }; this.choices = { preset: PRESETS, refine: [false, true], compare: [false, true] }; this.lastTick = performance.now(); this.timer = setInterval(() => this.tick(), 60); }
     close() { clearInterval(this.timer); this.job = null; this.subs = []; }
     on(fn) { this.subs.push(fn); }
     emit(type, data) { for (const f of this.subs) f(type, data); }
@@ -163,7 +163,8 @@
       this.phase(pre ? 'upload' : 'map'); return this.job;
     }
     phase(p) { if (this.job.phase !== p) { this.job.phase = p; this.emit('phase', { proposed: true, phase: p }); } }
-    stop() { const j = this.job; if (!j || j.stopped) return; j.stopped = true; j.sim = simulate({ ...j.o, seconds: Math.max(3, j.t) }); j.i = 0; while (j.i < j.sim.events.length && j.sim.events[j.i].t <= j.t) j.i++; }
+    longest(kind, pace, fps) { return pace === 'max' ? Math.min(600, Math.floor(1500 / fps)) : 300; }
+    stop() { const j = this.job; if (!j || j.ended) return; if (j.t < 0) return this.cancel('user'); if (j.o.kind !== 'camera' && j.t >= j.sim.span) return; j.ended = j.stopped = true; j.o.seconds = Math.max(3, j.t * j.sim.rate); j.sim = simulate(j.o); j.i = 0; while (j.i < j.sim.events.length && j.sim.events[j.i].t <= j.t) j.i++; }
     cancel(why) { if (!this.job) return; this.job = null; this.emit('cancelled', { why }); }
     fault(kind) {
       const j = this.job; if (!j) return false;
