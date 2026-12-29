@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1416">
+<link rel="icon" href="data:,">
+<title>실시간 3D 시험</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="nojs"><h1>화면이 아직 움직이지 않습니다</h1><p>이 글이 계속 보이면 파일 미리보기가 화면 동작을 막은 것입니다. 사파리나 크롬 같은 브라우저에서 여세요.</p></div>
+<div id="app" hidden>
+  <header>
+    <strong id="title">시작</strong>
+    <span id="srvchip" class="chip"></span>
+    <button id="fake" type="button" aria-haspopup="dialog">시안: 가짜 자료</button>
+  </header>
+  <nav id="nav" aria-label="화면">
+    <button data-go="home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg><span>시작</span></button>
+    <button data-go="upload"><svg viewBox="0 0 24 24"><path d="M12 16V4m-5 5l5-5 5 5M4 15v5h16v-5"/></svg><span>올리기</span></button>
+    <button data-go="capture"><svg viewBox="0 0 24 24"><path d="M4 7h4l2-3h4l2 3h4v12H4z"/><circle cx="12" cy="13" r="3.5"/></svg><span>촬영</span></button>
+    <button data-go="result"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span>결과</span><i id="livedot" hidden>진행 중</i></button>
+    <button data-go="records"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>기록</span></button>
+  </nav>
+  <main>
+    <!-- 1 -->
+    <section id="home" class="screen">
+      <div class="cols">
+        <div id="server" class="panel" aria-live="polite"></div>
+        <div>
+          <h2>무엇으로 시험할까요</h2>
+          <div class="choices">
+            <button data-go="upload" data-kind="video"><b>영상 올리기</b><span>같은 영상으로 몇 번이고 다시 시험합니다</span></button>
+            <button data-go="upload" data-kind="photos"><b>사진 묶음 올리기</b><span>이름 순서대로 이어서 처리합니다</span></button>
+            <button data-go="capture"><b>지금 촬영하기</b><span>폰으로 찍으면서 3D가 쌓이는 것을 봅니다</span></button>
+            <button id="sample"><b>예시로 바로 보기</b><span>파일 없이 결과 화면까지 가 봅니다</span></button>
+          </div>
+          <div id="recent"></div>
+        </div>
+      </div>
+    </section>
+    <!-- 2 -->
+    <section id="upload" class="screen" hidden>
+      <div class="cols">
+        <div>
+          <div class="seg" role="radiogroup" aria-label="자료 종류"><button role="radio" data-kind="video">영상 파일</button><button role="radio" data-kind="photos">사진 묶음</button></div>
+          <label id="drop"><input id="file" type="file"><b id="dropt"></b><span id="droph"></span></label>
+          <div id="picked" aria-live="polite"></div>
+        </div>
+        <form id="opts"></form>
+      </div>
+    </section>
+    <!-- 3 -->
+    <section id="capture" class="screen" hidden>
+      <div id="capintro" class="narrow">
+        <h1>폰으로 찍으면 3D가 쌓입니다</h1>
+        <ul class="rules">
+          <li class="first"><b>사람이 없는 본인 공간만 찍어 주세요</b><span id="capsend"></span></li>
+          <li><b>폰을 세로로 드세요</b><span>찍는 동안 가로로 돌리지 않습니다.</span></li>
+          <li><b>옆으로 천천히 움직이세요</b><span>한자리에서 돌기만 하면 3D가 잘 안 됩니다. 밝은 곳에서 30~40초가 좋습니다.</span></li>
+        </ul>
+        <details class="more"><summary>촬영 설정</summary>
+          <label>초당 장수<select id="c-fps"><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
+          <label>사진 긴 변<select id="c-side"><option>518</option><option selected>640</option><option>960</option></select></label>
+          <label>위치(GPS) 함께 기록<input type="checkbox" id="c-gps"></label>
+          <p class="note" id="capsetnote">시안에서는 바꿔도 결과가 달라지지 않습니다.</p>
+        </details>
+        <p id="capwarn" class="bad" role="alert"></p>
+        <button id="capgo" class="main wide">촬영 시작</button>
+      </div>
+      <div id="caplive" hidden>
+        <div id="cam"><video id="video" playsinline muted autoplay></video><canvas id="fakecam"></canvas><span class="tag" id="camtag"></span><span class="tag low" id="camnote" hidden></span></div>
+        <div id="capmap"><canvas id="capview" aria-label="쌓이는 3D 점"></canvas><span class="tag" id="maptag"></span></div>
+        <p id="capstate" class="state" role="status"></p>
+        <dl id="capstats" class="stats"></dl>
+        <button id="capstop" class="stop wide">촬영 끝내기</button>
+      </div>
+    </section>
+    <!-- 4 -->
+    <section id="result" class="screen" hidden>
+      <div id="resempty" class="empty"><h2>아직 볼 결과가 없습니다</h2><p>영상을 올리거나 촬영하면 여기에 3D와 수치가 나옵니다.</p><button data-go="home" class="main">시험 시작하기</button></div>
+      <div id="resbody" hidden>
+        <div id="stage">
+          <div id="resbar"><div><h2 id="resname"></h2><p id="resstate" class="state" role="status"></p></div><button id="rescancel">그만두기</button></div>
+          <ol id="steps"></ol>
+          <p id="mocknote" role="note" hidden></p>
+          <div id="viewbox"><canvas id="view" aria-label="3D 점. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="viewhint">첫 점을 기다리는 중입니다</p>
+            <button id="solid" aria-pressed="false">상태 색으로 보기</button>
+            <div class="zoom"><button data-z="1.25" aria-label="확대">+</button><button data-z="0.8" aria-label="축소">−</button><button data-z="home" aria-label="처음 시점으로">처음</button></div></div>
+          <div id="layers" role="group" aria-label="점 종류 보이기"></div>
+          <div id="time"><button id="play" aria-label="재생"></button><div id="strip"><svg id="stripsvg" aria-hidden="true"></svg><input id="seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="시간"></div><output id="clock"></output></div>
+        </div>
+        <div id="side">
+          <dl id="stats" class="stats"></dl>
+          <figure><figcaption id="cap1"></figcaption><div id="chart1" class="chart"></div></figure>
+          <figure><figcaption id="cap2"></figcaption><div id="chart2" class="chart"></div></figure>
+          <div id="downloads"></div>
+          <details id="numbers" class="more"><summary>수치 모두 보기</summary><div></div></details>
+        </div>
+      </div>
+    </section>
+    <!-- 5 -->
+    <section id="records" class="screen" hidden>
+      <div id="reclist"></div>
+      <div id="compare" hidden></div>
+    </section>
+  </main>
+  <div id="toast" role="status"></div>
+</div>
+<dialog id="dlg"><div id="dlgbody"></div></dialog>
+<script src="fake-engine.js"></script>
+<script src="view3d.js"></script>
+<script src="frames.js"></script>
+<script src="engine-real.js"></script>
+<script src="store.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
