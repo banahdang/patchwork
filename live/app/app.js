@@ -249,8 +249,11 @@
     A.follow = false; if (A.screen === 'capture' || A.screen === 'result') { shown = null; go('result'); } else toast('시험이 끝났습니다. 결과 화면에서 볼 수 있습니다'); if (files) getFiles(r);
   }
   const here = (r) => A.run && A.run.id === r.id && !A.run.live; // the same run, perhaps opened again from the records
+  // closed before the files are here, the record would have none: said on every screen, and the browser asks where it can (not on an iPhone)
+  const ask = (e) => { e.preventDefault(); e.returnValue = ''; };
+  function saving(p) { const el = $('saving'), on = p != null; if (on === el.hidden) (on ? addEventListener : removeEventListener)('beforeunload', ask); el.hidden = !on; if (on) el.textContent = `결과 파일을 이 기기에 저장하는 중입니다 (${Math.round(100 * p)}%). 끝날 때까지 이 창을 닫지 마세요`; }
   async function getFiles(r) { // the server keeps its result files for some minutes only: fetched at once, kept on this device
-    const show = (b) => { r.bundle = b; if (here(r)) { A.run.bundle = b; if (A.screen === 'result') drawDownloads(); } }, until = r.bundle.until; show({ state: 'getting', p: 0, until }); r.model = undefined;
+    const show = (b) => { r.bundle = b; saving(b.state === 'getting' ? b.p : null); if (here(r)) { A.run.bundle = b; if (A.screen === 'result') drawDownloads(); } }, until = r.bundle.until; show({ state: 'getting', p: 0, until }); r.model = undefined;
     try { const res = r.final.result, names = new Set(res.files.map((f) => f.name)), twice = new Set(['map_shown.ply', 'model.stl', ...(names.has('model_obj.zip') && window.DecompressionStream ? TRIO('model') : [])]), files = await engine.take({ ...res, files: res.files.filter((f) => !twice.has(f.name)) }, /* what this page makes itself or finds in the ZIP is not sent twice */ (p) => show({ state: 'getting', p, until })); const kept = (await Store.all()).some((x) => x.id === r.id) && await Store.putFiles(r.id, files); show({ state: 'have', files, kept }); } catch (e) { show({ state: 'failed', why: e.message, gone: !!e.gone || !r.final.result.id, until }); }
   }
   const record = (r) => ({ id: r.id, at: r.at, name: r.name, kind: r.kind, opts: r.opts, events: r.events.map((e) => (e.msg ? { t: e.t, msg: e.msg } : { t: e.t, buf: e.buf, ...(e.s == null ? {} : { s: e.s }) })), final: r.final, cost: r.cost, why: r.why, cut: r.cut, memo: r.memo || '', shortened: r.shortened, fake: !r.real, ...(r.real ? { real: true, server: r.server, taken: r.taken, slips: r.slips, wait: r.wait, page: r.page, how: r.how, short: r.short, note: r.note } : {}) });

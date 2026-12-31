@@ -236,6 +236,9 @@ def test_film_to_record(world, tmp_path):
             until(p, "!LIVE.A.run.live", 90)
             second = sorted((tmp_path / "out" / "zz-misc").iterdir())[1] / "rgb"
             assert first == {f.name: f.read_bytes() for f in second.iterdir()} and len(first) == 24
+            until(p, "LIVE.A.run.bundle.state === 'getting' ? !document.getElementById('saving').hidden : true", 10)
+            until(p, "LIVE.A.run.bundle.state === 'have'", 30)  # with a model in it this takes a moment; closed before that, the record has no files
+            assert p.is_hidden("#saving")
             p.click("nav [data-go=records]")
             until(p, "document.querySelectorAll('.rec').length === 2")
             tidy(p)
@@ -552,7 +555,7 @@ def test_fast_and_options(world, tmp_path):
             until(p, "LIVE.A.run.bundle.state === 'have'", 10)
             r = p.evaluate("({f: LIVE.A.run.final, w: LIVE.A.run.server, page: LIVE.A.run.page})")
             f = r["f"]
-            assert f["options"] == {"preset": "balanced", "refine": True, "compare": False, "result": True} and r["w"]["window"] == 15 and f["accuracy"] is None
+            assert f["options"] == {"preset": "balanced", "refine": True, "compare": False, "result": True, "mesh": "print", "mesh_mm": 100.0} and r["w"]["window"] == 15 and f["accuracy"] is None
             assert f["n_frames"] == r["page"]["sent"] == 24 and r["page"]["dropped"] == 0
             assert f["input"]["source"] == "video" and f["input"]["pace"] == "max" and abs(f["input"]["media_s"] - 11.5) < 0.1 and f["total_newest_frame_ms"] is None
             assert r["page"]["shown_ms"] is None and r["page"]["first_ms"] is None
