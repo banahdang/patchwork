@@ -5,6 +5,7 @@
   'use strict';
   const MAX_OFFLINE = 12, MAX_WAY_S = 1.5, MAX_BUFFERED = 1500000; // as in the phone page
   const IDLE_MS = 120000, POLL_S = 10; // nobody touches the page for two minutes: stop asking, or an open tab would keep a sleeping kind of server awake (and paid for)
+  const LATE_MS = 40; // a picture this much later than its moment in the film: the film waits for it, and that wait is kept apart from the delay
   const PHOTO_STEP_S = 2.5; // 0.2: photos this far apart in the film's time are all used
   const now = () => performance.now(), sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), enc = new TextEncoder(), { Source, grab, DEFAULTS } = window.LiveFrames;
   const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
@@ -102,8 +103,8 @@
 
   class Job {
     constructor(engine, o) {
-      Object.assign(this, { e: engine, o, cap: { ...DEFAULTS, ...o.capture }, ws: null, resume: null, seq: 0, sent: 0, dropped: 0, unacked: new Map(), taken: [], shown: [], first: [], rtt: [], tries: 0, offAt: null, t0: null, phase: '', stopped: false, over: false, welcome: null, encoding: false, gps: null, bytes: 0, rejected: {}, backlog: 0, done: 0, max: o.kind !== 'camera' && o.pace === 'max', v: engine.server.v ? (engine.modern ? '0.2' : '0.1') : '0.2' });
-      if (o.kind !== 'camera') this.src = o.source || new Source(o.kind, o.files, engine.plan(o.kind, o.pace, { fps: this.cap.fps, side: this.cap.side, quality: this.cap.quality }));
+      Object.assign(this, { e: engine, o, cap: { ...DEFAULTS, ...o.capture }, ws: null, resume: null, seq: 0, sent: 0, dropped: 0, unacked: new Map(), taken: [], shown: [], first: [], rtt: [], tries: 0, offAt: null, t0: null, phase: '', stopped: false, over: false, welcome: null, encoding: false, gps: null, bytes: 0, rejected: {}, backlog: 0, done: 0, slip: 0, slips: [], stalls: 0, queued: 0, tBegin: now(), tMap: null, max: o.kind !== 'camera' && o.pace === 'max', v: engine.server.v ? (engine.modern ? '0.2' : '0.1') : '0.2' });
+      this.reused = !!(o.source && o.source.done); if (o.kind !== 'camera') this.src = o.source || new Source(o.kind, o.files, engine.plan(o.kind, o.pace, { fps: this.cap.fps, side: this.cap.side, quality: this.cap.quality }));
     }
     get modern() { return this.v !== '0.1'; }
     get t() { return this.t0 == null ? 0 : (now() - this.t0) / 1000; }
@@ -121,7 +122,7 @@
       this.src.run();
       // start sending as soon as the rest of the pictures will surely be ready in time: the film then runs at its real speed
       // as fast as possible: all pictures first, or the speed of this browser would be taken for the speed of the server
-      while (!this.over && !this.src.error && !(this.src.done || (!this.max && this.src.list.length >= Math.min(this.src.total, 3 * this.cap.fps) && this.src.left() < 0.6 * this.src.length))) await sleep(40);
+      while (!this.over && !this.src.error && !(this.src.done || (!this.max && this.src.list.length >= Math.min(this.src.total, 3 * this.cap.fps) && this.src.left() < 0.7 * this.src.length))) await sleep(40); // the rest is made while the first ones are on their way
       if (this.over) return; if (this.src.error) return this.fail(this.src.error);
       this.setPhase('connect'); this.connect();
     }
@@ -141,7 +142,7 @@
         if (refused && refused.code === 'bad_hello' && this.modern && !this.welcome && this.e.server.v == null) { this.v = this.e.server.v = '0.1'; if (this.max) { this.max = false; if (this.o.kind === 'photos') this.src.list.forEach((f, i) => { f.ts = i / this.cap.fps; }); } return this.connect(); } // an old server at another address: speak its language
         if (refused && refused.code === 'token') this.e.server.badKey = true;
         if (refused && refused.retry_s == null) return this.leave('refused', refused.code === 'bad_options' ? this.unoffered(refused) : refused.message);
-        if (refused) { this.offAt = null; this.e.emit('conn', { state: 'waiting', code: refused.code, message: now() - (this.e.freed || -1e9) < 20000 && refused.code !== 'loading' ? '방금 그만둔 시험을 서버가 정리하는 중입니다' : refused.message }); this.again = setTimeout(() => this.connect(), (now() - (this.e.freed || -1e9) < 20000 ? Math.min(1, refused.retry_s) : refused.retry_s) * 1000); return; } // loading, busy, preparing
+        if (refused) { this.offAt = null; if (this.tQueue == null) this.tQueue = now(); this.e.emit('conn', { state: 'waiting', code: refused.code, message: now() - (this.e.freed || -1e9) < 20000 && refused.code !== 'loading' ? '방금 그만둔 시험을 서버가 정리하는 중입니다' : refused.message }); this.again = setTimeout(() => this.connect(), (now() - (this.e.freed || -1e9) < 20000 ? Math.min(1, refused.retry_s) : refused.retry_s) * 1000); return; } // loading, busy, preparing
         if (this.offAt == null) this.offAt = now(); this.tries++;
         if (now() - this.offAt > (this.resume ? 40000 : 12000)) return this.offline(); // the server keeps a session for 30 s
         this.e.emit('conn', { state: this.resume ? 'lost' : 'connecting' }); this.again = setTimeout(() => this.connect(), Math.min(3000, 300 * this.tries));
@@ -149,7 +150,7 @@
     }
     async offline() { const h = await this.e.health(); if (this.over) return; this.leave('gone', h ? '서버는 켜져 있지만 실시간 연결이 되지 않습니다. 와이파이와 이동통신을 바꿔 보세요' : '서버에 닿지 않습니다. 서버가 꺼졌거나 주소가 바뀌었을 수 있습니다'); }
     unoffered(m) { // bad_options: the server's words are English
-      const N = { preset: '계산 방식', refine: '다듬기', compare: '한꺼번에 계산과 비교', 'capture.pace': '처리 속도', 'capture.source': '자료 종류' }, V = { preview: '빠른 미리보기', balanced: '균형', precise: '정밀', real: '실제 속도', max: '최대 속도', false: '끔', true: '켬' };
+      const N = { preset: '계산 방식', refine: '다듬기', compare: '한꺼번에 계산과 비교', mesh: '3D 모델 만들기', 'capture.pace': '처리 속도', 'capture.source': '자료 종류' }, V = { preview: '빠른 미리보기', balanced: '균형', precise: '정밀', real: '실제 속도', max: '최대 속도', off: '만들지 않음', surface: '보이는 겉면만', print: '프린트용', false: '끔', true: '켬' };
       this.e.server.info = null; return `이 서버에서는 고른 ${N[m.field] || '설정'}을(를) 쓸 수 없습니다${(m.allowed || []).length ? ` (쓸 수 있는 것: ${m.allowed.map((v) => V[v] || v).join(', ')})` : ''}. 설정을 바꿔 다시 시작하세요`;
     }
     hello() {
@@ -162,7 +163,7 @@
     onText(m, t) {
       if (m.type === 'pong') { this.rtt.push([t - m.t0 - (m.t2 - m.t1), (m.t1 - m.t0 + (m.t2 - t)) / 2]); this.text({ type: 'clock', samples: [[m.t0, m.t1, m.t2, t]] }); }
       else if (m.type === 'welcome') {
-        this.resume = m.resume; this.tries = 0; this.offAt = null; this.welcome = this.welcome || { session_id: m.session_id, method: m.method, preset: m.preset, window: m.window, stride: m.stride, max_session_s: m.max_session_s, stand_in: /^SYN-/.test(m.method || ''), v: m.v || '0.1', settings: m.settings || null, options: m.options || null, source: m.source || null, pace: m.pace || 'real' }; Object.assign(this.e.server, { standIn: this.welcome.stand_in, v: this.welcome.v }); if (m.max_ahead) this.ahead = m.max_ahead;
+        this.resume = m.resume; this.tries = 0; if (this.tQueue != null) { this.queued += now() - this.tQueue; this.tQueue = null; } this.offAt = null; this.welcome = this.welcome || { session_id: m.session_id, method: m.method, preset: m.preset, window: m.window, stride: m.stride, max_session_s: m.max_session_s, stand_in: /^SYN-/.test(m.method || ''), v: m.v || '0.1', settings: m.settings || null, options: m.options || null, source: m.source || null, pace: m.pace || 'real' }; Object.assign(this.e.server, { standIn: this.welcome.stand_in, v: this.welcome.v }); if (m.max_ahead) this.ahead = m.max_ahead;
         if (!m.resumed && this.o.tap != null) this.text({ type: 'start', t_tap: this.o.tap, t_camera: this.o.cam, t_welcome: t });
         for (let i = 0; i < 8; i++) setTimeout(() => this.ping(), 40 * i);
         for (const [, b] of [...this.unacked].sort((a, b) => a[0] - b[0])) this.ws.send(b.msg);
@@ -170,14 +171,14 @@
         if (this.stopped) this.text({ type: 'stop', last_seq: this.seq - 1 }); else if (!this.running) { this.running = true; this.setPhase('map'); if (this.src) this.play(); else this.film(); }
       } else if (m.type === 'ack') { this.unacked.delete(m.seq); if (m.backlog != null) this.backlog = m.backlog; if (m.result !== 'ok' && m.result !== 'duplicate') this.rejected[m.result] = (this.rejected[m.result] || 0) + 1; }
       else if (m.type === 'status') { if (m.backlog != null) this.backlog = m.backlog; if (m.taken != null) this.done = m.taken; if (this.max) this.e.emit('progress', { phase: 'map', done: this.done / this.total, n: this.done, of: this.total });
-        if (this.stopped) this.setPhase(this.max && !this.why && m.after === 'map' && m.backlog > 0 ? 'map' : m.after === 'accuracy' ? 'accuracy' : m.after === 'save' ? 'save' : 'refine'); m.page = this.page(); this.send({ t: this.t, msg: m }); }
+        if (this.stopped) this.setPhase(this.max && !this.why && m.after === 'map' && m.backlog > 0 ? 'map' : m.after === 'accuracy' ? 'accuracy' : m.after === 'mesh' ? 'mesh' : m.after === 'save' ? 'save' : 'refine'); m.page = this.page(); this.send({ t: this.t, msg: m }); }
       else if (m.type === 'final') { m.page = this.page(); this.setPhase('done'); this.send({ t: this.t, msg: m }); this.end(); }
     }
     page() { return { sent: this.sent, dropped: this.dropped, bytes: this.bytes, rejected: this.rejected, rtt_ms: this.rtt.length ? Math.min(...this.rtt.slice(-5).map((r) => r[0])) : null, rtt_median_ms: median(this.rtt.map((r) => r[0])), shown_ms: median(this.shown), first_ms: median(this.first) }; }
     send(e) { this.e.emit('message', e); }
     on3d(buf, tRecv) {
       const h = window.Live3D.unpack(buf)[0], ev = { t: (tRecv - (this.t0 || tRecv)) / 1000, buf, head: h, ...(this.max ? { film: this.done } : {}) }; this.send(ev); // the page queues its drawing here, so it runs before the frame below
-      if (h.type !== 'map' && h.type !== 'preview') return;
+      if (h.type === 'map') this.tMap = tRecv; if (h.type !== 'map' && h.type !== 'preview') return;
       requestAnimationFrame(() => { if (this.over || !this.e.isDrawn(ev)) return; requestAnimationFrame(() => { // stamped one frame after drawing, and only when it really was on the screen
         const t = now(), f = h.type === 'map' ? h.tracking.newest_frame : h.frames.length ? h.frames[h.frames.length - 1][0] : null, c = f == null ? null : this.taken[f]; if (!this.max) ev.s = this.t;
         this.text(h.type === 'map' ? { type: 'shown', map_id: h.map_id, t_recv: tRecv, t_shown: t } : { type: 'preview_shown', preview_id: h.preview_id, t_recv: tRecv, t_shown: t });
@@ -188,12 +189,12 @@
 
     // ---------------------------------------------------------------- pictures up
     room() { return !this.encoding && this.unacked.size < (this.ws && this.ws.readyState === 1 ? Math.max(3, Math.ceil(MAX_WAY_S * this.cap.fps)) : MAX_OFFLINE) && (!this.ws || this.ws.bufferedAmount < MAX_BUFFERED); }
-    async put(blob, w, h, tCapture, src, tMedia) {
+    async put(blob, w, h, tCapture, src, tMedia, slip = 0) {
       this.encoding = true;
       try {
         const a = new Uint8Array(await (await blob).arrayBuffer()); if (this.stopped || this.over) return; const seq = this.seq++, head = { type: 'frame', seq, t_capture: tCapture, t_capture_src: src, t_send: now(), w, h, dropped: this.dropped, ...(tMedia == null || !this.modern ? {} : { t_media: tMedia }) };
         if (this.t0 == null) this.t0 = tCapture; if (this.gps) { head.gps = this.gps; this.gps = null; }
-        const msg = pack(head, a); this.unacked.set(seq, { msg, t: tCapture }); this.taken[seq] = tCapture; this.sent++; this.bytes += a.length; this.source = src; if (this.ws && this.ws.readyState === 1 && this.resume) this.ws.send(msg); // else: after the reconnect
+        const msg = pack(head, a); this.unacked.set(seq, { msg, t: tCapture }); this.taken[seq] = tCapture; this.slips[seq] = slip; this.sent++; this.bytes += a.length; this.source = src; if (this.ws && this.ws.readyState === 1 && this.resume) this.ws.send(msg); // else: after the reconnect
       } catch { this.dropped++; } finally { this.encoding = false; }
     }
     film() { this.offGrab = grab(this.o.video, this.cap, { active: () => !this.stopped && !document.hidden, room: () => this.room(), skip: () => { this.dropped++; }, send: (b, w, h, t, s) => this.put(b, w, h, t, s) }); }
@@ -204,15 +205,18 @@
     }
     async play() { // the film at its real speed: a picture goes out at the moment it would have been taken
       if (this.max) return this.rush();
-      const start = now() + 200, max = (this.welcome.max_session_s || 1e9) - 2; let i = 0; this.t0 = start + (this.src.list[0] ? this.src.list[0].ts * 1000 : 0);
+      const first = this.src.list[0] ? this.src.list[0].ts * 1000 : 0, start = now() + 200, max = (this.welcome.max_session_s || 1e9) - 2; let i = 0, due = start + first; this.t0 = due; // slip: how long the film has stood still so far, because the next picture was not ready
       while (!this.stopped && !this.over) {
-        const f = this.src.list[i]; if (!f) { if (this.src.done) break; if (this.src.error) { this.srcError = this.src.error; break; } await sleep(20); continue; }
-        const due = start + f.ts * 1000; if (f.ts > max) { this.short = true; break; } if (now() < due) { await sleep(Math.min(50, due - now())); continue; }
-        if (this.room()) await this.put(f.blob, f.w, f.h, due, this.modern ? 'replay' : 'synthetic', Math.round(f.ts * 1e6) / 1e3); else this.dropped++; i++; this.at = i;
+        const f = this.src.list[i]; if (!f) { if (this.src.done) break; if (this.src.error) { this.srcError = this.src.error; break; } this.starved = now() > due + 1000 / this.cap.fps + LATE_MS; await sleep(20); continue; }
+        due = start + this.slip + f.ts * 1000; const late = this.src.at[i] - due; if (late > LATE_MS) { this.slip += late; this.stalls++; due += late; } this.starved = false;
+        if (f.ts + this.slip / 1000 > max) { this.short = true; break; } if (now() < due) { await sleep(Math.min(50, due - now())); continue; }
+        if (this.room()) await this.put(f.blob, f.w, f.h, due, this.modern ? 'replay' : 'synthetic', Math.round(f.ts * 1e6) / 1e3, this.slip); else this.dropped++; i++; this.at = i;
         this.e.emit('progress', { phase: 'map', done: i / this.src.total, n: i, of: this.src.total });
       }
       this.stop();
     }
+    // what the person waited for, in seconds: from the start button to the last 3D of the stream. Waiting for somebody else's run is not counted. extract: until the pictures were ready
+    get waited() { const s = this.src, q = this.queued / 1000, extract = !s || this.reused ? 0 : s.took != null ? s.took : (now() - this.tBegin) / 1000; return { total_s: ((this.tMap || now()) - this.tBegin) / 1000 - q, extract_s: extract, queue_s: q, reused: this.reused, slip_s: this.slip / 1000, stalls: this.stalls }; }
     late() { const u = this.unacked.values().next().value; return u ? now() - u.t : 0; }
     slow() { this.linkLate = !this.max && this.phase === 'map' && this.late() > 2500; }
     stop(why) {

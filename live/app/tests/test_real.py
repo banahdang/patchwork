@@ -272,14 +272,13 @@ def decode(jpeg):
     return sum(1 << b for b in range(10) if a[64 * b + 16: 64 * b + 48].mean() > 128)
 
 
-@pytest.mark.parametrize("name, how", [("code.mp4", "seek"), ("code.webm", "seek"), ("turned.mp4", "seek"), ("code.mp4", "play")])
+@pytest.mark.parametrize("name, how", [("code.mp4", "codec"), ("turned.mp4", "codec"), ("code.mp4", "seek"), ("code.webm", "seek"), ("turned.mp4", "seek"), ("code.mp4", "play"), ("code.webm", "play")])
 def test_pictures_are_the_right_ones(world, name, how):
     """Each picture is the one of the time it is said to be from, also with B-frames, a rotation note, or when seeking is given up."""
     with page_at((APP / "index.html").as_uri(), quiet=False) as p:
         p.evaluate("(() => { const i = document.createElement('input'); i.type = 'file'; i.id = 'probe'; document.body.append(i); })()")
         p.set_input_files("#probe", str(world["films"] / name))
-        r = p.evaluate("""async (how) => { const s = new LiveFrames.Source('video', [...document.getElementById('probe').files]);
-            if (how === 'play') s.bySeeking = async () => { throw Object.assign(new Error('test'), { code: 'time' }); };
+        r = p.evaluate("""async (how) => { const s = new LiveFrames.Source('video', [...document.getElementById('probe').files], { ways: [how] });
             await s.run(); if (s.error) throw s.error; const out = [];
             for (const f of s.list) { const a = new Uint8Array(await f.blob.arrayBuffer()); let t = ''; for (const x of a) t += String.fromCharCode(x); out.push([f.ts, f.w, f.h, btoa(t)]); }
             return { how: s.how, took: s.took, list: out }; }""", how)
@@ -289,7 +288,7 @@ def test_pictures_are_the_right_ones(world, name, how):
     off = [k - ts * 30 for ts, k in got]
     print("EXTRACT", name, r["how"], len(got), f"{r['took']:.2f} s", "picture - time:", min(off), max(off))
     assert r["how"] == how and max(abs(v) for v in off) <= 1.01, got
-    if how == "seek":
+    if how != "play":
         assert [k for _, k in got] == [15 * i for i in range(20)]
     else:
         assert 18 <= len(got) <= 20

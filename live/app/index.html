@@ -88,6 +88,7 @@
           <ol id="steps"></ol>
           <p id="mocknote" role="note" hidden></p>
           <div id="viewbox"><canvas id="view" aria-label="3D 점. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="viewhint">첫 점을 기다리는 중입니다</p>
+            <div id="modelbar" role="group" aria-label="무엇을 볼까요" hidden></div>
             <button id="solid" aria-pressed="false">상태 색으로 보기</button>
             <div class="zoom"><button data-z="1.25" aria-label="확대">+</button><button data-z="0.8" aria-label="축소">−</button><button data-z="home" aria-label="처음 시점으로">처음</button></div></div>
           <div id="layers" role="group" aria-label="점 종류 보이기"></div>
@@ -95,6 +96,7 @@
         </div>
         <div id="side">
           <dl id="stats" class="stats"></dl>
+          <p id="waitnote" class="warnbox" hidden></p>
           <figure><figcaption id="cap1"></figcaption><div id="chart1" class="chart"></div></figure>
           <figure><figcaption id="cap2"></figcaption><div id="chart2" class="chart"></div></figure>
           <div id="downloads"></div>
@@ -116,6 +118,7 @@
 <script src="frames.js"></script>
 <script src="engine-real.js"></script>
 <script src="store.js"></script>
+<script src="mesh.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

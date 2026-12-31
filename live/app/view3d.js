@@ -48,7 +48,7 @@
       this.gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false });
       if (!this.gl) canvas.insertAdjacentHTML('afterend', '<p class="nogl">이 브라우저에서는 3D를 그릴 수 없습니다. 수치는 그대로 볼 수 있습니다.</p>'); else this.init();
       canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
-      canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this.init(); this.cloud.dirty = true; this.request(); });
+      canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this.pm = null; this.init(); this.cloud.dirty = true; this.request(); });
       if (window.ResizeObserver) new ResizeObserver(() => this.request()).observe(canvas);
       if (!opt.fixed) this.gestures();
     }
@@ -59,6 +59,21 @@
       gl.bindAttribLocation(p, 0, 'a'); gl.bindAttribLocation(p, 1, 'c'); gl.linkProgram(p); this.p = p;
       this.u = Object.fromEntries(['m', 's', 'w', 't', 'round', 'big'].map((k) => [k, gl.getUniformLocation(p, k)]));
       this.b = Object.fromEntries(['map', 'prov', 'ref', 'path'].map((k) => [k, { p: gl.createBuffer(), c: gl.createBuffer(), n: 0 }]));
+    }
+    // the 3D model: triangles with a texture or colours, looked at instead of the points while show.mesh is on. m: LiveMesh.readObj, up: 'y' | 'z'
+    setMesh(m, img, up = 'y') { this.mesh = m && { m, img, up, dirty: true, center: m.lo.map((v, d) => (v + m.hi[d]) / 2), radius: Math.hypot(...m.lo.map((v, d) => m.hi[d] - v)) / 2 * 0.95 }; if (!m) this.show.mesh = false; this.request(); }
+    drawMesh() {
+      const gl = this.gl, M = this.mesh, m = M.m; if (!this.pm) {
+        const p = gl.createProgram(), sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); gl.attachShader(p, o); };
+        sh(gl.VERTEX_SHADER, 'attribute vec3 a; attribute vec3 n; attribute vec2 u; attribute vec4 c; uniform mat4 m; varying vec3 vn; varying vec2 vu; varying vec4 vc; void main(){ gl_Position = m*vec4(a,1.0); vn = n; vu = u; vc = c; }');
+        sh(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec3 vn; varying vec2 vu; varying vec4 vc; uniform sampler2D t; uniform float k; uniform vec3 e; void main(){ vec3 q = k > 1.5 ? texture2D(t, vu).rgb : k > 0.5 ? vc.rgb : vec3(0.78,0.82,0.81); float l = abs(dot(normalize(vn), e)); gl_FragColor = vec4(q*(k > 1.5 ? 0.72 + 0.28*l : 0.35 + 0.65*l), 1.0); }');
+        ['a', 'n', 'u', 'c'].forEach((k, i) => gl.bindAttribLocation(p, i, k)); gl.linkProgram(p); this.pm = p; this.um = Object.fromEntries(['m', 't', 'k', 'e'].map((k) => [k, gl.getUniformLocation(p, k)])); this.bm = [0, 1, 2, 3].map(() => gl.createBuffer()); this.tx = gl.createTexture(); M.dirty = true;
+      }
+      const parts = [[m.pos, 3, gl.FLOAT], [m.nor, 3, gl.FLOAT], [m.uv, 2, gl.FLOAT], [m.col, 4, gl.UNSIGNED_BYTE]];
+      if (M.dirty) { M.dirty = false; parts.forEach(([d], i) => { gl.bindBuffer(gl.ARRAY_BUFFER, this.bm[i]); if (d) gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW); }); if (M.img) { const most = gl.getParameter(gl.MAX_TEXTURE_SIZE), s = Math.min(1, most / Math.max(M.img.width, M.img.height)); let im = M.img; if (s < 1) { im = document.createElement('canvas'); im.width = M.img.width * s; im.height = M.img.height * s; im.getContext('2d').drawImage(M.img, 0, 0, im.width, im.height); } gl.bindTexture(gl.TEXTURE_2D, this.tx); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im); for (const [a, b] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, a, b); } }
+      const keep = [this.center, this.radius, this.basis]; Object.assign(this, { center: M.center, radius: M.radius, basis: M.up === 'z' ? [[1, 0, 0], [0, 0, 1], [0, -1, 0]] : [[1, 0, 0], [0, 1, 0], [0, 0, 1]] }); const mat = this.matrix(), [r, u, b] = this.basis, L = [0.35, 0.55, 0.76]; [this.center, this.radius, this.basis] = keep;
+      gl.useProgram(this.pm); gl.uniformMatrix4fv(this.um.m, false, mat); gl.uniform1f(this.um.k, M.img && m.textured ? 2 : m.col ? 1 : 0); gl.uniform3f(this.um.e, ...[0, 1, 2].map((d) => L[0] * r[d] + L[1] * u[d] + L[2] * b[d])); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tx); gl.uniform1i(this.um.t, 0);
+      parts.forEach(([d, n, t], i) => { if (d) { gl.enableVertexAttribArray(i); gl.bindBuffer(gl.ARRAY_BUFFER, this.bm[i]); gl.vertexAttribPointer(i, n, t, t !== gl.FLOAT, 0, 0); } else gl.disableVertexAttribArray(i); }); gl.drawArrays(gl.TRIANGLES, 0, m.n); gl.disableVertexAttribArray(2); gl.disableVertexAttribArray(3);
     }
     // centre and size of what is there; up = mean camera up (the map world is arbitrary), front = the middle camera
     fit(now) {
@@ -88,6 +103,7 @@
       if (this.goal && this.center) { const G = this.goal, k = 0.12, off = Math.hypot(...G.c.map((v, i) => v - this.center[i])) + Math.abs(G.R - this.radius); if (off > 0.004 * G.R) { this.center = this.center.map((v, i) => v + (G.c[i] - v) * k); this.radius += (G.R - this.radius) * k; this.request(); } }
       if (this.c.width !== w || this.c.height !== h) { this.c.width = w; this.c.height = h; }
       gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
+      if (this.show.mesh && this.mesh) return this.drawMesh();
       if (!this.center && !this.eye) return;
       if (L.dirty) {
         const put = (b, pos, col, n) => { b.n = n; gl.bindBuffer(gl.ARRAY_BUFFER, b.p); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW); gl.bindBuffer(gl.ARRAY_BUFFER, b.c); gl.bufferData(gl.ARRAY_BUFFER, col, gl.DYNAMIC_DRAW); };
