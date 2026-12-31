@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import hmac
 import json
+import os
 import secrets
 import shutil
 import ssl
@@ -28,7 +29,7 @@ from typing import Optional
 
 import numpy as np
 
-from live import accuracy, options
+from live import accuracy, mesh, options
 from live.breakdown import compute_parts
 from live.controls import PRESETS, Settings, from_preset
 from live.evaluate import keyframe_report, load_report
@@ -118,6 +119,11 @@ class ServerConfig:
     keep_results: int = 2
     max_ahead: int = 30  # advice for clients that send faster than real time: hold on while ``backlog`` is above this
     app_dir: Path = APP  # the front end, served at /app/ if it is there
+    # L-011
+    mesh: bool = True  # sessions may ask for a mesh (options.mesh)
+    mesh_timeout_s: float = 60.0  # after that it is given up; the photos stay that much longer at most
+    max_mesh_bytes: int = 40 * 2 ** 20  # besides ``max_result_bytes``
+    uploads: str = "none"  # what leaves this machine after a session (live.net.serve): none | metrics | maps (numbers and the point map). Never photos, never a mesh
 
 
 def code_version() -> str:
@@ -190,6 +196,7 @@ class LiveSession:
         """``chosen``: from ``LiveServer.choose``."""
         cfg = server.cfg
         self.settings, self.options = chosen["settings"], chosen["options"]
+        self.mesh_kind = self.options.get("mesh", "off")  # only in ``options`` when asked for: a 0.2 client sees what it saw before
         self.server, self.cfg, self.loop = server, cfg, asyncio.get_running_loop()
         self.token = secrets.token_urlsafe(16)
         self.rec = SessionRecorder(cfg.out, hello, **cfg.recorder)
@@ -199,7 +206,11 @@ class LiveSession:
         self.source, self.pace = cap.get("source") or "camera", cap.get("pace") or "real"
         self.src = NetworkSource(self.rec, self.clock, cfg.reorder_wait_s, need_pose=self.rec.webxr, t_hello=server_ms(), pace=None if self.source == "camera" else self.pace)
         c, w = server.caller, self.settings.window  # the preset may ask for more points per call than the server's own
-        c.frame_points_max, c.input_long_side, c.frame_grid_max = w.frame_points_max, w.input_long_side, GRID_POINTS_PER_FRAME if self.settings.map.align == "points" else 0
+        c.frame_points_max, c.input_long_side, c.frame_grid_max = w.frame_points_max, w.input_long_side, self._grid()
+        if self.mesh_kind != "off":
+            c.frame_grid_max = max(c.frame_grid_max, mesh.GRID_PER_FRAME)
+        self.mesh_files: dict = {}  # name -> bytes, for the result files
+        self.mesh: Optional[dict] = None  # what became of it, for the final message
         self.first_recv: Optional[float] = None
         self.kept_refined: list = []  # [(segment, points, colours)] for the result files
         self.enc = P.DeltaEncoder(cfg.max_points, cfg.send_format)
@@ -243,6 +254,9 @@ class LiveSession:
         self.pipeline_done = asyncio.Event()
         self.thread.start()
 
+    def _grid(self) -> int:
+        return GRID_POINTS_PER_FRAME if self.settings.map.align == "points" else 0
+
     # ------------------------------------------------------------------ pipeline thread
     def _pipeline(self) -> None:
         c = self.server.caller
@@ -253,6 +267,8 @@ class LiveSession:
                 kw = {"keep_points": True, "scheduler": self._t2}
             if self.settings.window.preview:
                 kw["on_preview"] = self._on_preview
+            if self.mesh_kind != "off":
+                kw["keep_depth"] = True
             self.state = run_observed(self.src, self.settings, c, self._on_update, **kw)
         except BaseException as exc:  # noqa: BLE001 - the recording must still be saved
             self.error = f"{type(exc).__name__}: {exc}"
@@ -565,7 +581,14 @@ class LiveSession:
                 extra = await self._accuracy()
             except Exception as exc:  # noqa: BLE001 - the session must end and its photos go
                 traceback.print_exc()
-                self.accuracy = {"schema": accuracy.SCHEMA, "status": "FAILED", "why": type(exc).__name__}
+                self.accuracy = {"schema": accuracy.SCHEMA, "status": "FAILED", "reference_stable": None, "why": type(exc).__name__}
+        if self.mesh_kind != "off" and not self.cancelled:
+            self.after = "mesh"
+            try:
+                await self._mesh()
+            except Exception as exc:  # noqa: BLE001 - the same
+                traceback.print_exc()
+                self.mesh = {"mode": self.mesh_kind, "status": "FAILED", "why": type(exc).__name__}
         self.after = "save"
         await self.loop.run_in_executor(None, self.server.clean_work)  # nothing below reads it
         try:
@@ -580,7 +603,7 @@ class LiveSession:
                                 "lane": result.get("lane"), "accel": result.get("accel"), "first_points": lat.get("first_points"), "t2": (result.get("t2_segments") or {}).get("summary"),
                                 "t2_t1_delay_ms": ((result.get("t2_segments") or {}).get("t1_delay_ms") or {}).get("windows"), "accuracy": self.accuracy,
                                 **({"first_seen_ms": lat["first_seen_ms"]} if lat.get("first_seen_ms") else {}),
-                                "server_ms": lat.get("server_newest_frame_ms"), "options": self.options, "input": result.get("input"), "keyframes": result.get("keyframes")})
+                                "server_ms": lat.get("server_newest_frame_ms"), "options": self.options, "input": result.get("input"), "keyframes": result.get("keyframes"), **({"mesh": self.mesh} if self.mesh else {})})
         if self.options["result"] and not self.cancelled:
             head["result"] = await self.loop.run_in_executor(None, self._result_files, head)
         final = P.dumps(head)
@@ -604,12 +627,13 @@ class LiveSession:
         try:
             s = self.settings
             numbers = {**{k: v for k, v in final.items() if k != "type"}, "engine": {"v": PROTOCOL_VERSION, "commit": self.server.commit, "method": self.cfg.method},
-                       "settings": {"preset": s.preset, "window": s.window.window, "stride": s.window.stride, "preview": s.window.preview}}
-            files = build(self.state, sorted(self.kept_refined, key=lambda r: r[0]), numbers, self.cfg.max_result_bytes)
+                       "settings": {"preset": s.preset, "window": s.window.window, "stride": s.window.stride, "preview": s.window.preview, "conf_min": s.map.conf_min, "min_views": s.map.min_views}}
+            files = build(self.state, sorted(self.kept_refined, key=lambda r: r[0]), numbers, self.cfg.max_result_bytes, self.server.stand_in())
             n = sum(map(len, files.values()))
             if n > self.cfg.max_result_bytes:
                 return {"id": None, "why": f"larger than {self.cfg.max_result_bytes / 2 ** 20:.0f} MiB"}
-            d = self.server.files.put(files)
+            d = self.server.files.put({**files, **self.mesh_files})
+            self.mesh_files = {}
             self.loop.call_soon_threadsafe(self.loop.call_later, self.cfg.result_keep_s + 1.0, self.server.files.purge)
             return d
         except Exception as exc:  # noqa: BLE001 - the session itself went well
@@ -625,13 +649,62 @@ class LiveSession:
         return {"source": self.source, "pace": self.pace, "media_s": self.src.media_s, "wall_s": wall, "speed_x": self.src.media_s / wall if wall else None,
                 "definition": "media_s = first to last picture in the film's time; wall_s = first picture at the server to the last map; speed_x = media_s / wall_s"}
 
+    async def _mesh(self) -> None:
+        """L-011: sets ``self.mesh`` and ``self.mesh_files``. In a process of its own that is ended after ``mesh_timeout_s`` or when the server stops; its folder is deleted here."""
+        mode, st, cfg, t0 = self.mesh_kind, self.state, self.cfg, server_ms()
+        say = lambda **k: setattr(self, "mesh", {"mode": mode, **k, "seconds": round((server_ms() - t0) / 1000.0, 1)})  # noqa: E731
+        if st is None or self.error or self.server.stopping:
+            return say(status="FAILED", why="the server stops" if self.server.stopping else "no live result")
+        d = Path(cfg.out) / "_work" / "mesh"
+        limit = cfg.mesh_timeout_s
+
+        def prepare():
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir(parents=True)
+            np.savez(d / "in.npz", **mesh.collect(st))
+            st.depth = {}
+            (d / "job.json").write_text(json.dumps({"mode": mode, "size_mm": self.options["mesh_mm"], "wall_mm": mesh.WALL_MM, "limit_s": max(1.0, 0.8 * limit), "max_bytes": cfg.max_mesh_bytes,
+                                                    "stand_in": self.server.stand_in()}))
+
+        proc = None
+        try:
+            try:
+                await self.loop.run_in_executor(None, prepare)
+            except mesh.MeshError as exc:
+                return say(status="FAILED", why=str(exc))
+            env = {**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LD_LIBRARY_PATH", "VIRTUAL_ENV")}, "PYTHONPATH": str(REPO), "OPENBLAS_NUM_THREADS": "2", "OMP_NUM_THREADS": "2"}
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "live.mesh_files", str(d), cwd=str(REPO), env=env, stdin=asyncio.subprocess.DEVNULL,
+                                                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            job = asyncio.ensure_future(proc.communicate())
+            while not job.done() and server_ms() - t0 < 1000.0 * limit and not self.server.stopping and not self.cancelled:
+                await asyncio.wait({job}, timeout=0.25)
+            if not job.done():
+                proc.kill()
+                await job
+                return say(status="FAILED", why="cancelled" if self.cancelled else "the server stops" if self.server.stopping else f"longer than {limit:.0f} s")
+            if (d / "failed.json").is_file():
+                return say(status="FAILED", why=json.loads((d / "failed.json").read_text())["why"])
+            if proc.returncode:
+                print("[mesh] " + job.result()[1].decode("utf-8", "replace")[-1500:], file=sys.stderr, flush=True)
+                return say(status="FAILED", why=f"the mesh process ended with code {proc.returncode}")
+            order = lambda p: (p.name != "mesh.json", p.name)  # noqa: E731
+            self.mesh_files = await self.loop.run_in_executor(None, lambda: {p.name: p.read_bytes() for p in sorted((d / "out").iterdir(), key=order)})
+            info = json.loads(self.mesh_files["mesh.json"])
+            part = lambda i: None if i is None else {k: i.get(k) for k in ("status", "why", "watertight", "triangles", "mm_per_model_unit", "wall_mm") if k in i}  # noqa: E731
+            say(status="OK", surface=part(info["surface"]), print=part(info["print"]), size_mm=info["size_mm"], bytes=sum(map(len, self.mesh_files.values())), left_out=info["left_out"])
+        finally:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+            await self.loop.run_in_executor(None, lambda: shutil.rmtree(d, ignore_errors=True))
+
     async def _accuracy(self) -> Optional[asyncio.Future]:
         """Sets ``self.accuracy``. Bounded: a call that takes too long loses its process. Returns the running job if even that did not end it."""
-        c, none = self.server.caller, {"schema": accuracy.SCHEMA, "status": "SKIPPED"}
+        c, none = self.server.caller, {"schema": accuracy.SCHEMA, "status": "SKIPPED", "reference_stable": None}
         if self.server.stopping or self.error or self.state is None:
             self.accuracy = {**none, "why": "the server stops" if self.server.stopping else "no live result"}
             return None
         limit, timeout = self.cfg.accuracy_timeout_s, c.timeout_s
+        c.frame_grid_max = self._grid()  # the mesh does not use the batch call
         c.timeout_s = min(timeout, limit)
         job = asyncio.ensure_future(self.loop.run_in_executor(None, accuracy.compare, self.state, c, self.cfg.accuracy_frames, limit))
         end = server_ms() + 1000.0 * limit
@@ -667,7 +740,7 @@ class LiveSession:
             "latency": lat, "events": self.events, "digest": digest,
             "t2_segments": None if st is None or st.scheduler is None else {**st.scheduler.report(st.stream_end),
                                                                             "t1_delay_ms": t2_delay(self.log.updates, self.log.frames, self.sched.spans, self.log.previews)},
-            **({"accuracy": self.accuracy} if self.accuracy else {}),
+            **({"accuracy": self.accuracy} if self.accuracy else {}), **({"mesh": self.mesh} if self.mesh else {}),
             "lane": None if st is None else load_report(st), "accel": None if st is None else accel_report(self.settings.window.accel, st.windows, self.server.caller.accel_off),
             "server_virtual_clock": None if st is None else st.telemetry.summary(st.stream_end),
             "windows": [] if st is None else st.windows,
@@ -734,21 +807,28 @@ class LiveServer:
         for k, there in (("refine", self._refines()), ("compare", c.accuracy)):
             if o.get(k) and not there:
                 raise P.OptionError(k, f"options.{k}: this server was started without it", (False,))
+        kind = o.get("mesh", "off")
+        if kind != "off" and (not c.mesh or o.get("result") is False):
+            raise P.OptionError("mesh", "options.mesh: " + ("needs options.result" if c.mesh else "this server was started without it"), ("off",))
         if hello["capture"].get("source", "camera") != "camera" and s.window.late_policy != "wait":  # a film is calculated completely, however long it takes
             s = replace(s, window=replace(s.window, late_policy="wait"))
         return {"settings": s, "options": {"preset": s.preset, "refine": bool(o.get("refine", c.t2 and self._refines())), "compare": bool(o.get("compare", c.accuracy)),
-                                           "result": bool(o.get("result", False))}}
+                                           "result": bool(o.get("result", kind != "off")),
+                                           **({"mesh": kind, "mesh_mm": float(o.get("mesh_mm", mesh.SIZE_MM))} if kind != "off" else {})}}
 
     def preset_names(self) -> list:
         own = self.cfg.settings.preset
         return [own] + [k for k in self.cfg.presets if k != own]
+
+    def stand_in(self) -> bool:
+        return self.cfg.method.startswith("SYN-")
 
     def has_app(self) -> bool:
         return (Path(self.cfg.app_dir) / "index.html").is_file()
 
     def describe(self, s: Settings, t2: bool, accuracy_: bool) -> dict:
         w = s.window
-        return {"preset": s.preset, "window": w.window, "stride": w.stride, "t2": t2, "preview": w.preview, "accuracy": accuracy_}
+        return {"preset": s.preset, "window": w.window, "stride": w.stride, "t2": t2, "preview": w.preview, "accuracy": accuracy_, "conf_min": s.map.conf_min, "min_views": s.map.min_views}
 
     def left_s(self) -> Optional[float]:
         return None if self.ends_at is None else max(0.0, self.ends_at - time.time())
@@ -762,11 +842,11 @@ class LiveServer:
             "v": PROTOCOL_VERSION, "accepts": list(ACCEPTED_VERSIONS), "commit": self.commit, "instance": self.instance, "state": state, "error": self.load_error,
             "now": now, "started_at": self.started_at, "up_s": up, "ends_at": self.ends_at, "left_s": self.left_s(), "idle_s": 0.0 if s is not None else now - self.last_used,
             "price_per_h": c.price_per_h, "spent_usd": None if c.price_per_h is None else c.price_per_h * up / 3600.0, "spent_is": "estimate: price x time since the start, not the bill",
-            "method": c.method, "stand_in": c.method.startswith("SYN-"), "settings": self.describe(c.settings, self._refines(), c.accuracy),
+            "method": c.method, "stand_in": self.stand_in(), "uploads": c.uploads, "settings": self.describe(c.settings, self._refines(), c.accuracy),
             "choices": {"preset": {k: {"window": x.window.window, "stride": x.window.stride} for k, x in ((k, c.presets.get(k, c.settings) if k != c.settings.preset else c.settings) for k in self.preset_names())},
-                        "refine": [False, True] if self._refines() else [False], "compare": [False, True] if c.accuracy else [False], "result": [False, True],
+                        "refine": [False, True] if self._refines() else [False], "compare": [False, True] if c.accuracy else [False], "result": [False, True], "mesh": list(P.MESHES) if c.mesh else ["off"],
                         "source": {"camera": ["real"], "video": list(P.PACES), "images": ["max"]}},
-            "limits": {"session_s": c.max_session_s, "frames": c.max_frames, "session_bytes": c.max_session_bytes, "message_bytes": c.max_message_bytes, "result_bytes": c.max_result_bytes},
+            "limits": {"session_s": c.max_session_s, "frames": c.max_frames, "session_bytes": c.max_session_bytes, "message_bytes": c.max_message_bytes, "result_bytes": c.max_result_bytes, "mesh_bytes": c.max_mesh_bytes, "mesh_s": c.mesh_timeout_s, "mesh_mm": list(mesh.SIZE_RANGE)},
             "session": None if s is None else {"running_s": (server_ms() - s.t_start) / 1000.0, "received": s.src.stats["received"], "taken": s.src.taken, "stopped": s.src.closed or s.stopped_by is not None,
                                                "after": s.after, "preset": s.settings.preset, "source": s.source}})
 
@@ -820,8 +900,6 @@ class LiveServer:
             print(f"[server] model load failed: {self.load_error}", file=sys.stderr, flush=True)
 
     def _start_refiner(self) -> None:
-        import os
-
         from live.refiner import RefineWorker
         from live.window import REPO
         from recon.eval.run_all import python_for_env

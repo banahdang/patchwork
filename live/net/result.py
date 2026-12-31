@@ -1,8 +1,9 @@
 """L-010: what a client can take home at the end of a session: the whole point map, the refined segments, the numbers. No photos.
 
-Built only when the hello asked for it (``options.result``), in memory only, for ``keep_s`` seconds after the end; nothing of it is written to the
-disk or uploaded. Files: ``map.ply``, ``refined.ply`` (centres and colours of the refined splats; only if there are any), ``numbers.json``.
-The unit of all positions is the first window's model world, NOT metres."""
+Built only when the hello asked for it (``options.result``), in memory only, for ``keep_s`` seconds after the end; nothing of it is
+uploaded, and on the disk there is at most the work of the mesh process, deleted before the final message. Files: ``map.ply`` (every point), ``map_shown.ply`` (L-011: the points the
+screen shows, ``conf_min`` and ``min_views`` of the preset), ``refined.ply`` (centres and colours of the refined splats; only if there are any), ``numbers.json``, and with ``options.mesh`` those of
+``live.mesh_files``. The unit of all positions is the first window's model world, NOT metres."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import numpy as np
 from contracts import conventions as cv
 
 SCHEMA = "live-result/0.1"
-TYPES = {"ply": "application/octet-stream", "json": "application/json"}
+TYPES = {"json": "application/json", "png": "image/png"}  # everything else: application/octet-stream
 
 
 def ply(points: np.ndarray, colors: np.ndarray, extra: dict, note: str) -> bytes:
@@ -40,9 +41,10 @@ def _thin(n: int, most: int) -> slice:
     return slice(None, None, max(1, int(np.ceil(n / max(1, most)))))
 
 
-def build(st, refined: list, numbers: dict, max_bytes: int) -> dict:
-    """-> {name: bytes}, together at most about ``max_bytes`` (then every k-th point only; said in numbers.json). ``refined`` = [(segment, points, colours)]."""
-    note, out, thinned = "PATCHWORK-LIVE; unit = model world of the first window, NOT metres", {}, {}
+def build(st, refined: list, numbers: dict, max_bytes: int, stand_in: bool = False) -> dict:
+    """-> {name: bytes}, together at most about ``max_bytes`` (then every k-th point only; said in numbers.json). ``refined`` = [(segment, points, colours)].
+    ``stand_in``: the 3D is made up (CPU stand-in); every PLY says so in its header."""
+    note, out, thinned = ("PATCHWORK-LIVE STAND-IN: MADE-UP SCENE, NOT the filmed place; " if stand_in else "PATCHWORK-LIVE; ") + "unit = model world of the first window, NOT metres", {}, {}
     room = max_bytes - 2 ** 20  # numbers.json: cameras of 1500 frames are about 0.2 MB
     if refined:
         P, C = np.concatenate([p for _, p, _ in refined]), np.concatenate([c for _, _, c in refined])
@@ -51,10 +53,13 @@ def build(st, refined: list, numbers: dict, max_bytes: int) -> dict:
         out["refined.ply"], thinned["refined.ply"] = ply(P[s], C[s], {"segment": S[s]}, note), s.step
         room -= len(out["refined.ply"])
     if st is not None and st.gmap is not None and len(st.gmap):
-        ex = st.gmap.export()
-        s = _thin(len(ex["points"]), room // 23)
-        out["map.ply"] = ply(ex["points"][s], ex["colors"][s], {"confidence": ex["conf"][s].astype(np.float32), "views": ex["n_views"][s].astype(np.int32)}, note)
-        thinned["map.ply"] = s.step
+        mp = st.settings.map
+        both = {"map.ply": (st.gmap.export(), ""), "map_shown.ply": (st.gmap.export(mp.conf_min, mp.min_views), f"; only points with confidence >= {mp.conf_min:g} and views >= {mp.min_views}, as on the screen")}
+        most = room // 23 // 2 if sum(len(ex["points"]) for ex, _ in both.values()) * 23 > room else room // 23
+        for name, (ex, what) in both.items():
+            s = _thin(len(ex["points"]), most)
+            out[name] = ply(ex["points"][s], ex["colors"][s], {"confidence": ex["conf"][s].astype(np.float32), "views": ex["n_views"][s].astype(np.int32)}, note + what)
+            thinned[name] = s.step
     t = {p.frame_id: p.t for p in st.keyframes} if st is not None else {}
     cams = []
     for f in sorted(st.glob_c2w) if st is not None else []:
@@ -103,4 +108,4 @@ class Results:
             if not 0 <= part < max(1, -(-len(b) // self.part_bytes)):
                 return None
             b = b[part * self.part_bytes: (part + 1) * self.part_bytes]
-        return b, TYPES[name.rsplit(".", 1)[-1]]
+        return b, TYPES.get(name.rsplit(".", 1)[-1], "application/octet-stream")

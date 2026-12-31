@@ -1,6 +1,8 @@
-# 전송 프로토콜 `patchwork-live-net` 0.2
+# 전송 프로토콜 `patchwork-live-net` 0.3
 
-0.2(L-010)는 0.1에 더하기만 했다: 세션별 설정, 영상·사진에서 뽑은 프레임, `cancel`, 결과 파일, 서버 상태 조회. 서버는 0.1과 0.2를 모두 받는다. 0.1로 말하는 폰 페이지(`web/`)는 고치지 않아도 된다.
+0.3(L-011)은 0.2에 더하기만 했다: 세션 설정 `mesh`·`mesh_mm`, 결과 묶음의 메시 파일과 `map_shown.ply`, `final.mesh`, `accuracy.reference_stable`, 상태 조회의 `uploads`. 서버는 0.1·0.2·0.3을 모두 받는다.
+
+0.2(L-010)는 0.1에 더하기만 했다: 세션별 설정, 영상·사진에서 뽑은 프레임, `cancel`, 결과 파일, 서버 상태 조회. 0.1로 말하는 폰 페이지(`web/`)는 고치지 않아도 된다.
 
 폰과 서버는 웹소켓 하나(`/ws`)로 주고받는다. 구현은 `protocol.py`(서버·시험용 폰)와 `web/app.js`(폰 페이지)다.
 
@@ -8,7 +10,7 @@
 - **이진 메시지**(`frame`, `map`, `preview`, `refined`): `머리 길이(u32, 리틀 엔디언)` + `머리(JSON)` + `본문`.
 - **시각**: 모두 밀리초. 폰이 적는 값은 폰 시계(`performance.now()`), 서버가 적는 값은 서버 시계(유닉스 시각, 뒤로 가지 않음)다. 환산은 서버의 `timing.py`가 한다.
 - **자세**: 계약의 정준 규약 `patchwork-gl-c2w-v1`(WebXR이 주는 그대로). 폰은 투영 행렬을 그대로 보내고, 초점 거리 환산은 서버가 `contracts.conventions`로 한다.
-- **버전**: 서버가 받는 버전 목록(`0.1`, `0.2`)에 `v`의 앞 두 자리가 있어야 접속된다.
+- **버전**: 서버가 받는 버전 목록(`0.1`, `0.2`, `0.3`)에 `v`의 앞 두 자리가 있어야 접속된다.
 
 ## 폰 → 서버
 
@@ -35,8 +37,8 @@
 | `ack` | 프레임마다 | `seq`, `t_recv`, `result`: `ok`·`duplicate`·`late`·`size_changed`·`no_pose`·`too_small`·`bad_image`·`bad_time`·`closed`. 0.2: `backlog`(계산을 기다리는 사진 수) |
 | `map`(이진) | 지도 갱신마다 | 아래 |
 | `preview`(이진) | 서버를 `--preview`로 켰을 때, 미리보기 호출마다 | 아래(L-008). 모르는 페이지는 무시해도 된다 |
-| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy`, L-009: `late_cause`(`link` = 전송이 막혔거나 늦게 온 것을 따라잡는 중, `server` = 계산이 밀림, 없으면 빈 값), `refined`·`segments`(정제된 / 닫힌 구간 수), `after`(정지 뒤 하는 일: `map`·`accuracy`·`save`), 0.2: `taken`(계산에 들어간 사진 수. 진행률 = `taken` ÷ 전체), `pace` |
-| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`·`cancel`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `dropped_late_frames`, `late_policy`), `accel`, L-009: `first_points`(첫 점까지의 분해), `t2`(정제 요약), `t2_t1_delay_ms`, `accuracy`(라이브와 배치의 **불일치**. 기준값과 비교한 정확도가 아니다), 0.2: `server_ms`(가장 새 프레임의 서버 구간), `options`, `input`(영상·사진일 때), `keyframes{seen, chosen, reasons, interval_median_s, updates}`, `result`(청했을 때) |
+| `status` | 1초마다 | `received`, `released`, `lost`, `late`, `rejected`, `backlog`, `busy_ms`, `last_call_ms`, `failed_calls`, `tracking`: `waiting`·`ok`·`degraded`·`failed`, `load`(최근 창 5개의 부하율), `skipped_windows`, `behind_s`(기다리는 프레임, 초), `late_policy`, L-009: `late_cause`(`link` = 전송이 막혔거나 늦게 온 것을 따라잡는 중, `server` = 계산이 밀림, 없으면 빈 값), `refined`·`segments`(정제된 / 닫힌 구간 수), `after`(정지 뒤 하는 일: `map`·`accuracy`·`mesh`(0.3)·`save`), 0.2: `taken`(계산에 들어간 사진 수. 진행률 = `taken` ÷ 전체), `pace` |
+| `final` | 저장이 끝난 뒤. 끝난 세션의 `resume` 열쇠로 다시 접속해도 온다(`welcome` 없이) | `n_frames`, `n_keyframes`, `digest`, `total_ms`, `total_newest_frame_ms`(갱신마다 가장 새 프레임), `legs_ms`, `stopped_by`: `phone`·`limit_time`·`limit_frames`·`limit_bytes`·`limit_disk`·`no_frames`·`resume_timeout`·`server`·`cancel`, `error`, `lane`(`load`, `lane_load`, `skipped_windows`, `dropped_keyframes`, `dropped_late_frames`, `late_policy`), `accel`, L-009: `first_points`(첫 점까지의 분해), `t2`(정제 요약), `t2_t1_delay_ms`, `accuracy`(라이브와 배치의 **불일치**. 기준값과 비교한 정확도가 아니다), 0.2: `server_ms`(가장 새 프레임의 서버 구간), `options`, `input`(영상·사진일 때), `keyframes{seen, chosen, reasons, interval_median_s, updates}`, `result`(청했을 때), 0.3: `mesh`(청했을 때, 아래) |
 | `error` | 거절·잘못된 메시지 | `code`: `loading`·`busy`·`preparing`(앞 세션은 끝났고 worker를 다시 띄우는 중)·`too_many`(`retry_s`가 있으면 그 뒤 다시), `closing`·`token`·`resume`·`bad_hello`·`bad_options`(0.2, `field`와 `allowed`가 함께 온다)·`model`·`protocol`(끝), `message`(그 메시지만 버림) |
 | `refined`(이진) | 서버를 T2로 켰을 때, 구간 정제가 끝날 때마다(L-009) | 아래. 다시 접속하면 처음부터 다시 보낸다 |
 
@@ -81,7 +83,9 @@
 | `preset` | `preview`(10/2)·`balanced`(15/7)·`precise`(20/9) | 서버의 `--session-presets`에 없는 이름 |
 | `refine` | `true`·`false` | 정제 없이 켠 서버에 `true` |
 | `compare` | `true`·`false` | 비교 없이 켠 서버에 `true` |
-| `result` | `true`·`false`(기본) | 없음 |
+| `result` | `true`·`false`(기본. `mesh`를 켜면 `true`) | 없음 |
+| `mesh` (0.3) | `off`(기본)·`surface`(표면 그대로)·`print`(표면 + 프린트용) | `--no-mesh`로 켠 서버, `result: false`와 함께 켰을 때 |
+| `mesh_mm` (0.3) | 가장 긴 변의 길이, mm. 20~500, 기본 100 | 범위 밖 |
 
 모르는 항목이나 값은 무시하지 않고 거절한다: `{"type": "error", "code": "bad_options", "field": "preset", "allowed": ["preview", "balanced"], "message": …, "retry_s": null}`. 세션은 생기지 않는다. 고를 수 있는 값은 `GET /api/server`의 `choices`에 있다.
 
@@ -90,7 +94,7 @@
 `capture.source`: `camera`(기본)·`video`·`images`. `capture.mode`가 `upload`이고 `source`가 없으면 `video`로 본다. `capture.pace`: `real`(찍은 속도 그대로)·`max`(되는 대로 빨리). 사진 묶음은 `max`뿐이고 카메라는 `real`뿐이다.
 
 - `t_media` = 영상 안의 시각(ms, 늘어나기만 한다). 키프레임 고르기와 부하율은 이 시각으로 한다. `max`에서는 꼭 있어야 하고, `real`에서 없으면 `t_capture`의 흐름을 영상의 시각으로 본다.
-- `t_capture`는 여전히 페이지 시계다. `real`: 그 사진이 화면에 나왔을 때(= 재생을 시작한 때 + `t_media`). `max`: 보내기로 한 때.
+- `t_capture`는 여전히 페이지 시계다. `real`: 그 사진이 화면에 나왔을 때(= 재생을 시작한 때 + `t_media`). `max`: 보내기로 한 때. 브라우저가 사진을 제때 뽑지 못해 영상 시계를 멈췄다면 `real`의 `t_capture`에 그때까지 멈춘 시간도 더한다. 그때 `speed_x`는 1보다 작다.
 - 늦은 프레임 정책은 서버 설정과 상관없이 `wait`다. 모든 사진을 계산한다.
 
 | | `real` | `max` |
@@ -115,9 +119,32 @@
 ```
 
 - `GET <path><name>?part=0`부터 `parts - 1`까지 받아 이어 붙인다. `part`를 빼면 통째로 온다. `GET <path>`는 이 목록을 다시 준다. 끊긴 조각만 다시 받으면 된다.
-- `map.ply`(위치, 색, `confidence`, `views`), `refined.ply`(정제된 스플랫의 중심과 색, `segment`. 정제된 구간이 있을 때만), `numbers.json`(`final`의 수치, 설정, 카메라 자세). **사진은 없다.** 단위는 첫 창의 모델 세계이며 **미터가 아니다**.
-- 모두 합쳐 최대 32 MiB. 넘을 것 같으면 점을 고르게 솎고 `every_kth_point`에 적는다.
-- 서버의 메모리에만 최근 세션 2개까지, 끝난 뒤 10분 동안 있다. 디스크에 쓰거나 업로드하지 않는다. 지난 뒤에는 404. 만들지 못하면 `{"id": null, "why": …}`.
+- `map.ply`(모든 점. 위치, 색, `confidence`, `views`), `map_shown.ply`(0.3. 화면에 보이는 점만: `numbers.json`의 `settings.conf_min`·`min_views`로 거른 것. 열은 같다), `refined.ply`(정제된 스플랫의 중심과 색, `segment`. 정제된 구간이 있을 때만), `numbers.json`(`final`의 수치, 설정, 카메라 자세). **사진은 없다.** 단위는 첫 창의 모델 세계이며 **미터가 아니다**.
+- 시험 모델(`stand_in`)이 만든 PLY는 머리글 `comment`에 `STAND-IN: MADE-UP SCENE`이라고 적힌다(0.3).
+- 위 파일은 모두 합쳐 최대 32 MiB(메시는 따로 40 MiB). 넘을 것 같으면 점을 고르게 솎고 `every_kth_point`에 적는다.
+- 서버의 메모리에만 최근 세션 2개까지, 끝난 뒤 10분 동안 있다. 업로드하지 않는다. 메시만 계산하는 동안 작업 폴더에 있다가 `final` 전에 지워진다. 지난 뒤에는 404. 만들지 못하면 `{"id": null, "why": …}`.
+
+### 메시 (0.3)
+
+`options.mesh`를 켠 세션에서만, 정지 뒤 정제와 비교가 끝나면 키프레임별 깊이로 표면을 만든다(`status.after: "mesh"`). 최대 60초(`limits.mesh_s`)이고, 넘으면 포기하고 이유를 적는다. 다른 결과는 그대로 온다. 라이브 지도와 `digest`는 메시를 켜도 같다.
+
+| 파일 | 있는 때 | 내용 |
+|---|---|---|
+| `mesh.json` | 메시가 만들어졌을 때 | 두 판의 상태, `watertight`, `triangles`, `boundary_edges`, `nonmanifold_edges`, `pieces`, `volume_mm3`, `box_mm`, `mm_per_model_unit`, `map_to_file`(지도 좌표 → 파일 좌표 4×4), `up`, `files`, `left_out` |
+| `model.obj`, `model.mtl`, `model_texture.png` | 〃 | 표면 그대로: 열린 표면, 보기용. 그대로는 프린트할 수 없다 |
+| `model_obj.zip`, `model.stl` | 〃 | 위 셋을 묶은 것, 색 없는 STL |
+| `model_print_obj.zip`, `model_print.stl` | `print`이고 닫힌 덩어리가 됐을 때 | 프린트용: 벽 두께 2 mm, 작은 구멍 메움, 바닥판. OBJ + MTL + 텍스처는 zip 안에만 있다 |
+
+- 단위는 **mm**이고 z가 위다. 가장 긴 변을 `mesh_mm`에 맞췄다. **실제 크기는 모른다.** 위쪽은 카메라 자세와 넓은 수평면에서 **추정**한 것이다.
+- 텍스처는 꼭짓점 색에서 구운 것이고 원본 사진이 아니다. 다만 **장면의 겉모습이 담긴다**. OBJ의 `v` 줄에도 색(0~1)이 있다.
+- 프린트용이 안 되면 `mesh.json`의 `print.status: "FAILED"`와 `why`가 있고 파일은 없다. 검사는 다양체와 닫힘까지다. 자기 교차, 처마(overhang), 프린터의 최소 두께는 보지 않는다.
+- 40 MiB(`limits.mesh_bytes`)를 넘으면 zip과 겹치는 낱개 파일부터 빼고 `left_out`에 적는다.
+- `welcome.options`와 `final.options`에 `mesh`·`mesh_mm`은 켰을 때만 있다.
+- `final.mesh`: `{"mode": "print", "status": "OK", "surface": {"status", "watertight", "triangles", "mm_per_model_unit"}, "print": {…, "wall_mm"}, "size_mm", "bytes", "left_out", "seconds"}` 또는 `{"mode", "status": "FAILED", "why", "seconds"}`.
+
+### 비교의 기준을 믿을 수 있는가 (0.3)
+
+`final.accuracy.reference_stable`: 배치를 절반의 사진으로 한 번 더 계산해 자기와 견준 값이 경로의 0.5 %, 장면의 5 %, 회전 2° 이하일 때만 `true`. `false`면 넘은 항목이 `reference_check.over`에 있다. 재지 못했으면 `null`. 한계값은 정한 것이고 잰 것이 아니다. `repeat.rotation_deg`(`median`, `p90`, `max`, `n_over_30`)와 `repeat.rows`는 몇 장만 튄 것인지 전체가 어긋난 것인지 보여 준다.
 
 ## HTTP 주소 (0.2)
 
@@ -132,9 +159,10 @@
 | `up_s`, `left_s` | 켜진 뒤 지난 시간, 남은 시간 |
 | `idle_s` | 마지막 세션이 끝난 뒤 지난 시간. 세션 중에는 0. **상태 조회와 페이지 열기는 세지 않는다** |
 | `price_per_h`, `spent_usd` | 달러. **추정**(단가 × 켜진 시간)이며 청구액이 아니다. 모르면 `null` |
-| `settings` | `preset`, `window`, `stride`, `t2`, `preview`, `accuracy` |
+| `settings` | `preset`, `window`, `stride`, `t2`, `preview`, `accuracy`, 0.3: `conf_min`, `min_views`(화면에 보이는 점의 기준. `welcome.settings`에도 있다) |
 | `choices`, `limits` | 세션이 고를 수 있는 값, 상한 |
 | `session` | 없으면 `null`. `running_s`, `received`, `taken`, `stopped`, `after`, `preset`, `source` |
+| `uploads` (0.3) | 세션이 끝난 뒤 이 서버 밖(비공개 Hugging Face 저장소)에 남는 것: `none`·`metrics`(수치만)·`maps`(수치와 점 지도). 사진과 메시는 언제나 남지 않는다. 지금 서버는 `none` 아니면 `maps`다 |
 | `v`, `accepts`, `commit`, `instance`, `method`, `stand_in` | 버전과 커밋. `stand_in`이 참이면 3D가 가짜(합성 건물) |
 
 `/app/`은 `live/app/`의 화면을 내보낸다(이 폴더가 있을 때만). `/app`은 `/app/`으로 넘긴다.

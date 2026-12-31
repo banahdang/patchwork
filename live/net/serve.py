@@ -257,6 +257,17 @@ def keyframes_line(name: str, res: dict) -> Optional[str]:
             + (f" source={i['source']} pace={i['pace']} media={f(i['media_s'], 1)}s wall={f(i['wall_s'], 1)}s speed={f(i['speed_x'])}x" if i else ""))
 
 
+def mesh_line(name: str, res: dict) -> Optional[str]:
+    """L-011."""
+    m = res.get("mesh")
+    if not m:
+        return None
+    p = m.get("print") or {}
+    return (f"{name} mesh: {m['mode']} {m['status']}" + (f"({m['why']})" if m.get("why") else "") + (f" surface_triangles={m['surface']['triangles']}" if m.get("surface") else "")
+            + (f" print={p['status']}({p['why']})" if p.get("why") else f" print={p['status']} print_triangles={p['triangles']}" if p else "")
+            + (f" bytes={m['bytes'] / 1e6:.1f}MB" if m.get("bytes") else "") + f" took={m['seconds']:.1f}s (kept in memory for the client, never uploaded)")
+
+
 def parts_line(name: str, res: dict) -> str:
     """L-008: the server share of ``session_line`` in its parts (medians over the newest frame of every update)."""
     n = newest_numbers(res.get("latency") or {})
@@ -429,7 +440,7 @@ class Serve:
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
                            weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
-                           max_frames=min(1500, int(a.max_session_s * 5)), presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
+                           max_frames=min(1500, int(a.max_session_s * 5)), uploads="maps" if a.repo else "none", mesh=not a.no_mesh, mesh_timeout_s=a.mesh_timeout_s, presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
                            started_at=a.job_start or self.t0, price_per_h=a.price_per_h, app_dir=a.app, call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
                            t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s)
         self.srv = LiveServer(cfg)
@@ -657,7 +668,7 @@ class Serve:
             return self.log(f"{name}: cancelled by the client after {res['source']['released']} frames: nothing of it is kept")
         self.log(session_line(name, res))
         self.log(parts_line(name, res))
-        for ln in (keyframes_line(name, res), first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None):
+        for ln in (keyframes_line(name, res), first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None, mesh_line(name, res)):
             if ln:
                 self.log(ln)
         if self.checked:
@@ -719,7 +730,7 @@ def parse_args(argv=None):
     ap.add_argument("--run", required=True, type=Path)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--repo", help="private dataset repo for the numbers; without it nothing is uploaded")
-    ap.add_argument("--minutes", type=float, default=30.0, help="time for phones after the self check; 0 = self check only")
+    ap.add_argument("--minutes", type=float, default=10.0, help="time for phones after the self check; 0 = self check only")
     ap.add_argument("--hard-end", type=float, default=0.0, help="unix time after which nothing runs any more (before the platform's timeout)")
     ap.add_argument("--public", default="cloudflared", choices=("cloudflared", "local"))
     ap.add_argument("--cloudflared", default="cloudflared")
@@ -738,6 +749,8 @@ def parse_args(argv=None):
     ap.add_argument("--t2-after-s", type=float, default=30.0, help="after the phone stopped, refine what is left for at most this long")
     ap.add_argument("--t2-piece-s", type=float, default=1.0, help="while somebody films: a refinement piece without an answer for this long is given up and T2 is off for that session")
     ap.add_argument("--t2-stub-model", help="cpu only: setup_s,ms_per_step,finish_s of the stand-in")
+    ap.add_argument("--no-mesh", action="store_true", help="sessions cannot ask for a mesh (options.mesh)")
+    ap.add_argument("--mesh-timeout-s", type=float, default=60.0, help="a mesh that takes longer is given up")
     ap.add_argument("--accuracy", action="store_true", help="at the end of a session: live against one batch call on the same frames, then the photos are deleted (live.accuracy)")
     ap.add_argument("--accuracy-frames", type=int, default=60, help="most keyframes in that call; more: an even sample")
     ap.add_argument("--accuracy-timeout-s", type=float, default=60.0)

@@ -367,7 +367,8 @@ def _grid(f: dict) -> Optional[dict]:
     if "grid_points" not in f:
         return None
     return {"points": np.asarray(f["grid_points"], np.float64), "frame": np.asarray(f["grid_frame"], np.int64),
-            "pix": np.asarray(f["grid_pix"], np.int64), "conf": np.asarray(f["grid_conf"], np.float64)}
+            "pix": np.asarray(f["grid_pix"], np.int64), "conf": np.asarray(f["grid_conf"], np.float64),
+            "hw": f.get("grid_hw")}
 
 
 def plan_windows(n_keyframes: int, window: int, stride: int, first: Optional[int] = None) -> list[tuple[int, int]]:

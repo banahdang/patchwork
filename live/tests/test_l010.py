@@ -42,9 +42,9 @@ def test_server_state_needs_the_key_and_adds_up(synth, tmp_path):
         c, h, b = await g()
         a = json.loads(b)
         assert c == 200 and a["state"] == "ready" and a["session"] is None and "access-control-allow-origin" not in h and "no-store" in h["cache-control"]
-        assert a["commit"] == "abc" and a["v"] == "0.2" and a["accepts"] == ["0.1", "0.2"]
+        assert a["commit"] == "abc" and a["v"] == "0.3" and a["accepts"] == ["0.1", "0.2", "0.3"]
         assert 3600 <= a["up_s"] < 3700 and a["price_per_h"] == 1.8 and a["spent_usd"] == pytest.approx(1.8 * a["up_s"] / 3600) and "not the bill" in a["spent_is"]
-        assert a["left_s"] is a["ends_at"] is None and a["settings"] == {"preset": "preview", "window": 10, "stride": 2, "t2": False, "preview": 4, "accuracy": False}
+        assert a["left_s"] is a["ends_at"] is None and a["settings"] == {"preset": "preview", "window": 10, "stride": 2, "t2": False, "preview": 4, "accuracy": False, "conf_min": 0.45, "min_views": 2}
         srv.ends_at = time.time() + 100
         assert 95 < json.loads((await g())[2])["left_s"] <= 100
         assert a["choices"]["preset"] == {"preview": {"window": 10, "stride": 2}, "balanced": {"window": 15, "stride": 7}, "precise": {"window": 20, "stride": 9}}
@@ -251,7 +251,7 @@ def test_a_page_that_only_changes_the_mode_works_too(synth, tmp_path, paces):
 
     w, f, r = with_server(synth, tmp_path, go, settings=PV["preview"])
     assert f["n_frames"] == 20 and f["input"]["source"] == "video" and f["input"]["speed_x"] == pytest.approx(1.0, abs=0.2) and f["total_ms"] and r["device"]["platform"] == "desktop"
-    assert w["settings"] == {"preset": "preview", "window": 10, "stride": 2, "t2": False, "preview": 4, "accuracy": False}
+    assert w["settings"] == {"preset": "preview", "window": 10, "stride": 2, "t2": False, "preview": 4, "accuracy": False, "conf_min": 0.45, "min_views": 2}
     assert json.loads((Path(r["session_dir"]) / "meta.json").read_text())["device"]["platform"] == "desktop" and replay(r["session_dir"])["same"]
 
 
@@ -308,14 +308,14 @@ def test_result_files_hold_the_final_map_and_no_photo(synth, tmp_path):
         return r, files, srv.last_result, ph
 
     r, files, res, ph = with_server(synth, tmp_path, go, settings=PV["preview"], accuracy=True, t2=True, t2_model="0.01,0.2,0.01", result_part_bytes=20_000)
-    assert set(files) == {"map.ply", "refined.ply", "numbers.json"} and r["bytes"] == sum(map(len, files.values())) and max(f["parts"] for f in r["files"]) > 3
+    assert set(files) == {"map.ply", "map_shown.ply", "refined.ply", "numbers.json"} and r["bytes"] == sum(map(len, files.values())) and max(f["parts"] for f in r["files"]) > 3
     z = np.load(Path(res["session_dir"]) / "net" / "map_final.npz")
     m = read_ply(files["map.ply"])
     assert np.array_equal(np.stack([m[k] for k in "xyz"], 1), z["points"]) and np.array_equal(m["red"], z["colors"][:, 0]) and np.array_equal(m["views"], z["n_views"])
     q = read_ply(files["refined.ply"])
     assert {int(x) for x in np.unique(q["segment"])} == {x["segment"] for x in ph.refined}
     n = json.loads(files["numbers.json"])
-    assert n["schema"] == "live-result/0.1" and n["digest"] == res["digest"] and n["accuracy"]["status"] == "OK" and n["every_kth_point"] == {"map.ply": 1, "refined.ply": 1}
+    assert n["schema"] == "live-result/0.1" and n["digest"] == res["digest"] and n["accuracy"]["status"] == "OK" and n["every_kth_point"] == {"map.ply": 1, "map_shown.ply": 1, "refined.ply": 1}
     assert len(n["cameras"]["rows"]) == n["n_keyframes"] and len(n["cameras"]["rows"][0]) == len(n["cameras"]["columns"]) and n["engine"]["method"] == "SYN-PTS"
     assert not any(b"\xff\xd8\xff" in b for b in files.values()) and not list(Path(tmp_path).rglob("*.ply"))
 
@@ -329,7 +329,7 @@ def test_result_files_stay_below_the_limit():
     rng = np.random.default_rng(0)
     g = GlobalMap(0.01, 400_000)
     g.integrate(rng.uniform(0, 5, (200_000, 3)), np.zeros((200_000, 3), np.uint8), np.zeros(200_000, int), np.ones(200_000), 0)
-    st = SimpleNamespace(gmap=g, glob_c2w={}, keyframes=[])
+    st = SimpleNamespace(gmap=g, glob_c2w={}, keyframes=[], settings=SimpleNamespace(map=SimpleNamespace(conf_min=0.0, min_views=1)))
     f = build(st, [(k, rng.normal(size=(100_000, 3)), np.zeros((100_000, 3), np.uint8)) for k in range(4)], {}, 4 * 2 ** 20)
     assert sum(map(len, f.values())) <= 4 * 2 ** 20 and min(json.loads(f["numbers.json"])["every_kth_point"].values()) > 1
     assert set(build(None, [], {"error": "x"}, 2 ** 22)) == {"numbers.json"}

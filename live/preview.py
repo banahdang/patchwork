@@ -130,10 +130,13 @@ class Previewer:
         frames = [p for p in st.keyframes if p.frame_id in st.glob_c2w][-w.preview_anchors:] + new
         ids = [int(p.frame_id) for p in new]
         fp0, self.caller.frame_points_max = self.caller.frame_points_max, self.budget(len(frames))
+        g0 = self.caller.frame_grid_max
+        if st.settings.map.align != "points":
+            self.caller.frame_grid_max = 0  # L-011: the depth for a mesh comes from the windows only
         try:
             res = self.caller.call(frames, PREVIEW_INDEX + len(st.previews))
         finally:
-            self.caller.frame_points_max = fp0
+            self.caller.frame_points_max, self.caller.frame_grid_max = fp0, g0
         rec = {"index": len(st.previews), "after_update": len(st.windows) - 1, "frame_ids": [int(p.frame_id) for p in frames], "new_frames": ids,
                "status": res.status, "timing_s": res.timing}
         stages = {k: float(res.timing.get(k, 0.0)) for k in STAGES}

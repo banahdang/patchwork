@@ -37,6 +37,7 @@ from typing import Optional
 import numpy as np
 
 from live import anchors as anc
+from live import mesh
 from live.controls import Settings
 from live.keyframes import KeyframeSelector
 from live.map import GlobalMap, agreement, align_window, frame_ranges, grid_by_frame, window_new_frames
@@ -76,6 +77,8 @@ class LiveState:
     previews: list = field(default_factory=list)  # L-008: one record per preview call (live.preview)
     provisional: dict = field(default_factory=dict)  # frame_id -> points not confirmed by a window yet; replaced, never changed in place
     first_c2w: dict = field(default_factory=dict)  # frame_id -> pose of its first preview
+    keep_depth: bool = False  # L-011: keep the depth lattice of every keyframe for a mesh after the stream (live.mesh); the map never reads it
+    depth: dict = field(default_factory=dict)  # frame_id -> {z, cam} in the global frame
     raw: list = field(default_factory=list)  # L-003: per window {ids, new, c2w, ranges, grid, align}: evaluation only (live.diagnose)
 
 
@@ -133,6 +136,10 @@ def apply_window(state: LiveState, res: WindowResult, frames: list, update: int,
             state.frame_range[f] = rng_g[f]
     if s.map.align == "points":
         state.frame_grid.update(grid_by_frame(res.grid, new, a))
+    if state.keep_depth:
+        state.depth.update(mesh.take(res.grid, new, res.c2w, a))
+        if s.map.align != "points":
+            res.grid = None  # large, and ``raw`` below would keep every window's
     if s.window.anchors:
         ok = m & (score > 0)
         for f in new:
@@ -187,12 +194,13 @@ def window_frames(st: LiveState, end: int) -> tuple[list, dict]:
 
 def run_live(source: StreamSource, settings: Settings, caller: WindowCaller, snapshot_cap: int = SNAPSHOT_POINTS,
              keep_points: bool = False, scheduler=None, t1_model_s: Optional[float] = None, on_update=None,
-             on_preview=None, publisher=None) -> LiveState:
+             on_preview=None, publisher=None, keep_depth: bool = False) -> LiveState:
     """``scheduler``: called with the LiveState -> SegmentScheduler (T2 beside the stream). ``t1_model_s``: tests and examples
     only: a full window costs this many MODELLED seconds on the virtual clock instead of the measured time. ``on_update(state, index)``
     (L-007) is called in this thread after every update that leaves a non-empty map (map, record and snapshot are in the state); it must only read. ``on_preview(state, record)`` (L-008): the same after every preview,
-    the provisional points are in ``state.provisional``. ``publisher`` (``live.publish.Publisher``) builds the messages of the replay."""
-    st = LiveState(settings, keep_points=keep_points)
+    the provisional points are in ``state.provisional``. ``publisher`` (``live.publish.Publisher``) builds the messages of the replay.
+    ``keep_depth`` (L-011): keep what ``live.mesh`` needs; the caller must be asked for a pixel lattice (``frame_grid_max``)."""
+    st = LiveState(settings, keep_points=keep_points, keep_depth=keep_depth)
     sel = KeyframeSelector(settings.keyframes)
     sched = scheduler(st) if scheduler else None
     st.scheduler = sched

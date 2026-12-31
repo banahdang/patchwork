@@ -23,6 +23,7 @@ from typing import Optional
 import numpy as np
 
 from contracts import conventions as cv
+from live.mesh import SIZE_RANGE
 from live.net import ACCEPTED_VERSIONS, PROTOCOL, PROTOCOL_VERSION
 
 MAX_HEADER = 1 << 20
@@ -35,7 +36,10 @@ MODES = ("gum", "webxr", "synthetic", "upload")  # getUserMedia | WebXR camera-a
 SOURCES = ("camera", "video", "images")  # L-010
 PACES = ("real", "max")  # of a video: as fast as it was filmed | as fast as it goes
 MAX_MEDIA_MS = 86_400_000.0  # a day
-OPTIONS = ("preset", "refine", "compare", "result")  # of hello.options; what a value may be is up to the server (live.net.server.LiveServer.choose)
+OPTIONS = ("preset", "refine", "compare", "result", "mesh", "mesh_mm")  # of hello.options; what a value may be is up to the server (live.net.server.LiveServer.choose)
+
+
+MESHES = ("off", "surface", "print")  # L-011: options.mesh
 
 
 class ProtocolError(ValueError):
@@ -169,6 +173,14 @@ def check_options(o) -> dict:
     if any(k not in OPTIONS for k in o):
         raise OptionError("options", "options: unknown option", OPTIONS)
     for k, v in o.items():
+        if k == "mesh":
+            if v not in MESHES:  # also a list: never hashed
+                raise OptionError(k, "options.mesh: not a known kind", MESHES)
+            continue
+        if k == "mesh_mm":
+            if _opt_num(o, k, *SIZE_RANGE) is None:
+                raise OptionError(k, "options.mesh_mm: longest edge in mm, a number within the limits", SIZE_RANGE)
+            continue
         if not isinstance(v, str if k == "preset" else bool):
             raise OptionError(k, f"options.{k}: must be {'a name' if k == 'preset' else 'true or false'}", () if k == "preset" else (True, False))
     return dict(o)

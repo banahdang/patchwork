@@ -33,7 +33,7 @@
 #
 # L-007 settings (STAGE=serve):
 #   SERVE_MODE=cpu|gpu     cpu = synthetic stand-in (checks camera, transport and page; the 3D is NOT the camera's), gpu = LIVE_METHOD
-#   SERVE_MINUTES=30       time for phones after the self check; 0 = self check only
+#   SERVE_MINUTES=10       time for phones after the self check; 0 = self check only
 #   JOB_TIMEOUT_MIN=60     the platform timeout of this job: everything ends 6 min before it
 #   SERVE_SESSION_S=300    longest session   SERVE_T2=0  1 = refine segments in the pauses of T1, the rest after the session (one more GPU process)
 #   SERVE_T2_WAIT_S=1      while somebody films, a refinement piece without an answer for this long is given up and T2 is off for that session
@@ -311,7 +311,7 @@ if [ "$LIVE_PLAN" = 1 ]; then
   BOOT_ARGS+=(--no-weights)   # only the live method's weights are fetched (step live_weights)
 fi
 if [ "$SERVE_PLAN" = 1 ]; then
-  SERVE_MINUTES="${SERVE_MINUTES:-30}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"; SERVE_T2_WAIT_S="${SERVE_T2_WAIT_S:-1}"
+  SERVE_MINUTES="${SERVE_MINUTES:-10}"; JOB_TIMEOUT_MIN="${JOB_TIMEOUT_MIN:-60}"; SERVE_SESSION_S="${SERVE_SESSION_S:-300}"; SERVE_T2="${SERVE_T2:-0}"; SERVE_ACCURACY="${SERVE_ACCURACY:-0}"; SERVE_T2_WAIT_S="${SERVE_T2_WAIT_S:-1}"
   SERVE_PUBLIC="${SERVE_PUBLIC:-cloudflared}"; SERVE_PRESETS="${SERVE_PRESETS-preview,balanced,precise}"
   # sha256 from the release notes of cloudflare/cloudflared 2026.10.7 (2026-10-30)
   CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.10.7}"

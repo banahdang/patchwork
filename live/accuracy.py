@@ -13,6 +13,13 @@ L-005, where a reference existed, the batch itself was 0.17 to 0.31 % of the pat
 * ``repeat`` (L-010): the batch once more on every second of its frames, compared with the batch itself. If the batch disagrees with itself about as much as with the
   live run, the pictures do not determine the camera path well enough (little movement, few details), and joining the windows is not to blame. Only when there is time left.
 
+* ``reference_stable`` (L-011): may the disagreement be read at all? True only if ``repeat`` ran and the batch agrees with itself within ``STABLE``; False = the reference itself
+  moves too much (``reference_check`` says which number); None = not measured. The limits are chosen, not measured: well below the 1.1 to 1.5 % and 2.2 to 2.8 degrees
+  of the sessions of 12-28, above the 0.4 degrees of a steady model in the simulation of L-010. False does not say that the live map is right or wrong. The second batch
+  call has only every second picture, so with a fast turning camera it is the harder one of the two: the check is on the strict side.
+* ``repeat.rotation_deg``: the RMS ``are_deg`` is ruled by single frames (one camera of 30 turned by 163 degrees alone gives 29.8); median, p90, max and ``rows`` tell one flipped camera
+  from a path that is off everywhere.
+
 More than ``max_frames`` keyframes: an even sample for the batch (first and last included); the map comparison then reads batch -> live only.
 """
 
@@ -25,12 +32,40 @@ import numpy as np
 SCHEMA = "live-accuracy/0.1"
 NOTE = "라이브와 배치(같은 모델, 같은 사진을 한 번에 계산)의 불일치다. 기준값과 비교한 정확도가 아니다. 둘이 같이 틀리면 드러나지 않는다."
 MIN_FRAMES = 5
+STABLE = {"ate_pct": 0.5, "ate_pct_of_scene": 5.0, "are_deg": 2.0}  # batch against itself, at most
+FLIPPED_DEG = 30.0
 
 
 def sample(ids: list, n: int) -> list:
     if len(ids) <= n:
         return list(ids)
     return [ids[i] for i in np.unique(np.linspace(0, len(ids) - 1, n).round().astype(int))]
+
+
+def per_frame(a: dict, b: dict, scene: float) -> dict:
+    """Two sets of poses of the same frames, camera by camera: angle after one common rotation (the median-based one: a few flipped cameras do not turn the others) and
+    distance after one Sim3."""
+    from recon.eval.metrics.pose import align, angles_deg, chordal_rotation
+
+    ids = sorted(set(a) & set(b))
+    A, B = np.stack([a[f] for f in ids]), np.stack([b[f] for f in ids])
+    keep = np.ones(len(ids), bool)
+    for _ in range(5):
+        R = chordal_rotation(A[keep, :3, :3], B[keep, :3, :3])
+        ang = angles_deg(np.einsum("nji,njk->nik", np.einsum("ij,njk->nik", R, A[:, :3, :3]), B[:, :3, :3]))
+        keep = ang <= max(3.0 * float(np.median(ang)), 1e-3)
+    d = np.linalg.norm(align(A, B, "sim3").apply_points(A[:, :3, 3]) - B[:, :3, 3], axis=1)
+    pct = 100.0 * d / scene if scene else np.zeros(len(d))
+    return {"rotation_deg": {"median": float(np.median(ang)), "p90": float(np.percentile(ang, 90)), "max": float(ang.max()), "n_over_30": int((ang > FLIPPED_DEG).sum())},
+            "columns": ["frame_id", "rotation_deg", "centre_pct_scene"], "rows": [[int(f), round(float(x), 2), round(float(y), 2)] for f, x, y in zip(ids, ang, pct)]}
+
+
+def reference_check(repeat: dict) -> tuple:
+    """-> (True | False | None, details)."""
+    if repeat.get("status") != "OK" or repeat.get("ate_pct") is None:
+        return None, {"limits": STABLE, "over": None, "why": "not measured: " + str(repeat.get("why") or repeat.get("status"))}
+    over = [k for k, v in STABLE.items() if repeat.get(k) is None or repeat[k] > v]
+    return not over, {"limits": STABLE, "over": over, "why": "the batch does not agree with itself on these pictures" if over else "the batch agrees with itself"}
 
 
 def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
@@ -43,7 +78,7 @@ def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
     out = {"schema": SCHEMA, "status": "OK", "note": NOTE, "reference": "batch = one call of the same model on the same frames (NOT ground truth)"}
     ids = sorted(st.glob_c2w) if st is not None else []
     if len(ids) < MIN_FRAMES:
-        return {**out, "status": "SKIPPED", "why": f"fewer than {MIN_FRAMES} keyframes in the map"}
+        return {**out, "status": "SKIPPED", "reference_stable": None, "why": f"fewer than {MIN_FRAMES} keyframes in the map"}
     accel, caller.accel = caller.accel, ""  # as the batch of live.run: the plain wrapper
     n, tries = max_frames, []
     try:
@@ -59,7 +94,7 @@ def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
         caller.accel = accel
     out.update(n_keyframes=len(ids), n_batch=len(use), sampled=len(use) < len(ids), tries=tries, batch_timing_s=b.windows[-1].get("timing_s"))
     if status != "OK":
-        return {**out, "status": "FAILED", "why": f"batch call: {status}", "seconds": time.perf_counter() - t0}
+        return {**out, "status": "FAILED", "why": f"batch call: {status}", "reference_stable": None, "seconds": time.perf_counter() - t0}
     m = trajectory_metrics({f: st.glob_c2w[f] for f in use}, b.glob_c2w)
     scene = float(b.scene_scale or 0.0)
     out["trajectory"] = None if m is None else {
@@ -88,10 +123,11 @@ def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
         m2 = trajectory_metrics(r.glob_c2w, b.glob_c2w) if r.windows[-1]["status"] == "OK" else None
         lv = trajectory_metrics({f: st.glob_c2w[f] for f in half}, b.glob_c2w)
         out["repeat"] = {"status": r.windows[-1]["status"], "n": len(half), **({} if m2 is None or lv is None else {
-            "ate_pct": m2["ate_pct"], "are_deg": m2["are_deg"], "live_same_frames": {"ate_pct": lv["ate_pct"], "are_deg": lv["are_deg"]}}),
+            "ate_pct": m2["ate_pct"], "ate_pct_of_scene": 100.0 * m2["ate_sim3"] / scene if scene else None, "are_deg": m2["are_deg"], **per_frame(r.glob_c2w, b.glob_c2w, scene), "live_same_frames": {"ate_pct": lv["ate_pct"], "are_deg": lv["are_deg"]}}),
             "definition": "batch on every second frame against the batch on all of them, at the common frames; live_same_frames = the live run at these frames"}
     else:
         out["repeat"] = {"status": "SKIPPED", "why": "too few frames" if len(half) < MIN_FRAMES else "no time left"}
+    out["reference_stable"], out["reference_check"] = reference_check(out["repeat"])
     out["seconds"] = time.perf_counter() - t0
     return out
 
@@ -107,4 +143,4 @@ def line(name: str, r: dict) -> str:
             f"map_median={f(m.get('batch_to_live_median_pct'))}%scene map_p90={f(m.get('batch_to_live_p90_pct'))}% within_2%scene={f(m.get('batch_within_2pct'), 0)}% "
             f"path/scene={f(t.get('path_over_scene'))} batch_vs_itself={f(rp.get('ate_pct'), 3)}%/{f(rp.get('are_deg'))}deg without_joins={f((sp.get('without_joins') or {}).get('ate_pct'), 3)}%/{f((sp.get('without_joins') or {}).get('are_deg'))}deg "
             f"scale_drift_depth/path={f(sc.get('depth_drift_pct'), 1)}/{f(sc.get('path_drift_pct'), 1)}% "
-            f"took={f(r.get('seconds'), 1)}s (disagreement of live and batch, NOT an error against ground truth)")
+            f"reference_stable={r.get('reference_stable')} batch_rotation_median/max={f((rp.get('rotation_deg') or {}).get('median'))}/{f((rp.get('rotation_deg') or {}).get('max'))}deg took={f(r.get('seconds'), 1)}s (disagreement of live and batch, NOT an error against ground truth)")
