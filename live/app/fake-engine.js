@@ -146,7 +146,7 @@
 
   // ---------------------------------------------------------------- the server that is not there
   class FakeEngine {
-    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.modern = true; this.settings = { preset: 'preview', t2: true, accuracy: true }; this.choices = { preset: PRESETS, refine: [false, true], compare: [false, true] }; this.lastTick = performance.now(); this.timer = setInterval(() => this.tick(), 60); }
+    constructor() { this.speed = 1; this.price = 1.8; this.subs = []; this.job = null; this.failNextStart = false; this.server = { state: 'off', step: 0, spent: 0, since: 0, left: 0, prep: 0 }; this.modern = true; this.settings = { preset: 'preview', t2: true, accuracy: true }; this.choices = { mesh: ['off', 'surface', 'print'], preset: PRESETS, refine: [false, true], compare: [false, true] }; this.lastTick = performance.now(); this.timer = setInterval(() => this.tick(), 60); }
     close() { clearInterval(this.timer); this.job = null; this.subs = []; }
     on(fn) { this.subs.push(fn); }
     emit(type, data) { for (const f of this.subs) f(type, data); }
@@ -162,6 +162,7 @@
       this.job = { o, t: -pre, pre, i: 0, sim: simulate({ ...o, seconds: o.kind === 'camera' ? 300 : o.seconds }), hold: 0, conn: 'ok', stopped: o.kind !== 'camera' };
       this.phase(pre ? 'upload' : 'map'); return this.job;
     }
+    async take(res) { return window.LiveMesh.example(res.mesh, res.fail); } // the example house of mesh.js, made up like the rest
     phase(p) { if (this.job.phase !== p) { this.job.phase = p; this.emit('phase', { proposed: true, phase: p }); } }
     longest(kind, pace, fps) { return pace === 'max' ? Math.min(600, Math.floor(1500 / fps)) : 300; }
     stop() { const j = this.job; if (!j || j.ended) return; if (j.t < 0) return this.cancel('user'); if (j.o.kind !== 'camera' && j.t >= j.sim.span) return; j.ended = j.stopped = true; j.o.seconds = Math.max(3, j.t * j.sim.rate); j.sim = simulate(j.o); j.i = 0; while (j.i < j.sim.events.length && j.sim.events[j.i].t <= j.t) j.i++; }
@@ -174,7 +175,7 @@
       if (kind === 'error') this.send({ t: j.t, msg: { ...j.sim.final, type: 'final', error: '3D 계산이 멈췄습니다 (시안에서 일부러 낸 오류)', stopped_by: 'server' } });
       return true;
     }
-    send(e) { this.emit('message', e); if (e.msg && e.msg.type === 'final') { const j = this.job; j.phase = 'done'; this.job = null; this.emit('phase', { proposed: true, phase: 'done' }); } }
+    send(e) { const o = this.job && this.job.o; if (e.msg && e.msg.type === 'final' && !e.msg.error && o.mesh && o.mesh !== 'off') { e.msg = { ...e.msg, result: { id: 'fake', mesh: o.mesh, fail: this.failMesh, files: [], expires_s: 600 } }; this.failMesh = false; } this.emit('message', e); if (e.msg && e.msg.type === 'final') { const j = this.job; j.phase = 'done'; this.job = null; this.emit('phase', { proposed: true, phase: 'done' }); } }
     tick() {
       const n = performance.now(), dt = Math.min(1, (n - this.lastTick) / 1000) * this.speed; this.lastTick = n;
       const s = this.server;
