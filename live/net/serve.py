@@ -358,8 +358,8 @@ class Serve:
     def __init__(self, a):
         self.a, self.t0 = a, time.time()
         self.run_dir, self.public = Path(a.run), Path(a.run) / "public"
-        self.key = secrets.token_urlsafe(12)
-        self.log = Log(self.public / "serve.log", self.key)
+        self.key = self._new_key()
+        self.log = self._new_log()
         self.stop = asyncio.Event()
         self.srv: Optional[LiveServer] = None
         self.tunnel = None
@@ -372,6 +372,17 @@ class Serve:
         self.upload_lock = asyncio.Lock()
         self.end = None
         self.why_end = None
+
+    # what live.net.space does differently (S-001)
+    def _new_key(self) -> str:
+        return secrets.token_urlsafe(12)
+
+    def _new_log(self):
+        return Log(self.public / "serve.log", self.key)
+
+    def _net(self) -> dict:
+        """More fields of the server's configuration."""
+        return {}
 
     @property
     def phone_url(self) -> str:
@@ -434,7 +445,8 @@ class Serve:
         return n, len(f) - n
 
     # ------------------------------------------------------------------
-    async def _serve(self) -> str:
+    async def _up(self) -> tuple:
+        """Server and model. -> (the synthetic scene, port, what failed or None)."""
         a, loop = self.a, asyncio.get_running_loop()
         syn = await loop.run_in_executor(None, synthetic, self.run_dir / "live" / "_synthetic", 2000)
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
@@ -442,7 +454,7 @@ class Serve:
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
                            max_frames=min(1500, int(a.max_session_s * 5)), uploads="maps" if a.repo else "none", mesh=not a.no_mesh, mesh_timeout_s=a.mesh_timeout_s, presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
                            started_at=a.job_start or self.t0, price_per_h=a.price_per_h, app_dir=a.app, call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
-                           t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s)
+                           t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s, **self._net())
         self.srv = LiveServer(cfg)
         self.srv.ends_at = a.hard_end or None  # known better after the self check
         port = await self.srv.start()
@@ -452,7 +464,7 @@ class Serve:
             if self.srv.load_error:
                 self.log(f"MODEL=fail({self.srv.load_error})")
                 self._tail(self.run_dir / "live" / "_work" / "resident_worker.log")
-                return "model"
+                return syn, port, "model"
             await asyncio.sleep(0.2)
         su = self.srv.caller.startup
         self.log(f"MODEL=ready ({time.monotonic() - t:.0f} s, load {su.get('load_s')} s, warm-up {su.get('warmup_s')} s, warm-up error {su.get('warmup_error')})")
@@ -460,6 +472,13 @@ class Serve:
         self.log(f"ACCEL={accel_text(accel_report(ws.accel, [{'worker': c} for c in (su.get('accel_warmup') or {}).get('calls', [])], self.srv.caller.accel_off))}")
         t2 = "off" if not a.t2 else f"off({self.srv.refiner_error})" if self.srv.refiner is None else f"on({self.srv.refiner.ready.get('backend')}, warm-up {self.srv.refiner.ready.get('warmup_s') or 0:.0f} s{', warm-up error ' + str(self.srv.refiner.ready['warmup_error'])[:200] if self.srv.refiner.ready.get('warmup_error') else ''})"
         self.log(f"SETTINGS=window {ws.window} stride {ws.stride} preview {ws.preview or 'off'} preview_first {ws.preview_first or 'off'} late_policy {ws.late_policy} t2 {t2} accuracy {'on' if a.accuracy else 'off'} session_presets {'+'.join(self.srv.preset_names())} commit {self.srv.commit}")
+        return syn, port, None
+
+    async def _serve(self) -> str:
+        a = self.a
+        syn, port, bad = await self._up()
+        if bad:
+            return bad
         self._sink = asyncio.create_task(self._sessions())
         self.tunnel = LocalAddress(port) if a.public == "local" else Tunnel(a.cloudflared, port, self.log, self.run_dir / "logs" / "cloudflared.txt")
         for k in range(2):
@@ -484,9 +503,7 @@ class Serve:
                 self.tunnel.protocols = self.tunnel.protocols[::-1]
         await asyncio.wait_for(self.srv.results.join(), 60)  # the check's own numbers are written before phones are counted
         self.checked = self.told = True
-        for d in (self.run_dir / "live" / "_synthetic").iterdir():  # the made-up scene: from here on only its poses are needed (stand-in method)
-            if d.is_dir():
-                shutil.rmtree(d, ignore_errors=True)
+        self._drop_synthetic()
         if a.minutes:
             self._tell()
             await self._upload()
@@ -503,6 +520,11 @@ class Serve:
         await self._watch()
         self.why_end = self.why_end or "time is up"
         return "ok"
+
+    def _drop_synthetic(self) -> None:
+        for d in (self.run_dir / "live" / "_synthetic").iterdir():  # the made-up scene: from here on only its poses are needed (stand-in method)
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
 
     def _tail(self, p: Path, n: int = 30) -> None:
         if p.is_file():

@@ -123,6 +123,14 @@ class ServerConfig:
     mesh: bool = True  # sessions may ask for a mesh (options.mesh)
     mesh_timeout_s: float = 60.0  # after that it is given up; the photos stay that much longer at most
     max_mesh_bytes: int = 40 * 2 ** 20  # besides ``max_result_bytes``
+    # S-001: behind a platform's proxy (live.net.space). The defaults are a server as before
+    root_to_app: bool = False  # "/" leads to /app/
+    shared_address: bool = False  # every client seems to come from the proxy's address, and cf-connecting-ip is whatever a client writes: count wrong keys together, never lock out the right key
+    origins: tuple = ()  # pages of these addresses may read the answers (CORS), e.g. the entrance that switched this GPU on
+    connect: tuple = ()  # addresses the page may ask besides its own (content policy)
+    framed_by: Optional[str] = None  # who may show the pages in a frame (frame-ancestors); None = not said
+    space: Optional[str] = None  # entrance | engine, told in /healthz
+    switch: object = None  # live.net.gpu.GpuSwitch: GET / POST /api/gpu
     uploads: str = "none"  # what leaves this machine after a session (live.net.serve): none | metrics | maps (numbers and the point map). Never photos, never a mesh
 
 
@@ -779,6 +787,11 @@ class LiveServer:
         self._n_tcp = self._n_pending = 0
         self._pending: dict = {}  # address -> connections without a valid hello
         self.guard = AuthGuard(cfg.auth_fails)
+        self.headers = HEADERS
+        if cfg.connect:
+            self.headers = self.headers.replace("connect-src 'self'", "connect-src 'self' " + " ".join(cfg.connect))
+        if cfg.framed_by:
+            self.headers = self.headers.replace("Content-Security-Policy: ", f"Content-Security-Policy: frame-ancestors {cfg.framed_by}; ")
         self.instance = secrets.token_hex(4)  # /healthz: is this public address really this server?
         self.finals: dict = {}  # resume key -> final message of a finished session
         self.results: asyncio.Queue = asyncio.Queue()  # (session, result) of every finished session
@@ -842,7 +855,7 @@ class LiveServer:
             "v": PROTOCOL_VERSION, "accepts": list(ACCEPTED_VERSIONS), "commit": self.commit, "instance": self.instance, "state": state, "error": self.load_error,
             "now": now, "started_at": self.started_at, "up_s": up, "ends_at": self.ends_at, "left_s": self.left_s(), "idle_s": 0.0 if s is not None else now - self.last_used,
             "price_per_h": c.price_per_h, "spent_usd": None if c.price_per_h is None else c.price_per_h * up / 3600.0, "spent_is": "estimate: price x time since the start, not the bill",
-            "method": c.method, "stand_in": self.stand_in(), "uploads": c.uploads, "settings": self.describe(c.settings, self._refines(), c.accuracy),
+            "method": c.method, "stand_in": self.stand_in(), "uploads": c.uploads, "gpu_switch": c.switch is not None, "settings": self.describe(c.settings, self._refines(), c.accuracy),
             "choices": {"preset": {k: {"window": x.window.window, "stride": x.window.stride} for k, x in ((k, c.presets.get(k, c.settings) if k != c.settings.preset else c.settings) for k in self.preset_names())},
                         "refine": [False, True] if self._refines() else [False], "compare": [False, True] if c.accuracy else [False], "result": [False, True], "mesh": list(P.MESHES) if c.mesh else ["off"],
                         "source": {"camera": ["real"], "video": list(P.PACES), "images": ["max"]}},
@@ -956,23 +969,30 @@ class LiveServer:
             parts = head[0].split(" ")
             hdr = parse_headers(head[1:])
             path = parts[1].split("?")[0] if len(parts) == 3 else ""
+            who = (w.get_extra_info("peername") or ("?",))[0]
+            who = (who if self.cfg.shared_address else hdr.get("cf-connecting-ip", who))[:64]
+            origin = hdr.get("origin")
+            w.cors = f"Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n" if origin and origin in self.cfg.origins else ""
             if path == "/ws":
                 up = upgrade_response(hdr)
                 if up is None or parts[0] != "GET":
                     return await self._http(w, 400, b"websocket upgrade expected", "text/plain")
                 w.write(up)
                 await w.drain()
-                peer = (w.get_extra_info("peername") or ("?",))[0]
-                return await self._ws(WebSocket(r, w, client=False, max_size=self.cfg.max_hello_bytes), hdr.get("cf-connecting-ip", peer)[:64])
+                return await self._ws(WebSocket(r, w, client=False, max_size=self.cfg.max_hello_bytes), who)
+            if parts[0] == "OPTIONS" and w.cors:  # the browser asks before a page of another address may send the key along
+                w.cors += "Access-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: authorization\r\nAccess-Control-Max-Age: 600\r\n"
+                return await self._http(w, 200, b"", "text/plain")
             if path.startswith("/api/"):
-                peer = (w.get_extra_info("peername") or ("?",))[0]
-                return await self._api(w, parts[0], path, parts[1].partition("?")[2], hdr, hdr.get("cf-connecting-ip", peer)[:64])
+                return await self._api(w, parts[0], path, parts[1].partition("?")[2], hdr, who, r)
             if parts[0] not in ("GET", "HEAD"):
                 return await self._http(w, 405, b"", "text/plain")
             if path == "/healthz":
                 body = json.dumps({"ready": self.ready.is_set(), "busy": self.session is not None, "error": self.load_error is not None, "v": PROTOCOL_VERSION,
-                                   "needs_key": bool(self.cfg.token), "closing": self.closing, "instance": self.instance}).encode()
+                                   "needs_key": bool(self.cfg.token), "closing": self.closing, "instance": self.instance, **({"space": self.cfg.space} if self.cfg.space else {})}).encode()
                 return await self._http(w, 200, body, "application/json", parts[0] == "HEAD")
+            if self.cfg.root_to_app and self.has_app() and path in ("/", "/index.html"):  # the browser keeps what is behind '#'
+                return await self._moved(w)
             if path in STATIC:
                 name, ctype = STATIC[path]
                 return await self._http(w, 200, (WEB / name).read_bytes(), ctype, parts[0] == "HEAD")
@@ -982,37 +1002,48 @@ class LiveServer:
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, OSError):
             w.close()
 
+    async def _moved(self, w) -> None:
+        w.write(f"HTTP/1.1 302 Found\r\nLocation: /app/\r\nContent-Length: 0\r\nConnection: close\r\n{self.headers}\r\n".encode())
+        await w.drain()
+        w.close()
+
     async def _app_file(self, w, path: str, head_only: bool) -> None:
         """Files directly in ``app_dir``, by name: no sub-folders, no other types."""
         name = path[5:] or "index.html"
         if path == "/app":  # the relative addresses of the page need the slash
-            w.write(f"HTTP/1.1 302 Found\r\nLocation: /app/\r\nContent-Length: 0\r\nConnection: close\r\n{HEADERS}\r\n".encode())
-            await w.drain()
-            return w.close()
+            return await self._moved(w)
         f = Path(self.cfg.app_dir) / name
         kind = APP_TYPES.get(f.suffix)
         if "/" in name or "\\" in name or name.startswith(".") or kind is None or f.is_symlink() or not f.is_file():
             return await self._http(w, 404, b"not found", "text/plain")
         await self._http(w, 200, f.read_bytes(), kind, head_only)
 
-    async def _api(self, w, verb: str, path: str, query: str, hdr: dict, who: str) -> None:
+    async def _api(self, w, verb: str, path: str, query: str, hdr: dict, who: str, r=None) -> None:
         """``GET /api/server``, ``GET /api/results/<id>/[<name>[?part=k]]``. Key: ``Authorization: Bearer <key>``; wrong ones count as in the hello."""
 
         async def say(code: int, o: dict):
             await self._http(w, code, json.dumps(o, ensure_ascii=False).encode(), "application/json", verb == "HEAD")
 
-        if verb not in ("GET", "HEAD"):
+        gpu = path == "/api/gpu" and self.cfg.switch is not None
+        if verb not in (("GET", "POST") if gpu else ("GET", "HEAD")):
             return await say(405, {"code": "method"})
+        if gpu and not self.cfg.token:  # it spends money: never without a key
+            return await say(401, {"code": "token", "message": "접속 열쇠 없이 켠 서버에서는 GPU를 켤 수 없습니다"})
         if self.cfg.token:
-            if self.guard.blocked(who):
+            if self.guard.blocked(who) and not self.cfg.shared_address:
                 self.counts["auth_blocked"] += 1
                 return await say(429, {"code": "too_many", "message": "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 다시 하세요"})
             kind, _, key = hdr.get("authorization", "").partition(" ")
             if kind.lower() != "bearer" or not hmac.compare_digest(key.strip().encode("utf-8", "replace"), self.cfg.token.encode()):
+                if self.guard.blocked(who):
+                    self.counts["auth_blocked"] += 1
+                    return await say(429, {"code": "too_many", "message": "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 다시 하세요"})
                 if key:  # a request without any key is a mistake, not a guess
                     self.guard.fail(who)
                     self.counts["auth_failed"] += 1
                 return await say(401, {"code": "token", "message": "접속 열쇠가 없거나 틀립니다"})
+        if gpu:
+            return await self._gpu(say, verb, hdr, r)
         if path == "/api/server":
             return await say(200, self.about())
         p = path.split("/")  # "", api, results, id, name
@@ -1032,9 +1063,27 @@ class LiveServer:
             return await self._http(w, 200, got[0], got[1], verb == "HEAD")
         await say(404, {"code": "not_found"})
 
+    async def _gpu(self, say, verb: str, hdr: dict, r) -> None:
+        """The key was right. Only a POST with ``{"action": "on", "confirm": true}`` starts anything."""
+        if verb == "GET":
+            return await say(200, await self.cfg.switch.status())
+        n = hdr.get("content-length", "")
+        if hdr.get("content-type", "").split(";")[0].strip().lower() != "application/json" or not (n.isascii() and n.isdigit()) or int(n) > 1024:
+            return await say(400, {"code": "body", "message": "a small JSON body is needed"})
+        try:
+            o = json.loads(await asyncio.wait_for(r.readexactly(int(n)), 10.0))
+            action, sure = o.get("action"), o.get("confirm") is True
+        except (ValueError, AttributeError, RecursionError):
+            return await say(400, {"code": "body", "message": "JSON"})
+        if action == "off":
+            return await say(*await self.cfg.switch.off())
+        if action == "on" and sure:
+            return await say(*await self.cfg.switch.on())
+        await say(400, {"code": "action", "message": "action: on (with confirm: true) or off"})
+
     async def _http(self, w, code: int, body: bytes, ctype: str, head_only: bool = False) -> None:
-        text = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 429: "Too Many Requests"}[code]
-        w.write(f"HTTP/1.1 {code} {text}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n{HEADERS}\r\n".encode()
+        text = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable"}[code]
+        w.write(f"HTTP/1.1 {code} {text}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n{getattr(w, 'cors', '')}{self.headers}\r\n".encode()
                 + (b"" if head_only else body))
         await asyncio.wait_for(w.drain(), 120.0)  # a client that stops reading does not hold its place for ever
         w.close()
@@ -1053,7 +1102,7 @@ class LiveServer:
             self.counts["refused_pending"] += 1
             await self._refuse(ws, "too_many", "접속이 너무 많습니다", 5)
             return None
-        if self.guard.blocked(who):
+        if self.guard.blocked(who) and not self.cfg.shared_address:
             self.counts["auth_blocked"] += 1
             await self._refuse(ws, "too_many", "틀린 열쇠로 여러 번 접속했습니다. 1분 뒤에 받은 주소를 그대로 다시 여세요")
             return None

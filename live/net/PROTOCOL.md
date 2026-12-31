@@ -187,3 +187,12 @@ JPEG 크기는 화소당 1.2비트로 **가정**했다(품질 75, 세로 4:3). �
 | 960 px | 약 104 KB | 1.7 | 2.5 | 4.1 |
 
 모델 입력이 긴 변 518 px이므로 640 px보다 크게 보내도 지금은 정확도 이득을 기대하기 어렵다(추정). 내려오는 지도는 갱신 한 번에 5천~1만 점이면 70~150 KB, 2.5초마다면 0.2~0.5 Mbit/s다(합성 장면에서 잰 크기). 상한 4만 점이면 약 1.8 Mbit/s다.
+
+## Space 방식에서 더해지는 것 (S-001)
+
+규약의 버전은 0.3 그대로다. `live.net.space`로 켠 서버에만 있고 다른 서버의 답은 전과 같다.
+
+- `/healthz`에 `space`: `entrance`(입구) 또는 `engine`(GPU). `/api/server`에 `gpu_switch`(이 서버에서 GPU를 켜고 끌 수 있는가. 모든 서버가 답한다).
+- `GET /api/gpu`(입구만, 접속 열쇠 필요): `state` = `off`·`sleeping`·`asked`·`building`·`starting`·`on`·`error`·`unknown`, `stage`(Hub의 원래 말), `billed`(지금 과금 중인가. 모르면 null), `billed_s`·`spent_usd`(입구가 본 시간으로 어림), `price_per_h`, `idle_min`, `max_min`, `url`, `can_switch`, `message`. **조회는 아무것도 켜지 않는다.**
+- `POST /api/gpu`(JSON): `{"action": "on", "confirm": true}` 또는 `{"action": "off"}`. `confirm`이 `true`가 아니면 400. 실패: 409(장비가 정한 것과 다름), 502(Hub가 거절·무응답), 503(토큰 없음).
+- GPU 서버는 `LIVE_ENTRANCE`로 정한 주소의 화면에만 답을 읽게 한다(CORS). 화면은 GPU 주소에 닿기 전에 매번 입구에 상태를 물어, 켜져 있을 때만 닿는다(잠든 Space를 깨우지 않으려고).

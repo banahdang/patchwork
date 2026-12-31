@@ -34,8 +34,13 @@ exec > >(tee -a "$PW_DATA/bootstrap.log") 2>&1
 log "bootstrap start (phase2=$PHASE2) on $(hostname)"
 
 # ---------------------------------------------------------------- 0. checks
-command -v nvidia-smi >/dev/null || die "nvidia-smi not found: pick an Ubuntu + CUDA image when creating the instance"
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | tee "$PW_REPORTS/_env/gpu.txt"
+if [ "${PW_IMAGE_BUILD:-0}" = "1" ]; then  # S-001: docker build on a machine without a GPU; TORCH_CUDA_ARCH_LIST says for which GPU to compile
+  [ -n "${TORCH_CUDA_ARCH_LIST:-}" ] || die "PW_IMAGE_BUILD=1 needs TORCH_CUDA_ARCH_LIST (L40S: 8.9)"
+  command -v nvcc >/dev/null || die "nvcc not found: the base image needs the CUDA compiler"
+else
+  command -v nvidia-smi >/dev/null || die "nvidia-smi not found: pick an Ubuntu + CUDA image when creating the instance"
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | tee "$PW_REPORTS/_env/gpu.txt"
+fi
 FREE_GB=$(df -BG --output=avail "$PW_HOME" | tail -1 | tr -dc '0-9')
 if [ "${FREE_GB:-0}" -lt 120 ]; then
   log "WARNING: only ${FREE_GB} GB free under $PW_HOME (recommended >= 150 GB: weights ~25 GB, envs ~30 GB, data)"

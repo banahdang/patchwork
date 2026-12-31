@@ -31,8 +31,9 @@
   const knock = (base) => new Promise((ok) => { let ws; const end = (v) => { clearTimeout(t); if (ws) { ws.onopen = ws.onerror = ws.onclose = null; ws.close(); } ok(v); }, t = setTimeout(() => end(null), 6000); try { ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws`); } catch { return end(null); } ws.onopen = () => end({}); ws.onerror = ws.onclose = () => end(null); });
 
   class RealEngine {
-    constructor({ base, key }) {
-      this.real = true; this.base = base; this.key = key; this.same = base === location.origin; this.subs = []; this.job = null;
+    // linked: a server that lets this page read its answers although it has another address (the GPU server behind the entrance). gate: may it be touched now?
+    constructor({ base, key, linked = false, gate = null }) {
+      this.real = true; this.base = base; this.key = key; this.same = base === location.origin; this.linked = linked; this.gate = gate; this.readable = this.same || linked; this.subs = []; this.job = null;
       // v: null = the server has not said it yet. info: its last answer to GET /api/server (only a page from the server itself may read it). standIn: null = not known
       this.server = { state: 'checking', v: null, needsKey: null, badKey: false, instance: null, info: null, at: null, standIn: null, maxAhead: 30 };
       this.isDrawn = () => true; this.timer = setInterval(() => this.tick(), 1000); this.wait = 0; this.used = now(); this.use = () => { if (this.resting) this.wait = 0; this.used = now(); }; for (const k of ['pointerdown', 'keydown']) addEventListener(k, this.use, true); this.vis = () => this.visible(); document.addEventListener('visibilitychange', this.vis); this.check();
@@ -55,21 +56,21 @@
     // another address: its answers may not be read from here, and the page's own rules (CSP) forbid even asking. A WebSocket is allowed: does it open?
     knock() { return knock(this.base); }
     async health() { // -> its answer; {} = something answers but it may not be read from here; null = nothing there
-      if (!this.same) return this.knock();
+      if (!this.readable) return this.knock();
       try { const r = await this.ask('/healthz'); return r.ok ? await r.json() : null; } catch { return null; }
     }
     check() { return this.checking || (this.checking = this.look().finally(() => { this.checking = null; })); }
     async look() {
-      const s = this.server, was = JSON.stringify([s.state, s.info, s.badKey]); let h = null;
-      if (!s.info) h = await this.health(); // the first time, and whenever the detailed answer failed
-      if (h) { if (h.instance != null) Object.assign(s, { v: h.v || '0.1', needsKey: h.needs_key, instance: h.instance, state: h.error ? 'failed' : h.closing ? 'closing' : !h.ready ? 'preparing' : h.busy ? 'busy' : 'on' }); else s.state = 'reachable'; } else if (!s.info) s.state = 'off';
-      if (this.same && this.modern && s.state !== 'off' && !s.badKey && (this.key || s.needsKey === false)) { // a wrong key is never tried twice: the server counts them
+      const s = this.server, was = JSON.stringify([s.state, s.info, s.badKey]); let h = null; const open = !this.gate || !!this.job || await this.gate(); if (!open) s.info = null;
+      if (!s.info && open) h = await this.health(); // the first time, and whenever the detailed answer failed
+      if (h) { if (h.instance != null) Object.assign(s, { space: h.space || null, v: h.v || '0.1', needsKey: h.needs_key, instance: h.instance, state: h.error ? 'failed' : h.closing ? 'closing' : !h.ready ? 'preparing' : h.busy ? 'busy' : 'on' }); else s.state = 'reachable'; } else if (!s.info) s.state = 'off';
+      if (open && this.readable && this.modern && s.state !== 'off' && !s.badKey && (this.key || s.needsKey === false)) { // a wrong key is never tried twice: the server counts them
         try {
           const r = await this.ask('/api/server');
           if (r.status === 401) { s.badKey = true; s.info = null; } else if (r.ok) { const i = await r.json(); Object.assign(s, { info: i, at: now(), v: i.v, instance: i.instance, standIn: !!i.stand_in, state: STATE[i.state] || 'on' }); } else s.info = null;
         } catch { s.info = null; const again = await this.health(); s.state = again ? s.state : 'off'; }
       }
-      this.wait = s.state === 'preparing' ? 3 : this.same ? POLL_S : 30;
+      this.wait = s.state === 'preparing' || (this.linked && s.state === 'off') ? 3 : this.readable ? POLL_S : 30;
       if (JSON.stringify([s.state, s.info, s.badKey]) !== was) this.emit('server', s); return s.state;
     }
     tick() { if (!document.hidden && !this.resting && (!this.job || this.server.info) && --this.wait <= 0 && !this.checking) this.check(); if (document.hidden) return; if (this.job) this.job.slow(); this.emit('tick', this.server); }
@@ -87,7 +88,7 @@
 
     // the files the server made of a finished run, in parts: { 'map.ply': ArrayBuffer, 'numbers.json': ..., 'refined.ply'? }
     async take(res, step) {
-      if (!res.id) throw new Error(res.why || '서버가 결과 파일을 만들지 못했습니다'); if (!this.same || !/^\/api\/results\/[\w-]+\/$/.test(res.path)) throw new Error('다른 주소의 화면에서는 받을 수 없습니다');
+      if (!res.id) throw new Error(res.why || '서버가 결과 파일을 만들지 못했습니다'); if (!this.readable || !/^\/api\/results\/[\w-]+\/$/.test(res.path)) throw new Error('다른 주소의 화면에서는 받을 수 없습니다');
       const out = {}, all = res.files.reduce((a, f) => a + f.parts, 0); let n = 0;
       for (const f of res.files) {
         const buf = new Uint8Array(f.bytes); let o = 0;
@@ -158,7 +159,7 @@
       const cam = !this.src, d = device(), capture = { mode: cam ? 'gum' : 'synthetic', fps: this.cap.fps, long_side: this.cap.side, quality: this.cap.quality, reference_space: null }; // 0.1 has no mode for a film: "synthetic" keeps it apart from what phones measured
       if (!this.modern) return { ...h, device: { ...d, platform: d.platform === 'desktop' ? null : d.platform }, clock: { t_ms: now(), utc_ms: Date.now() }, pose_convention: 'patchwork-gl-c2w-v1', capture };
       Object.assign(capture, { mode: cam ? 'gum' : 'upload', source: cam ? 'camera' : this.o.kind === 'photos' ? 'images' : 'video', pace: this.max ? 'max' : 'real' });
-      return { ...h, device: d, clock: { t_ms: now(), utc_ms: Date.now() }, pose_convention: 'patchwork-gl-c2w-v1', capture, options: { ...this.o.options, result: this.e.same } }; // the files can only be fetched by a page of the same address
+      return { ...h, device: d, clock: { t_ms: now(), utc_ms: Date.now() }, pose_convention: 'patchwork-gl-c2w-v1', capture, options: { ...this.o.options, result: this.e.readable } }; // the files can only be fetched by a page that may read this server's answers
     }
     onText(m, t) {
       if (m.type === 'pong') { this.rtt.push([t - m.t0 - (m.t2 - m.t1), (m.t1 - m.t0 + (m.t2 - t)) / 2]); this.text({ type: 'clock', samples: [[m.t0, m.t1, m.t2, t]] }); }
