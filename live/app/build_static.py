@@ -3,7 +3,7 @@
     python3 live/app/build_static.py <folder> [--engine 'https://*.trycloudflare.com' ...]
 
 Puts nothing anywhere: it only writes the folder (a new one, or one it made before). ``_headers`` holds the security headers of live/net/server.py plus: which addresses the
-page may talk to (``--engine``), not in a frame, not for search engines. ``_redirects`` is not needed: there is one page.
+page may talk to (``--engine``), not in a frame, not for search engines.
 The live server must be started with ``LIVE_ORIGINS=<address of this page>``, or only the live connection works, not the result files (live/net/README.md).
 """
 
@@ -38,7 +38,8 @@ def build(out: Path, engines=ENGINES) -> list:
         shutil.rmtree(out)
     out.mkdir(parents=True)
     page = (HERE / "index.html").read_text(encoding="utf-8")
-    page = page.replace("<title>", '<meta name="live-fixed" content="1">\n<meta name="robots" content="noindex, nofollow">\n<title>', 1)
+    page = page.replace("<title>", '<meta name="live-fixed" content="1">\n<meta name="robots" content="noindex, nofollow">\n'
+                        '<meta name="apple-mobile-web-app-capable" content="yes">\n<meta name="apple-mobile-web-app-title" content="3D 시험">\n<title>', 1)
     (out / "index.html").write_text(page, encoding="utf-8")
     for name in ["style.css", *re.findall(r'<script src="([\w-]+\.js)"></script>', page)]:
         shutil.copyfile(HERE / name, out / name)

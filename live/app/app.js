@@ -52,7 +52,7 @@
   const RMARK = { checking: ['preparing', '◐', '서버 확인 중'], on: ['on', '●', '서버 켜짐'], reachable: ['on', '●', '서버에 닿음'], busy: ['preparing', '◐', '다른 시험 처리 중'], preparing: ['preparing', '◐', '서버 준비 중'], closing: ['preparing', '◐', '서버가 곧 꺼짐'], off: ['off', '○', '서버에 닿지 않음'], failed: ['failed', '✕', '모델을 불러오지 못함'] };
   const rmark = (s) => `<span class="mark ${RMARK[s][0]}" aria-hidden="true">${RMARK[s][1]}</span>${RMARK[s][2]}`;
   const mark = (s) => `<span class="mark ${s}" aria-hidden="true">${MARK[s][0]}</span>`;
-  function chip() { const s = engine.server; if (engine.real) $('srvchip').innerHTML = rmark(A.run && A.run.live && A.run.server ? 'on' : s.state) + (engine.left != null && s.state !== 'off' ? ` ${mmss(engine.left)}` : ''); else $('srvchip').innerHTML = `${mark(s.state)}서버 ${MARK[s.state][1]}${s.state === 'on' ? ` ${mmss(s.left)}` : ''}`; $('livedot').hidden = !(A.run && A.run.live); drawMode(); }
+  function chip() { const s = engine.server; if (engine.real) $('srvchip').innerHTML = rmark(A.run && A.run.live && A.run.server ? 'on' : s.state) + (engine.left != null && s.state !== 'off' ? ` ${mmss(engine.left)}` : ''); else if (modeNow() === 'none') $('srvchip').textContent = ''; else $('srvchip').innerHTML = `${mark(s.state)}서버 ${MARK[s.state][1]}${s.state === 'on' ? ` ${mmss(s.left)}` : ''}`; $('livedot').hidden = !(A.run && A.run.live); drawMode(); }
   function drawHome() { drawServer(); drawRecent(); }
   function drawServer() {
     if (engine.real) return drawRealServer(); if (modeNow() === 'none') return drawJoin();

@@ -245,7 +245,7 @@ def test_examples_to_click(page_file, tmp_path):
             wide(p)
             shot(p, f"갤러리1_목록_{name}")
             p.click("#galsafe summary")
-            assert "사파리를 쓴 날이 7일" in p.inner_text("#galsafe") and "시크릿" in p.inner_text("#galsafe")
+            assert "사파리를 쓴 날이 7일 쌓이면" in p.inner_text("#galsafe") and "시크릿" in p.inner_text("#galsafe")
             wide(p)
             p.evaluate("document.getElementById('galsafe').scrollIntoView()")
             shot(p, f"갤러리5_보관과백업_{name}")
@@ -654,7 +654,7 @@ def test_film_of_a_server_and_then_without_it(world, tmp_path):  # noqa: F811
             tidy(p)
             p.click("#opts [value=max]")
             p.click("#upgo")
-            until(p, "!LIVE.A.run.live", 150)
+            until(p, "LIVE.A.run && !LIVE.A.run.live", 150)
             if p.evaluate("LIVE.A.run.bundle.state") == "getting":
                 assert p.evaluate("document.getElementById('resput').disabled")
             until(p, "!document.getElementById('resput').disabled", 30)

@@ -150,6 +150,20 @@ python3 -m pytest -q live/tests/test_net_units.py live/tests/test_net_e2e.py liv
 7. 5분 촬영에서 폰의 발열·배터리·화면 꺼짐, 지도 점이 많을 때의 화면 속도.
 8. 라이브로 녹화한 세션을 GPU에서 재생했을 때 digest가 같은가.
 
+## 화면을 고정 주소에 둘 때 (F-005)
+
+서버는 지금처럼 켤 때마다 주소가 바뀌고, 화면만 정적 호스팅에 둔다.
+
+```bash
+python3 live/app/build_static.py /tmp/live_site        # 올릴 폴더. 올리지는 않는다
+LIVE_ORIGINS=https://<화면의 주소> python3 -m live.net.serve ...   # Jobs에서는 작업의 환경변수
+```
+
+- `LIVE_ORIGINS`: 이 서버의 답(`/healthz`, `/api/server`, 결과 파일)을 읽어도 되는 페이지의 주소. 쉼표로 여러 개, 정확한 주소만(`*` 없음). 비우면 전과 같이 막힌다. 모양이 틀리면 켜기 전에 끝난다. 접속 열쇠는 그대로 필요하다.
+- 없으면 그 화면에서는 실시간 연결(실제 속도로 올리기, 촬영)만 되고 결과 파일은 받지 못한다.
+- 화면의 `_headers`는 `https://*.trycloudflare.com`에만 연결을 허락한다. 다른 터널이면 `--engine`.
+- 사람은 로그의 `APP_URL=` 또는 `PHONE_URL=` 줄을 통째로 화면의 "연결 코드"에 붙여 넣는다.
+
 ## 8. Hugging Face Space로 켜기 (S-001)
 
 `python3 -m live.net.space`. 설정은 환경변수뿐이고 목록은 파일 머리에 있다. 터널이 없고 `0.0.0.0:$PORT`(기본 7860)에서 듣는다. `/`는 `/app/`으로 간다. Jobs + 터널 방식(`live.net.serve`)은 그대로다.
