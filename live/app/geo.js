@@ -48,7 +48,7 @@
   async function film(file) { // -> { where, shot } or null where nothing could be read
     let reads = 0; const end0 = file.size, bytes = async (a, b) => { if (++reads > 3000) throw new Error('too many boxes'); return new DataView(await file.slice(a, Math.min(b, end0)).arrayBuffer()); };
     async function* boxes(a, b) { while (a + 8 <= b) { const h = await bytes(a, Math.min(b, a + 16)); if (h.byteLength < 8) return; let n = h.getUint32(0), k = 8; if (n === 1) { if (h.byteLength < 16) return; n = Number(h.getBigUint64(8)); k = 16; } else if (n === 0) n = b - a; if (!(n >= k)) return; yield { t: T(h, 4), a: a + k, b: Math.min(b, a + n), whole: a + n <= b }; a += n; } }
-    const small = (x) => x.b - x.a <= 1e6 && x.b > x.a, out = { where: null, shot: null }; let header = null, made = null, exact = null, loose = null, acc = null;
+    const small = (x) => x.b - x.a <= 1e6 && x.b > x.a, out = { where: null, shot: null }; let header = null, made = null, exact = null, loose = null, coarse = null, acc = null;
     async function tags(x) { // Apple's list of names and values. QuickTime's "meta" begins with its first box, MP4's has four bytes before it
       const h = await bytes(x.a, x.a + 8), from = h.byteLength >= 8 && T(h, 4) === 'hdlr' ? x.a : x.a + 4; let names = [];
       for await (const y of boxes(from, x.b)) {
@@ -65,12 +65,13 @@
         for await (const y of boxes(x.a, x.b)) {
           if (y.t === 'mvhd' && small(y)) { const d = await bytes(y.a, Math.min(y.b, y.a + 12)), s = d.getUint8(0) === 1 ? Number(d.getBigUint64(4)) : d.getUint32(4); header = s ? sane((s - 2082844800) * 1000) : null; }
           if (y.t === 'meta') await tags(y);
-          if (y.t === 'udta') for await (const z of boxes(y.a, y.b)) { if (z.t === '\xa9xyz' && small(z)) { const d = await bytes(z.a, z.b), n = d.byteLength >= 4 ? Math.min(d.getUint16(0), d.byteLength - 4) : 0; loose = loose || (n ? iso6709(utf.decode(new Uint8Array(d.buffer, 4, n))) : null); } if (z.t === 'meta') await tags(z); }
+          if (y.t === 'udta') for await (const z of boxes(y.a, y.b)) { if (z.t === '\xa9xyz' && small(z)) { const d = await bytes(z.a, z.b), n = d.byteLength >= 4 ? Math.min(d.getUint16(0), d.byteLength - 4) : 0; loose = loose || (n ? iso6709(utf.decode(new Uint8Array(d.buffer, 4, n))) : null); } if (z.t === 'meta') await tags(z);
+            if (z.t === 'loci' && small(z)) { const d = await bytes(z.a, z.b); let o = 6; while (o < d.byteLength && d.getUint8(o)) o++; o += 2; if (o + 12 <= d.byteLength) { const q = (k) => d.getInt32(o + k) / 65536; if (q(0) || q(4)) coarse = coarse || where(q(4), q(0), { alt: q(8) || null }); } } } // 3GP's own, steps of about 2 m
         }
         break;
       }
     } catch { /* broken: what was read so far stays */ }
-    const w = exact || loose; if (w) { out.where = { ...w, h_acc: acc > 0 && acc < 1e5 ? acc : null }; } const t = made || header; if (t) out.shot = { t, src: made ? 'file' : 'file_header' }; if (out.where) out.where.t = t || null; return out;
+    const w = exact || loose || coarse; if (w) { out.where = { ...w, h_acc: acc > 0 && acc < 1e5 ? acc : null }; } const t = made || header; if (t) out.shot = { t, src: made ? 'file' : 'file_header' }; if (out.where) out.where.t = t || null; return out;
   }
 
   // ---------------------------------------------------------------- JPEG: the EXIF block at its beginning

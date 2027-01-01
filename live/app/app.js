@@ -30,7 +30,7 @@
   const modeTag = (r) => { const m = modeOf(r); return `<span class="tagm" data-mode="${m}">${MODE[m][3]}</span>`; };
   function drawMode() { // on every screen: the badge above says what is connected, the band what comes out. The result screen says it about the run it shows
     const m = modeNow(), off = engine.real && engine.server.state === 'off', live = A.run && A.run.live && A.run.kind === 'camera' && !A.run.stopped; document.body.dataset.mode = m; $('fake').textContent = m === 'unknown' ? (off ? '연결 안 됨' : engine.server.state !== 'checking' ? '모델 모름' : MODE.unknown[0]) : MODE[m][0];
-    $('band').hidden = (A.screen === 'result' && !!A.run) || (A.screen === 'capture' && live) || (m === 'unknown' && off); const html = `<b>${MODE[m][1]}</b>${MODE[m][2]}`; if ($('band').dataset.h !== html) { $('band').innerHTML = html; $('band').dataset.h = html; }
+    $('band').hidden = (A.screen === 'result' && !!A.run) || (A.screen === 'capture' && live) || (m === 'unknown' && off) || (A.screen === 'gallery' && m !== 'draft'); const html = `<b>${MODE[m][1]}</b>${MODE[m][2]}`; if ($('band').dataset.h !== html) { $('band').innerHTML = html; $('band').dataset.h = html; }
   }
 
   // ---------------------------------------------------------------- small parts
