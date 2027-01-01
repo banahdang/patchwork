@@ -17,6 +17,7 @@
   }
   // what the person pasted -> { base, key } or { error }. The key stays behind '#', it never goes into a request line
   function parseAddress(text) {
+    const found = String(text).match(/https?:\/\/[^\s"'<>]+/g); text = found ? found.find((x) => /#(t|k)=/.test(x)) || found[0] : String(text); // also a whole line of the log: APP_URL=https://...
     let u; try { u = new URL(/^[a-z]+:\/\//i.test(text.trim()) ? text.trim() : `https://${text.trim()}`); } catch { return { error: '주소 모양이 아닙니다' }; }
     const home = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname), p = new URLSearchParams(u.hash.slice(1));
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && home)) return { error: 'https로 시작하는 주소만 쓸 수 있습니다' };
@@ -32,8 +33,8 @@
 
   class RealEngine {
     // linked: a server that lets this page read its answers although it has another address (the GPU server behind the entrance). gate: may it be touched now?
-    constructor({ base, key, linked = false, gate = null }) {
-      this.real = true; this.base = base; this.key = key; this.same = base === location.origin; this.linked = linked; this.gate = gate; this.readable = this.same || linked; this.subs = []; this.job = null;
+    constructor({ base, key, linked = false, gate = null, open = false }) {
+      this.real = true; this.base = base; this.key = key; this.same = base === location.origin; this.linked = linked; this.gate = gate; this.open = open; /* F-005: that server allows this page by its LIVE_ORIGINS */ this.readable = this.same || linked || open; this.subs = []; this.job = null;
       // v: null = the server has not said it yet. info: its last answer to GET /api/server (only a page from the server itself may read it). standIn: null = not known
       this.server = { state: 'checking', v: null, needsKey: null, badKey: false, instance: null, info: null, at: null, standIn: null, maxAhead: 30 };
       this.isDrawn = () => true; this.timer = setInterval(() => this.tick(), 1000); this.wait = 0; this.used = now(); this.use = () => { if (this.resting) this.wait = 0; this.used = now(); }; for (const k of ['pointerdown', 'keydown']) addEventListener(k, this.use, true); this.vis = () => this.visible(); document.addEventListener('visibilitychange', this.vis); this.check();

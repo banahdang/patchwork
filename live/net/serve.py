@@ -57,7 +57,18 @@ URL_RE = re.compile(r"https://(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.
 CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
 EXIT = {"ok": 0, "model": 5, "tunnel": 3, "selfcheck": 4, "time": 6}
+ORIGIN_RE = re.compile(r"https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?|http://(127\.0\.0\.1|localhost):\d{1,5}")
 MIN_LEFT_S = 60.0  # no new session when less than this is left
+
+
+def allowed_origins(text: str) -> tuple:
+    """``LIVE_ORIGINS`` (F-005): the addresses whose pages may read this server's answers, e.g. the front end at a fixed address. Exact ones,
+    joined with commas; no ``*``. Empty = none, as before. The access key is needed all the same."""
+    out = tuple(dict.fromkeys(x.strip().rstrip("/") for x in text.split(",") if x.strip()))
+    for x in out:
+        if not ORIGIN_RE.fullmatch(x):
+            raise ValueError(f"LIVE_ORIGINS: {x[:100]!r} is not an address like https://name.example (no path, no *)")
+    return out
 
 
 class Log:
@@ -382,7 +393,7 @@ class Serve:
 
     def _net(self) -> dict:
         """More fields of the server's configuration."""
-        return {}
+        return {"origins": allowed_origins(os.environ.get("LIVE_ORIGINS", ""))}
 
     @property
     def phone_url(self) -> str:
@@ -789,6 +800,10 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     a.method = a.method or ("SYN-PTS" if a.mode == "cpu" else "FF-MA")
     a.device = a.device or ("cpu" if a.mode == "cpu" else "cuda")
+    try:
+        allowed_origins(os.environ.get("LIVE_ORIGINS", ""))  # a typing mistake is told before anything is started and paid for
+    except ValueError as exc:
+        ap.error(str(exc))
     return a
 
 

@@ -22,6 +22,7 @@
     <button data-go="capture"><svg viewBox="0 0 24 24"><path d="M4 7h4l2-3h4l2 3h4v12H4z"/><circle cx="12" cy="13" r="3.5"/></svg><span>촬영</span></button>
     <button data-go="result"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span>결과</span><i id="livedot" hidden>진행 중</i></button>
     <button data-go="records"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>기록</span></button>
+    <button data-go="gallery"><svg viewBox="0 0 24 24"><path d="M12 21s7-6.2 7-11.5a7 7 0 0 0-14 0C5 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg><span>갤러리</span></button>
   </nav>
   <main>
     <p id="band" role="note"></p>
@@ -61,11 +62,13 @@
           <li><b>폰을 세로로 드세요</b><span>찍는 동안 가로로 돌리지 않습니다.</span></li>
           <li><b>옆으로 천천히 움직이세요</b><span>한자리에서 돌기만 하면 3D가 잘 안 됩니다. 밝은 곳에서 30~40초가 좋습니다.</span></li>
         </ul>
+        <label class="inline keepwhere"><span><b>찍은 위치를 이 기기에 기록</b><small>갤러리의 장소 정보에 씁니다. 서버로 보내지 않습니다. 시작할 때 브라우저가 허용할지 묻습니다.</small></span><input type="checkbox" id="c-place" checked></label>
         <details class="more"><summary>촬영 설정</summary>
           <label>초당 장수<select id="c-fps"><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
           <label>사진 긴 변<select id="c-side"><option>518</option><option selected>640</option><option>960</option></select></label>
           <div id="capopts"></div>
-          <label>위치(GPS) 함께 기록<input type="checkbox" id="c-gps"></label>
+          <label>위치(GPS)를 서버로도 보내기<input type="checkbox" id="c-gps"></label>
+          <p class="note" id="capgpsnote">갤러리에 담는 데에는 필요 없습니다.</p>
           <p class="note" id="capsetnote">시안에서는 바꿔도 결과가 달라지지 않습니다.</p>
         </details>
         <p id="capwarn" class="bad" role="alert"></p>
@@ -84,7 +87,7 @@
       <div id="resempty" class="empty"><h2>아직 볼 결과가 없습니다</h2><p>영상을 올리거나 촬영하면 여기에 3D와 수치가 나옵니다.</p><button data-go="home" class="main">시험 시작하기</button></div>
       <div id="resbody" hidden>
         <div id="stage">
-          <div id="resbar"><div><h2 id="resname"></h2><p id="resstate" class="state" role="status"></p></div><button id="rescancel">그만두기</button></div>
+          <div id="resbar"><div><h2 id="resname"></h2><p id="resstate" class="state" role="status"></p></div><button id="rescancel">그만두기</button><button id="resput" class="go" hidden></button></div>
           <ol id="steps"></ol>
           <p id="mocknote" role="note" hidden></p>
           <div id="viewbox"><canvas id="view" aria-label="3D 점. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="viewhint">첫 점을 기다리는 중입니다</p>
@@ -109,6 +112,22 @@
       <div id="reclist"></div>
       <div id="compare" hidden></div>
     </section>
+    <!-- 6: F-005. Filled by gallery.js -->
+    <section id="gallery" class="screen" hidden>
+      <div id="gallist"></div>
+      <div id="galplace" hidden>
+        <div id="galhead"></div>
+        <div id="galcols">
+          <div id="galstage">
+            <p id="galnote" class="modenote" role="note" hidden></p>
+            <div id="galbox"><canvas id="gview" aria-label="3D. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="galhint"></p><div id="galbar" role="group" aria-label="무엇을 볼까요" hidden></div>
+              <div class="zoom"><button data-z="1.25" aria-label="확대">+</button><button data-z="0.8" aria-label="축소">−</button><button data-z="home" aria-label="처음 시점으로">처음</button></div></div>
+            <div id="galscans"></div>
+          </div>
+          <div id="galside"><div id="galfiles"></div><div id="galinfo"></div></div>
+        </div>
+      </div>
+    </section>
   </main>
   <p id="saving" role="status" hidden></p>
   <div id="toast" role="status"></div>
@@ -119,8 +138,11 @@
 <script src="frames.js"></script>
 <script src="engine-real.js"></script>
 <script src="store.js"></script>
+<script src="geo.js"></script>
+<script src="pack.js"></script>
 <script src="mesh.js"></script>
 <script src="gpu.js"></script>
+<script src="gallery.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
