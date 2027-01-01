@@ -213,7 +213,7 @@
         due = start + this.slip + f.ts * 1000; const late = this.src.at[i] - due; if (late > LATE_MS) { this.slip += late; this.stalls++; due += late; } this.starved = false;
         if (f.ts + this.slip / 1000 > max) { this.short = true; break; } if (now() < due) { await sleep(Math.min(50, due - now())); continue; }
         if (this.room()) await this.put(f.blob, f.w, f.h, due, this.modern ? 'replay' : 'synthetic', Math.round(f.ts * 1e6) / 1e3, this.slip); else this.dropped++; i++; this.at = i;
-        this.e.emit('progress', { phase: 'map', done: i / this.src.total, n: i, of: this.src.total });
+        if (!this.over) this.e.emit('progress', { phase: 'map', done: i / this.src.total, n: i, of: this.src.total });
       }
       this.stop();
     }

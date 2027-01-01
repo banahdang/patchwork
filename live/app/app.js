@@ -295,8 +295,9 @@
   async function endRun(why) {
     const r = A.run; if (!r || !r.live) return; r.live = false; spot(); r.why = why || ''; r.cost = r.real ? (r.price == null ? null : r.price * (Date.now() - r.at) / 3.6e6) : engine.server.spent - r.spent0; if (r.real) { const j = r.job; r.taken = Array.from(j.taken, (t) => (t - j.t0) / 1000); r.slips = j.src && !isMax(r) ? Array.from(j.slips, (t) => t / 1000) : null; r.wait = j.src ? j.waited : null; r.page = r.final ? r.final.page : j.page(); r.how = j.src ? { how: j.src.how, took_s: j.src.took, reused: j.reused, tried: j.src.tried, rate: j.src.rate, off: j.src.off, skipped: j.src.skipped, total: j.src.total } : null; r.short = j.short; if (!why && j.why) r.note = j.why; r.job = null; r.stopped = true; trim(r); } if (r.kind === 'camera') closeCamera(); chip();
     r.cut = !r.final || !!r.final.error; r.phase = 'done'; const files = r.final && !r.final.error && r.final.result; if (files) r.bundle = { state: 'getting', p: 0, until: Date.now() + 1000 * (files.expires_s || 0) }; const has = r.events.some((e) => e.buf);
-    if (has) { r.saved = await Store.put(record(r)); if (!r.saved) toast(Store.why === 'full' ? '저장 공간이 가득 차 이 기록을 저장하지 못했습니다. 창을 닫기 전에 내려받으세요' : '이 브라우저는 저장을 막아 두어, 창을 닫으면 기록이 사라집니다'); }
-    A.follow = false; if (A.screen === 'capture' || A.screen === 'result') { shown = null; go('result'); } else toast('시험이 끝났습니다. 결과 화면에서 볼 수 있습니다'); if (files) getFiles(r);
+    // said first, then saved: writing can take seconds, and until then the page would say that it is still working
+    A.follow = false; if (A.screen === 'capture' || A.screen === 'result') { shown = null; go('result'); } else toast('시험이 끝났습니다. 결과 화면에서 볼 수 있습니다');
+    if (has) { r.saved = await Store.put(record(r)); if (!r.saved) toast(Store.why === 'full' ? '저장 공간이 가득 차 이 기록을 저장하지 못했습니다. 창을 닫기 전에 내려받으세요' : '이 브라우저는 저장을 막아 두어, 창을 닫으면 기록이 사라집니다'); } if (here(r)) { A.run.saved = r.saved; if (A.screen === 'result') drawDownloads(); } if (files) getFiles(r);
   }
   const here = (r) => A.run && A.run.id === r.id && !A.run.live; // the same run, perhaps opened again from the records
   // closed before the files are here, the record would have none: said on every screen, and the browser asks where it can (not on an iPhone)
@@ -541,8 +542,8 @@
   function drawModelBar() { const t = A.run ? texts(A.run) : []; $('modelbar').hidden = !t.length; $('modelbar').innerHTML = t.length ? [['', '점'], ...t].map(([k, n]) => `<button data-m="${k}" aria-pressed="${(A.model || '') === k}">${n}</button>`).join('') : ''; }
   $('modelbar').onclick = async (e) => { const b = e.target.closest('[data-m]'), r = A.run; if (!b) return; const k = b.dataset.m; if (!k) return showModel(null); b.disabled = true; await new Promise((ok) => setTimeout(ok, 30)); const x = await loadModel(r, k); b.disabled = false; if (A.run !== r) return; if (!x) return toast('이 모델은 화면에서 볼 수 없습니다. 내려받아 여세요'); view.setMesh(x.m, x.img, x.up); showModel(k); };
   async function drawPut() { // the button that puts this run into the gallery
-    const r = A.run, el = $('resput'); if (!r || r.live || !r.events.some((e) => e.buf)) { el.hidden = true; return; } const b = r.bundle, wait = b && b.state === 'getting', s = wait ? null : await Store.scanOf(r.id); if (A.run !== r) return;
-    el.hidden = false; el.disabled = !!wait; el.textContent = wait ? `저장 중 ${Math.round(100 * b.p)}%` : s ? '갤러리에서 보기' : '갤러리에 담기'; el.title = wait ? '결과 파일을 이 기기에 저장한 뒤 담을 수 있습니다' : '';
+    const r = A.run, el = $('resput'); if (!r || r.live || !r.events.some((e) => e.buf)) { el.hidden = true; return; } const b = r.bundle, file = b && b.state === 'getting', wait = file || r.saved == null, s = wait ? null : await Store.scanOf(r.id); if (A.run !== r) return;
+    el.hidden = false; el.disabled = !!wait; el.textContent = file ? `저장 중 ${Math.round(100 * b.p)}%` : wait ? '저장 중' : s ? '갤러리에서 보기' : '갤러리에 담기'; el.title = wait ? '결과 파일을 이 기기에 저장한 뒤 담을 수 있습니다' : '';
   }
   $('resput').onclick = () => gallery.put(A.run.id);
   function drawDownloads() {

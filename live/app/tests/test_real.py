@@ -174,8 +174,7 @@ def test_film_to_record(world, tmp_path):
             assert "서버 켜짐" in home and "꺼지는 시각" in home and "$1.80" in home and "켤 때의 기본값은 10분" in home and "아직 알 수 없음" not in home, home
             left, spent = p.inner_text("#left"), float(p.inner_text("#spent")[1:])
             assert re.fullmatch(r"2[34]:\d\d", left) and 0.29 < spent < 0.32, (left, spent)  # 25 min to go, 10 min at 1.80 behind it: the server's own values
-            p.wait_for_timeout(1500)
-            assert p.inner_text("#left") != left
+            until(p, f"document.getElementById('left').textContent !== {json.dumps(left)}", 10)  # it counts down; how soon the next second shows depends on the machine
             for s in ("home", "upload", "capture", "records"):  # before anything is sent, on every screen
                 p.click(f"nav [data-go={s}]")
                 assert "이 서버는 시험용 모델입니다. 3D는 예시 건물입니다" in p.inner_text("#band") and p.inner_text("#fake") == "시험 모델 (가짜 3D)"
@@ -401,7 +400,8 @@ def test_wrong_key_no_key_and_server_gone(world, tmp_path):
             shot(p, "그만두기")
             p.click("[data-act=y]")
             until(p, "!LIVE.A.run.live")
-            assert "그만두어" in p.inner_text("#resstate") and p.evaluate("LIVE.A.run.saved") is True
+            assert "그만두어" in p.inner_text("#resstate")
+            until(p, "LIVE.A.run.saved === true", 10)
         with page_at(f"{e.url}/app/", PHONE, quiet=False) as p:  # the address was cut off before '#'
             until(p, "LIVE.engine.real")
             until(p, "LIVE.engine.server.needsKey")
@@ -420,7 +420,8 @@ def test_wrong_key_no_key_and_server_gone(world, tmp_path):
             p.wait_for_timeout(300)
             shot(p, "오류_다시잇는중")
             until(p, "!LIVE.A.run.live", 60)
-            assert "서버에 닿지 않습니다" in p.inner_text("#resstate") and p.evaluate("LIVE.A.run.saved") is True
+            assert "서버에 닿지 않습니다" in p.inner_text("#resstate")
+            until(p, "LIVE.A.run.saved === true", 10)
             shot(p, "오류_서버꺼짐")
             p.click("nav [data-go=home]")
             until(p, "LIVE.engine.server.state === 'off'")
@@ -434,6 +435,35 @@ def test_wrong_key_no_key_and_server_gone(world, tmp_path):
             p.wait_for_selector("#dlg >> text=서버에 닿지 않습니다")
     finally:
         assert port
+        e.stop()
+
+
+def test_the_end_is_shown_before_it_is_saved_and_nothing_late_changes_it(world, tmp_path):
+    """A slow store (QA int2, 7): the page said "still working" until the record was written. And what the server still sends after "stop now" is not heard."""
+    e = Engine(tmp_path / "out", world["truth"])
+    try:
+        with page_at(f"{e.url}/app/#t={KEY}", PHONE) as p:
+            until(p, "LIVE.engine.choices")
+            p.evaluate("(() => { const put = LiveStore.put; LiveStore.put = async (r) => { await new Promise((ok) => { window.write = ok; }); return put(r); }; })()")
+            pick_and_go(p, world)
+            until(p, "LIVE.A.run && LIVE.A.run.events.some(e => e.buf)")
+            p.evaluate("(() => { const j = LIVE.engine.job, hear = j.ws.onmessage, map = LIVE.A.run.events.find((e) => e.buf).buf; window.late = () => { hear({ data: JSON.stringify({ type: 'status', tracking: 'waiting', received: 1, after: 'save', rejected: {} }) }); hear({ data: map }); j.setPhase('refine'); }; })()")
+            p.click("#rescancel")
+            p.click("[data-act=y]")
+            until(p, "!LIVE.A.run.live", 10)
+            seen = "[document.getElementById('resstate').textContent, LIVE.A.run.events.length, LIVE.A.run.phase, document.getElementById('steps').hidden]"
+            first = p.evaluate(seen)
+            assert p.evaluate("LIVE.A.run.saved") is None and "그만두어" in first[0] and first[2:] == ["done", True]  # not written yet, but said
+            assert p.evaluate("document.getElementById('resput').disabled")
+            p.evaluate("window.late()")
+            p.wait_for_timeout(1500)
+            assert p.evaluate(seen) == first
+            p.click("nav [data-go=home]")  # gone on meanwhile: not pulled back when the writing is done
+            p.evaluate("window.write()")
+            until(p, "LIVE.A.run.saved === true", 10)
+            p.wait_for_timeout(300)
+            assert p.is_visible("#home") and p.evaluate("LiveStore.all().then((a) => a.length)") == 1
+    finally:
         e.stop()
 
 
