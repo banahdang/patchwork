@@ -316,7 +316,7 @@ def compact(V: np.ndarray, T: np.ndarray) -> tuple:
     return V[u], inv.reshape(-1, 3), u
 
 
-def tidy(V: np.ndarray, T: np.ndarray) -> tuple:
+def tidy(V: np.ndarray, T: np.ndarray, least: float = PIECE_FRAC) -> tuple:
     """Without triangles at edges of more than two, and without small separate pieces. -> (V, T, number of pieces taken away)."""
     for _ in range(5):
         e, n, _ = _edges(T)
@@ -328,7 +328,7 @@ def tidy(V: np.ndarray, T: np.ndarray) -> tuple:
             return V, T, 0
     n, lab = pieces(T, len(V))
     size = np.bincount(lab, areas(V, T), n)
-    keep = size >= max(PIECE_FRAC * size.sum(), 0)
+    keep = size >= max(least * size.sum(), 0)
     keep[size.argmax()] = True
     V, T, _ = compact(V, T[keep[lab]])
     return V, T, int((~keep).sum())

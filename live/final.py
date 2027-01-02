@@ -4,7 +4,7 @@ one minute, 2027-01-02). One call of the same model on frames spread over the WH
 1. **frame**: one call on up to ``per_call`` frames, evenly spread. It is the coordinate system of everything below.
 2. **fill**: the other keyframes in calls of the same kind (evenly spread too, never neighbours only), each with ``shared`` frames of the first call. The same pixels of the shared frames give the
    Sim3 into the first call's world (``live.map.robust_points_sim3``); how badly the shared frames fit then says how steady the model is on these pictures, for nothing.
-3. **settle**: all depth maps against each other at once: poses, depth scale and a slight tilt of the depth of every frame (9 numbers each) so that surfaces seen by several frames coincide
+3. **settle**: all depth maps against each other at once: poses and a smooth correction of the depth of every frame (6 + 12 numbers each) so that surfaces seen by several frames coincide
    (projective point-to-plane, robust, held near step 2 where nothing else decides). This is a global fit, not one frame after the other: a place seen again at the end pulls too.
 4. **judge**: how well the depth maps agree with each other (``harmony``: no truth needed), for the live poses and for the new ones. If the model is not steady on these pictures the live result stays,
    unless the new one is clearly more consistent. The choice and its reason are in the info.
@@ -37,7 +37,10 @@ ACCEL = "prep+mask_gpu"  # the two speed switches that do not change the numbers
 FINAL_INDEX = 800_000  # call numbers of their own
 SHARED_LIMITS = {"rotation_deg": 2.0, "centre_pct_scene": 5.0}  # RMS over the shared frames: beyond it the model is not steady
 BETTER = 0.10  # an unsteady result must be this much more consistent than the live one to be used all the same
-SIGMA = {"rot_deg": 1.0, "centre": 0.02, "scale": 0.02, "tilt": 0.015}  # how far step 3 may move things without being asked to by the surfaces (centre: share of the scene)
+KNOTS = (3, 4)  # step 3: rows and columns of the net on which the correction of a frame's depth is given (between them: linear)
+SIGMA = {"rot_deg": 0.5, "centre": 0.01, "depth": 0.015}  # how far step 3 may move things without being asked to by the surfaces (centre: share of the scene)
+
+LIVE_SIGMA = {"rot_deg": 1.5, "centre": 0.03, "depth": 0.02}  # the live poses are farther off
 
 
 class FinalError(RuntimeError):
@@ -215,7 +218,7 @@ def _normals(z: np.ndarray, cam) -> np.ndarray:
     return n
 
 
-def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: dict = SIGMA, left=lambda: np.inf, tell=lambda x: None, tilt: bool = True) -> tuple:
+def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: dict = SIGMA, left=lambda: np.inf, tell=lambda x: None) -> tuple:
     """Step 3 on a set -> (set with new ``c2w`` and ``z``, info)."""
     n, (h, w) = len(d["ids"]), d["z"].shape[1:]
     if n < 2:
@@ -232,34 +235,35 @@ def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: d
     scene = float(np.median(Z[Z > 0]))
     T = cl.cv_poses(d["c2w"])
     R, t = T[:, :3, :3].copy(), T[:, :3, 3].copy()
-    g = np.zeros((n, 3))  # depth factor of every frame: exp(g0) * (1 + g1 u + g2 v), u, v in -1..1
-    c, r = np.meshgrid(np.linspace(-1, 1, ww), np.linspace(-1, 1, hh))
+    K = KNOTS[0] * KNOTS[1]
+    M = 6 + K
+    g = np.zeros((n, K))  # depth factor of every frame: 1 + net
+    U = _net(np.linspace(0, 1, hh), np.linspace(0, 1, ww))  # (cells, K)
     rng = np.random.default_rng(0)
     pick = []
     for i in range(n):
         k = np.flatnonzero((Z[i] > 0) & np.isfinite(N[i]).all(-1))
         pick.append(np.sort(rng.choice(k, min(n_pts, len(k)), replace=False)) if len(k) else k)
     rays = [cl.rays(cam[i], hh, ww).reshape(-1, 3) for i in range(n)]
-    sg = np.r_[[np.radians(sigma["rot_deg"])] * 3, [sigma["centre"] * scene] * 3, sigma["scale"], [sigma["tilt"] if tilt else 1e-6] * 2]
+    sg = np.r_[[np.radians(sigma["rot_deg"])] * 3, [sigma["centre"] * scene] * 3, [sigma["depth"]] * K]
     R0, t0 = R.copy(), t.copy()
     who, hist, done = None, [], 0
     lim = np.geomspace(0.10, 0.02, max(2, rounds - 3))
     for it in range(rounds):
-        f = np.stack([np.exp(g[i, 0]) * (1 + g[i, 1] * c + g[i, 2] * r) for i in range(n)])
-        Zi = Z * f
+        Zi = Z * (1 + g @ U.T).reshape(Z.shape)
         if it % 4 == 0:
             G = np.tile(np.eye(4), (n, 1, 1))
             G[:, :3, :3], G[:, :3, 3] = R, t
             who = cl.partners({"ids": d["ids"], "z": Zi.astype(np.float32), "cam": cam, "c2w": np.stack([cv.cv_c2w_to_gl_c2w(x) for x in G])}, most)
         tol = lim[min(it, len(lim) - 1)]
-        H, B = np.zeros((9 * n, 9 * n)), np.zeros(9 * n)
+        H, B = np.zeros((M * n, M * n)), np.zeros(M * n)
         res = []
         for i in range(n):
             k = pick[i]
             a = (rays[i][k] * Zi[i].ravel()[k][:, None]) @ R[i].T  # from the camera's centre
             X = a + t[i]
             ni = N[i].reshape(-1, 3)[k] @ R[i].T
-            ui = np.stack([np.ones(len(k)), c.ravel()[k], r.ravel()[k]], 1)
+            ui = U[k]
             for j in who[i]:
                 Y = (X - t[j]) @ R[j]
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -283,11 +287,10 @@ def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: d
                 res.append(np.abs(rr / dj))
                 na, nb = (nj * a[e]).sum(1), (nj * b).sum(1)
                 Ji = np.concatenate([np.cross(a[e], nj), nj, na[:, None] * ui[e]], 1)
-                uj = np.stack([np.ones(len(m)), c.ravel()[m], r.ravel()[m]], 1)
-                Jj = -np.concatenate([np.cross(b, nj), nj, nb[:, None] * uj], 1)
+                Jj = -np.concatenate([np.cross(b, nj), nj, nb[:, None] * U[m]], 1)
                 # neighbouring points of a depth map err together: count a pair as about 20 independent measurements
                 wt *= min(1.0, 20.0 / len(e))
-                A, C = slice(9 * i, 9 * i + 9), slice(9 * j, 9 * j + 9)
+                A, C = slice(M * i, M * i + M), slice(M * j, M * j + M)
                 Wi, Wj = Ji * wt[:, None], Jj * wt[:, None]
                 H[A, A] += Ji.T @ Wi
                 H[C, C] += Jj.T @ Wj
@@ -297,9 +300,9 @@ def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: d
                 B[A] -= Wi.T @ rr
                 B[C] -= Wj.T @ rr
         off = np.concatenate([Rotation.from_matrix(np.einsum("nij,nkj->nik", R, R0)).as_rotvec(), t - t0, g], 1)
-        H[np.diag_indices(9 * n)] += np.tile(1 / sg ** 2, n)
+        H[np.diag_indices(M * n)] += np.tile(1 / sg ** 2, n)
         B -= (off / sg ** 2).ravel()
-        x = cho_solve(cho_factor(H), B).reshape(n, 9)
+        x = cho_solve(cho_factor(H), B).reshape(n, M)
         R = np.einsum("nij,njk->nik", Rotation.from_rotvec(x[:, :3]).as_matrix(), R)
         t, g = t + x[:, 3:6], g + x[:, 6:]
         hist.append(float(np.median(np.concatenate(res))) if res else None)
@@ -308,15 +311,21 @@ def settle(d: dict, rounds: int = 14, n_pts: int = 500, most: int = 16, sigma: d
         if left() < 0 or (it > len(lim) and np.abs(x / sg).max() < 0.02):
             break
     out = {**d, "z": d["z"].copy()}
-    c, r = np.meshgrid((np.arange(w) - step // 2) / step / (ww - 1) * 2 - 1, (np.arange(h) - step // 2) / step / (hh - 1) * 2 - 1)
+    U = _net(((np.arange(h) - step // 2) / step / max(1, hh - 1)).clip(0, 1), ((np.arange(w) - step // 2) / step / max(1, ww - 1)).clip(0, 1))
     G = np.tile(np.eye(4), (n, 1, 1))
     G[:, :3, :3], G[:, :3, 3] = R, t
     for i in range(n):
-        out["z"][i] *= (np.exp(g[i, 0]) * (1 + g[i, 1] * c + g[i, 2] * r)).astype(np.float32)
+        out["z"][i] *= (1 + U @ g[i]).reshape(h, w).astype(np.float32)
     out["c2w"] = np.stack([cv.cv_c2w_to_gl_c2w(x) for x in G])
     ang = np.degrees(np.linalg.norm(off[:, :3], axis=1))
     return out, {"rounds": done, "gap_pct_of_depth": [None if v is None else round(100 * v, 3) for v in hist], "moved_deg_median": float(np.median(ang)), "moved_deg_max": float(ang.max()),
-                 "moved_pct_scene_median": 100 * float(np.median(np.linalg.norm(off[:, 3:6], axis=1))) / scene, "pairs": int(sum(map(len, who)))}
+                 "depth_changed_pct_rms": 100 * float(np.sqrt(((g - g.mean(0)) ** 2).mean())), "moved_pct_scene_median": 100 * float(np.median(np.linalg.norm(off[:, 3:6], axis=1))) / scene, "pairs": int(sum(map(len, who)))}
+
+
+def _net(r: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """(len(r) * len(c), knots) weights of the ``KNOTS`` at rows ``r`` and columns ``c`` (both 0..1)."""
+    hat = lambda x, n: np.maximum(0, 1 - np.abs(x[:, None] * (n - 1) - np.arange(n)))  # noqa: E731
+    return np.einsum("ra,cb->rcab", hat(r, KNOTS[0]), hat(c, KNOTS[1])).reshape(len(r) * len(c), -1)
 
 
 def ndimage_median(z: np.ndarray) -> np.ndarray:
@@ -374,6 +383,11 @@ def _to_live(d: dict, live: dict) -> tuple:
     return {**d, "c2w": T, "z": (d["z"] * s).astype(np.float32)}, float(s)
 
 
+def _settled_live(live: dict, left, tell) -> tuple:
+    out, info = settle(live, left=left, tell=lambda x: tell("settle", x), sigma=LIVE_SIGMA)
+    return out, harmony(out)["score"], info
+
+
 def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: float = 0.0, tell=lambda step, x: None, reference_stable: Optional[bool] = None, grid: int = GRID) -> tuple:
     """-> (set: depth, confidence, cameras, ``c2w`` and ``c2w_live`` in the live map's world, ``metres_per_unit`` or None; info). ``tell(step, 0..1)``: progress. ``FinalError``: nothing to work with."""
     t0 = time.perf_counter()
@@ -416,11 +430,12 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
     old = harmony(live)["score"] if live is not None else None
     if live is not None:
         info.setdefault("harmony", {})["live"] = old
+    kept = None
     if new is None:
         use, why = "live", "the calculation after the session failed"
     elif old is None:
         use, why = "final", "there is no live depth to compare with"
-    elif info["steady"] is False and best["score"] < old + BETTER:
+    elif info["steady"] is False and best["score"] < max(old + BETTER, (kept := _settled_live(live, left, tell))[1]):
         use, why = "live", "the model is not steady on these pictures, and its result is not clearly more consistent than the live one"
     elif best["score"] < old - 0.02:
         use, why = "live", "the live poses fit the depth maps better"
@@ -428,9 +443,8 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
         use, why = "final", "its depth maps agree better with each other" if best["score"] > old else "as consistent as the live result and without its drift"
     info.update(used=use, why=why)
     if use == "live":
-        out, s2 = settle(live, left=left, tell=lambda x: tell("settle", x), sigma={**SIGMA, "centre": 0.03})
-        h = harmony(out)["score"]
-        info["harmony"]["live_settled"], info["settle_live"] = h, s2
+        out, h, info["settle_live"] = kept or _settled_live(live, left, tell)
+        info["harmony"]["live_settled"] = h
         out = out if h >= old else live
         metres = None
     else:
