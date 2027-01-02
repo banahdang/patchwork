@@ -99,7 +99,7 @@ def test_pack_unpack_and_bad_messages():
 
 def test_hello_checks():
     P.check_hello(hello())
-    for bad in (hello(v="0.4"), hello(mode="video"), hello(pose_convention="opencv"), hello(clock={"t_ms": 1}), {"type": "ping"}):
+    for bad in (hello(v="0.5"), hello(mode="video"), hello(pose_convention="opencv"), hello(clock={"t_ms": 1}), {"type": "ping"}):
         with pytest.raises(P.ProtocolError):
             P.check_hello(bad)
 

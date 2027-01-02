@@ -334,11 +334,13 @@ def main(argv=None) -> int:
     ap.add_argument("--pace", default="real", choices=P.PACES, help="with --source video: as fast as filmed, or as fast as it goes")
     ap.add_argument("--preset"), ap.add_argument("--no-refine", action="store_true"), ap.add_argument("--no-compare", action="store_true")
     ap.add_argument("--mesh", choices=P.MESHES, help="with --result: also a mesh"), ap.add_argument("--mesh-mm", type=float)
+    ap.add_argument("--final", action="store_true", help="the calculation after the session"), ap.add_argument("--material", action="store_true"), ap.add_argument("--mesh-options", type=json.loads, help="JSON, see PROTOCOL.md")
     ap.add_argument("--result", type=Path, help="ask for the result files and write them to this folder")
     a = ap.parse_args(argv)
     host, port, tls, key = split_url(a.url)
     opt = {**({"preset": a.preset} if a.preset else {}), **({"refine": False} if a.no_refine else {}), **({"compare": False} if a.no_compare else {}), **({"result": True} if a.result else {}),
-           **({"mesh": a.mesh} if a.mesh else {}), **({"mesh_mm": a.mesh_mm} if a.mesh_mm else {})}
+           **({"mesh": a.mesh} if a.mesh else {}), **({"mesh_mm": a.mesh_mm} if a.mesh_mm else {}),
+           **({"final": True} if a.final else {}), **({"material": True} if a.material else {}), **({"mesh_options": a.mesh_options} if a.mesh_options is not None else {})}
     ph = FakePhone(host, port, token=key, ssl=client_tls() if tls else None, source=a.source, pace="max" if a.source == "images" else a.pace, options=opt or None)
 
     async def go():
