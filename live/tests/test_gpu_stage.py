@@ -93,6 +93,7 @@ def test_live_dry_plan(tmp_path):
 
 @pytest.mark.parametrize("env,msg", [
     ({"LIVE_RUNS": "main,turbo"}, "LIVE_RUNS must be"),
+    ({"LIVE_RUNS": "final", "LIVE_FINAL_CALLS": "9"}, "LIVE_FINAL_CALLS must be"),
     ({"LIVE_RUNS_MORE": "main,"}, "LIVE_RUNS_MORE must be"),
     ({"LIVE_GRID": "10:5"}, "LIVE_GRID must be"),
     ({"LIVE_T2_STEPS": "300,"}, "LIVE_T2_STEPS must be"),
@@ -110,6 +111,20 @@ def test_live_dry_plan(tmp_path):
 def test_live_settings_are_checked(tmp_path, env, msg):
     p = _entry(tmp_path, {"STAGE": "dry", "DRY_LIVE": "1", "OUT_REPO": "x/y", "HF_TOKEN": "t", **env}, stubs=None)
     assert p.returncode == 2 and msg in p.stderr, (p.stdout, p.stderr)
+
+
+def test_the_check_of_the_final_calculation_on_cpu(tmp_path):
+    """L-012: LIVE_RUNS=final with the resident worker; only numbers and renders are staged for the upload."""
+    p = _entry(tmp_path, {"STAGE": "live", "LIVE_RUNS": "final", "LIVE_RUNS_MORE": "", "LIVE_GRID": "", "LIVE_FINAL_CALLS": "12,60", "LIVE_FINAL_QUALITY": "draft"})
+    assert p.returncode == 0, (p.stdout[-4000:], p.stderr[-2000:])
+    run = tmp_path / "home" / "run"
+    out = run / "reports" / "live" / "ffffffff" / "final"
+    r = json.loads((out / "final_check.json").read_text())
+    assert r["status"] == "OK" and r["live"]["poses"]["ate_pct"] >= 0 and r["mesh"]["final"]["surface"]["status"] == "OK" and not (out / "_work").exists()
+    from_run = subprocess.run([sys.executable, "-m", "tools.open_data.hf_upload", "--run", str(run), "--repo", "a/b", "--tag", "t", "--staging", str(tmp_path / "up"), "--dry"], cwd=REPO, capture_output=True, text=True)
+    assert from_run.returncode == 0, from_run.stderr
+    kinds = {f.suffix for f in (tmp_path / "up").rglob("*") if f.is_file()}
+    assert ".png" in kinds and not kinds & {".pwm", ".glb", ".zip", ".stl", ".jpg", ".ply", ".npz"}
 
 
 def test_live_stage_end_to_end_on_cpu(tmp_path):

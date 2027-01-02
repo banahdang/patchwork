@@ -16,6 +16,7 @@
 | 파일 | 하는 일 |
 |---|---|
 | `../mesh.py`, `../mesh_files.py` | 결과로 받는 메시와 OBJ·MTL·STL 파일(L-011) |
+| `../final.py`, `../material.py`, `../remake.py` | 끝난 뒤 정밀 재계산, 메시 재료 묶음, 재료에서 메시 다시 만들기(L-012. 설명은 `live/README.md`) |
 | `protocol.py`, `PROTOCOL.md` | 메시지 형식과 검사, 지도 차이 계산 |
 | `ws.py` | 웹소켓(RFC 6455의 필요한 부분). 표준 라이브러리와 numpy만 쓴다. HTTP와 같은 포트 |
 | `timing.py` | 시계 차이 추정, 프레임별 지연 구간 |

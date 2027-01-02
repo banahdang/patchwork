@@ -42,7 +42,7 @@ def test_server_state_needs_the_key_and_adds_up(synth, tmp_path):
         c, h, b = await g()
         a = json.loads(b)
         assert c == 200 and a["state"] == "ready" and a["session"] is None and "access-control-allow-origin" not in h and "no-store" in h["cache-control"]
-        assert a["commit"] == "abc" and a["v"] == "0.3" and a["accepts"] == ["0.1", "0.2", "0.3"]
+        assert a["commit"] == "abc" and a["v"] == "0.4" and a["accepts"] == ["0.1", "0.2", "0.3", "0.4"]
         assert 3600 <= a["up_s"] < 3700 and a["price_per_h"] == 1.8 and a["spent_usd"] == pytest.approx(1.8 * a["up_s"] / 3600) and "not the bill" in a["spent_is"]
         assert a["left_s"] is a["ends_at"] is None and a["settings"] == {"preset": "preview", "window": 10, "stride": 2, "t2": False, "preview": 4, "accuracy": False, "conf_min": 0.45, "min_views": 2}
         srv.ends_at = time.time() + 100

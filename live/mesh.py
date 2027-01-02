@@ -9,7 +9,7 @@
 * **Print**: small holes are closed (their rim is at most ``HOLE_FRAC`` of the scene wide), everything within half a wall thickness of the surface becomes solid, a base plate goes under
   it, the largest piece stays. The solid is made *well-composed* (no two voxels that touch only along an edge or at a corner), and the surface net of such a
   set is a closed 2-manifold by construction. ``check`` tests that on the result all the same; if it fails there is no print file.
-* **Size**: model units are not metres. Both are scaled so that the longest edge of the bounding box is ``size_mm`` (default 100 mm).
+* **Size**: the unit of the live map is not metres: the model's guess of the scale differs from call to call (by 37 % on one session, L-012; ``live.final`` has a better guess). Both are scaled so that the longest edge of the bounding box is ``size_mm`` (default 100 mm).
 * **Up** is estimated (``up_vector``): people hold a phone level, so the cameras' right axes are horizontal; then the closest dominant plane. Not measured.
 """
 
@@ -316,7 +316,7 @@ def compact(V: np.ndarray, T: np.ndarray) -> tuple:
     return V[u], inv.reshape(-1, 3), u
 
 
-def tidy(V: np.ndarray, T: np.ndarray) -> tuple:
+def tidy(V: np.ndarray, T: np.ndarray, least: float = PIECE_FRAC) -> tuple:
     """Without triangles at edges of more than two, and without small separate pieces. -> (V, T, number of pieces taken away)."""
     for _ in range(5):
         e, n, _ = _edges(T)
@@ -328,7 +328,7 @@ def tidy(V: np.ndarray, T: np.ndarray) -> tuple:
             return V, T, 0
     n, lab = pieces(T, len(V))
     size = np.bincount(lab, areas(V, T), n)
-    keep = size >= max(PIECE_FRAC * size.sum(), 0)
+    keep = size >= max(least * size.sum(), 0)
     keep[size.argmax()] = True
     V, T, _ = compact(V, T[keep[lab]])
     return V, T, int((~keep).sum())

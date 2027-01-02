@@ -60,6 +60,8 @@
 #       dense15 = balanced with sensitivity 0.5 (keyframes twice as often), precise = precise preset (20/9),
 #       t2 = preview without the harness's held-out frames, then live.refine (one short optimisation AFTER the stream, soft),
 #       alignpts = main with --align points, nowarm = main without warm start, drop30 = main with LIVE_DROP frame loss,
+#       final = L-012: the live run, the calculation after the session and the mesh of both, against the reference poses; numbers and renders only
+#               LIVE_FINAL_CALLS=60,100 (frames per call)  LIVE_FINAL_QUALITY=standard  LIVE_FINAL_TIMEOUT_S=900
 #       native = main with --input-long-side 0 (the same as main since L-004)
 #   LIVE_RUNS_MORE=main,seg,anchor   runs of every further scene (empty string = none)
 #   LIVE_ANCHORS=1
@@ -204,6 +206,7 @@ LIVE_WEIGHTS="${LIVE_WEIGHTS:-}"
 LIVE_CALL_TIMEOUT_S="${LIVE_CALL_TIMEOUT_S:-300}"
 LIVE_LOAD_TIMEOUT_S="${LIVE_LOAD_TIMEOUT_S:-600}"
 LIVE_RUN_TIMEOUT_S="${LIVE_RUN_TIMEOUT_S:-480}"
+LIVE_FINAL_CALLS="${LIVE_FINAL_CALLS:-60,100}"; LIVE_FINAL_QUALITY="${LIVE_FINAL_QUALITY:-standard}"; LIVE_FINAL_TIMEOUT_S="${LIVE_FINAL_TIMEOUT_S:-900}"   # L-012
 LIVE_GRID_TIMEOUT_S="${LIVE_GRID_TIMEOUT_S:-900}"
 LIVE_RUN_EST_USD="${LIVE_RUN_EST_USD:-0.05}"
 LIVE_ACCEL="${LIVE_ACCEL:-}"
@@ -282,9 +285,9 @@ if [ "$LIVE_PLAN" = 1 ]; then
   done
   [ -z "$LIVE_LAT_FIRST" ] || [ -n "$LIVE_LAT_GRID" ] || { echo "ERROR: LIVE_LAT_FIRST needs LIVE_LAT_GRID" >&2; exit 2; }
   [ -z "$LIVE_LAT_CURVE" ] || [[ "$LIVE_LAT_CURVE" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "ERROR: LIVE_LAT_CURVE must be empty or frame counts like 3,4,6,8,10 (got '$LIVE_LAT_CURVE')" >&2; exit 2; }
-  _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor)'
+  _names='(main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor|final)'
   [[ "$LIVE_RUNS" =~ ^$_names(,$_names)*$ ]] \
-    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor (got '$LIVE_RUNS')" >&2; exit 2; }
+    || { echo "ERROR: LIVE_RUNS must be a comma list of main|alignpts|preview|prevauto|prevpose|t2|dense15|precise|nowarm|drop30|native|balanced|seg|seg10|seg600|seg10x600|balseg|anchor|final (got '$LIVE_RUNS')" >&2; exit 2; }
   [ -z "$LIVE_RUNS_MORE" ] || [[ "$LIVE_RUNS_MORE" =~ ^$_names(,$_names)*$ ]] \
     || { echo "ERROR: LIVE_RUNS_MORE must be empty or a comma list like LIVE_RUNS (got '$LIVE_RUNS_MORE')" >&2; exit 2; }
   for _v in LIVE_T2_STEPS LIVE_T2_STEPS_MORE; do
@@ -300,7 +303,9 @@ if [ "$LIVE_PLAN" = 1 ]; then
   for _v in LIVE_WINDOW LIVE_STRIDE; do
     [ -z "${!_v}" ] || [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be empty or a whole number (got '${!_v}')" >&2; exit 2; }
   done
-  for _v in LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S LIVE_LAT_TIMEOUT_S LIVE_T2_TIMEOUT_S UPLOAD_TIMEOUT_S; do
+  [[ "$LIVE_FINAL_CALLS" =~ ^[1-9][0-9]{1,2}(,[1-9][0-9]{1,2})*$ ]] || { echo "ERROR: LIVE_FINAL_CALLS must be frames per call like 60,100 (got '$LIVE_FINAL_CALLS')" >&2; exit 2; }
+  case "$LIVE_FINAL_QUALITY" in draft|standard|fine) ;; *) echo "ERROR: LIVE_FINAL_QUALITY must be draft, standard or fine (got '$LIVE_FINAL_QUALITY')" >&2; exit 2 ;; esac
+  for _v in LIVE_FINAL_TIMEOUT_S LIVE_CALL_TIMEOUT_S LIVE_LOAD_TIMEOUT_S LIVE_RUN_TIMEOUT_S LIVE_GRID_TIMEOUT_S LIVE_LAT_TIMEOUT_S LIVE_T2_TIMEOUT_S UPLOAD_TIMEOUT_S; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] && [ "${!_v}" -ge 10 ] || { echo "ERROR: $_v must be whole seconds >= 10 (got '${!_v}')" >&2; exit 2; }
   done
   FRAMES="${FRAMES%%,*}"
@@ -734,6 +739,7 @@ live_args() {  # $1 = run name -> LIVE_ARGS[]
 }
 s_live_run() {  # $1 = scene folder name, $2 = run name: python -m live.run (resident worker) -> reports/live/<scene>/<name>/
   live_env
+  if [ "$2" = final ]; then s_live_final "$1"; return $?; fi
   live_args "$2"
   local rc=0 out="$PW_REPORTS/live/$1/$2"
   echo "live run $1/$2: ${LIVE_ARGS[*]}"
@@ -741,6 +747,16 @@ s_live_run() {  # $1 = scene folder name, $2 = run name: python -m live.run (res
     --runner resident --out "$out" --label "$1/$2" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" \
     "${LIVE_ARGS[@]}" || rc=$?
   live_cleanup "$out/_work" "$rc" "live.run" "$LIVE_RUN_TIMEOUT_S"
+  return $rc
+}
+s_live_final() {  # L-012: $1 = scene folder name: live poses, the calculation after the session and both meshes -> .../final/final_check.json + renders (no photos, no meshes)
+  local rc=0 out="$PW_REPORTS/live/$1/final" extra=()
+  [ -n "$LIVE_WEIGHTS" ] && extra+=(--weights "$LIVE_WEIGHTS")
+  [ -n "${LIVE_TRUTH:-}" ] && extra+=(--truth "$LIVE_TRUTH")
+  timeout --kill-after=30 "$LIVE_FINAL_TIMEOUT_S" "$FFPY" -m live.final_check --session "$LIVE_SESSION" --method "$LIVE_METHOD" --device "$LIVE_DEVICE" --runner resident --out "$out" \
+    --calls "$LIVE_FINAL_CALLS" --quality "$LIVE_FINAL_QUALITY" --call-timeout "$LIVE_CALL_TIMEOUT_S" --load-timeout "$LIVE_LOAD_TIMEOUT_S" "${extra[@]}" || rc=$?
+  live_cleanup "$out/_work" "$rc" "live.final_check" "$LIVE_FINAL_TIMEOUT_S"
+  rm -rf "$out/_work"   # the material file holds photos
   return $rc
 }
 s_live_refine() {  # $1 = scene folder name, $2 = steps: T2, short gsplat optimisation of the finished t2 run -> .../t2/t2.json, t2_compare.png

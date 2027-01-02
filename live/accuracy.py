@@ -26,6 +26,7 @@ More than ``max_frames`` keyframes: an even sample for the batch (first and last
 from __future__ import annotations
 
 import time
+from typing import Optional
 
 import numpy as np
 
@@ -68,9 +69,10 @@ def reference_check(repeat: dict) -> tuple:
     return not over, {"limits": STABLE, "over": over, "why": "the batch does not agree with itself on these pictures" if over else "the batch agrees with itself"}
 
 
-def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
+def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0, keep: Optional[dict] = None) -> dict:
     """``limit_s``: whoever calls gives up after so many seconds; the second batch call only runs if it should be done by then (0 = no limit).
-    ``st``: a finished ``LiveState``; ``caller``: its window caller (the model that is already loaded). Numbers only."""
+    ``st``: a finished ``LiveState``; ``caller``: its window caller (the model that is already loaded). Numbers only.
+    ``keep`` (L-012): gets the batch call's poses and lattice under ``first``: ``live.final`` need not make that call again."""
     from live.disagree import where
     from live.evaluate import map_agreement, run_batch, trajectory_metrics
 
@@ -93,6 +95,9 @@ def compare(st, caller, max_frames: int = 60, limit_s: float = 0.0) -> dict:
     finally:
         caller.accel = accel
     out.update(n_keyframes=len(ids), n_batch=len(use), sampled=len(use) < len(ids), tries=tries, batch_timing_s=b.windows[-1].get("timing_s"))
+    if keep is not None and status == "OK" and b.raw[-1]["grid"] is not None:
+        keep["first"] = {"ids": list(use), "c2w": b.raw[-1]["c2w"], "grid": b.raw[-1]["grid"]}
+        caller.frame_grid_max = 0  # the second call is only looked at for its poses
     if status != "OK":
         return {**out, "status": "FAILED", "why": f"batch call: {status}", "reference_stable": None, "seconds": time.perf_counter() - t0}
     m = trajectory_metrics({f: st.glob_c2w[f] for f in use}, b.glob_c2w)
