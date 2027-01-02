@@ -172,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         with hf.lock:
             hf.log.append((host, self.command, self.path, auth, self.headers.get("Origin", "")))
-            cut = hf.cut and hf.cut[0] in path and hf.cut[1] > 0
+            cut = hf.cut and hf.cut[0] in path and hf.cut[1] > 0 and (self.command == "POST" or host == "us.aws.cdn.hf.co")
             if cut:
                 hf.cut = (hf.cut[0], hf.cut[1] - 1)
         n = int(self.headers.get("Content-Length") or 0)

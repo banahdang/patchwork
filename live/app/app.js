@@ -25,7 +25,7 @@
   const longest = () => engine.longest('video', chosen('video').pace, A.opt.fps); // seconds of film for one run
 
   // ---------------------------------------------------------------- draft, test model or real
-  const MODE = { draft: ['시안 (가짜 자료)', '시안입니다. 서버가 없습니다.', '3D와 수치, 비용은 모두 지어낸 예시입니다. 올린 자료는 처리하지 않습니다.', '가짜 자료'], stand: ['시험 모델 (가짜 3D)', '이 서버는 시험용 모델입니다. 3D는 예시 건물입니다.', '사진은 진짜로 서버에 오가지만, 올리거나 찍은 것이 3D로 나오지는 않습니다.', '시험 모델'], real: ['진짜 서버', '진짜 서버입니다.', '올리거나 찍은 자료로 3D를 만듭니다.', '진짜 3D'], none: ['연결 안 됨', '서버에 연결되어 있지 않습니다.', '시험하려면 시작 화면에 연결 코드를 넣으세요. 갤러리와 기록은 그대로 볼 수 있습니다.', ''], unknown: ['서버 확인 중', '진짜 모델인지 아직 모릅니다.', '늦어도 시험을 시작하면 이 자리에 표시합니다.', '모델 모름'] };
+  const MODE = { draft: ['시안 (가짜 자료)', '시안입니다. 서버가 없습니다.', '3D와 수치, 비용은 모두 지어낸 예시입니다. 올린 자료는 처리하지 않습니다.', '가짜 자료'], stand: ['시험 모델 (가짜 3D)', '이 서버는 시험용 모델입니다. 3D는 예시 건물입니다.', '사진은 진짜로 서버에 오가지만, 올리거나 찍은 것이 3D로 나오지는 않습니다.', '시험 모델'], real: ['진짜 서버', '진짜 서버입니다.', '올리거나 찍은 자료로 3D를 만듭니다.', '진짜 3D'], none: ['서버 연결 안 됨', '서버에 연결되어 있지 않습니다.', '시험하려면 시작 화면에 연결 코드를 넣으세요. 갤러리와 기록은 그대로 볼 수 있습니다.', ''], unknown: ['서버 확인 중', '진짜 모델인지 아직 모릅니다.', '늦어도 시험을 시작하면 이 자리에 표시합니다.', '모델 모름'] };
   const modeNow = () => (!engine.real ? (fixed && !A.tour ? 'none' : 'draft') : engine.server.standIn == null ? 'unknown' : engine.server.standIn ? 'stand' : 'real'), modeOf = (r) => (!r.real ? 'draft' : !r.server ? 'unknown' : r.server.stand_in ? 'stand' : 'real');
   const modeTag = (r) => { const m = modeOf(r); return `<span class="tagm" data-mode="${m}">${MODE[m][3]}</span>`; };
   function drawMode() { // on every screen: the badge above says what is connected, the band what comes out. The result screen says it about the run it shows

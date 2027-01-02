@@ -1043,7 +1043,7 @@ def test_fixed_address_and_connection_code(world, host, tmp_path):  # noqa: F811
         asked = []
         with page_at(f"{url}/", SMALL, quiet=False) as p:
             p.on("request", lambda r: asked.append(r.url))
-            assert p.inner_text("#fake") == "연결 안 됨" and "연결 코드" in p.inner_text("#server") and p.is_hidden("#sample")
+            assert p.inner_text("#fake") == "서버 연결 안 됨" and "연결 코드" in p.inner_text("#server") and p.is_hidden("#sample")
             tidy(p)
             shot(p, "고정주소1_연결코드_폰")
             p.click("nav [data-go=gallery]")

@@ -116,8 +116,9 @@ def upload(p, nowhere=False):
     return text
 
 
-def again(p):  # reads the list again
-    p.evaluate("LiveStore && document.getElementById('on-again') ? document.getElementById('on-again').click() : null")
+def unfold(p):
+    p.wait_for_selector("#galonline")
+    p.evaluate("(() => { const d = document.getElementById('galonline'); if (d.tagName === 'DETAILS') d.open = true; })()")
 
 
 def look(p):  # the gallery list, read again from online
@@ -125,7 +126,7 @@ def look(p):  # the gallery list, read again from online
         p.click("#galback")
     p.wait_for_selector("#galonline")
     was = len([1 for x in p.hf.log if "/tree/" in x[2]])
-    p.evaluate("(() => { const d = document.getElementById('galonline'); if (d.tagName === 'DETAILS') d.open = true; })()")
+    unfold(p)
     p.click("#on-again")
     for _ in range(100):
         if len([1 for x in p.hf.log if "/tree/" in x[2]]) > was:
@@ -166,7 +167,7 @@ def test_from_one_device_to_the_other(hf, pair, tmp_path):
         b.click(".card")
         b.wait_for_selector("#galget:not([hidden])")
         t = b.inner_text("#galplace")
-        assert "온라인에만 있습니다" in t and "장소 메모" in t and "55.605000, 13.003800" in t and "시청 앞 비밀" in t and "MB" in b.inner_text("#galget")
+        assert "온라인에만 있습니다" in t and "장소 메모" in t and "55.605000, 13.003800" in t and "시청 앞 비밀" in t and "B)" in b.inner_text("#galget")
         before = len(hf.made)
         b.click("#galget")
         b.wait_for_selector("#galfiles [data-f=stl]")
@@ -418,7 +419,7 @@ def test_offline_expired_and_no_right_are_told_apart(hf, pair):
         assert a.is_disabled("#galup")
         hf.private = True
         a.click("#galback")
-        a.evaluate("document.getElementById('galonline').open = true")
+        unfold(a)
         a.click("#on-part")
         # it stops working later: the gallery of this device is still there
         join(a)
@@ -426,7 +427,7 @@ def test_offline_expired_and_no_right_are_told_apart(hf, pair):
         upload(a)
         a.context.set_offline(True)
         a.click("#galback")
-        a.evaluate("document.getElementById('galonline').open = true")
+        unfold(a)
         a.click("#on-again")
         until(a, "document.getElementById('galonline').dataset.kind === 'offline'", 30)
         assert "마지막" in a.inner_text("#gallist") or "에 본 것입니다" in a.inner_text("#galonline")
@@ -436,8 +437,14 @@ def test_offline_expired_and_no_right_are_told_apart(hf, pair):
         # deleting here what is said to be online, while that cannot be looked at: not promised
         a.click("[data-more]")
         a.click("#f-drop")
+        a.wait_for_selector("#drop-left")
+        assert a.locator("#drop-net").count() == 0
+        a.click("#dlg >> text=그대로 두기")
+        a.evaluate("LiveStore.del('r-1')")
+        a.click("[data-more]")
+        a.click("#f-drop")
         a.wait_for_selector("#drop-lost")
-        assert "확인하지 못했습니다" in a.inner_text("#drop-lost") or a.locator("#drop-left").count() == 1
+        assert "확인하지 못했습니다" in a.inner_text("#drop-lost")
         a.click("#dlg >> text=그대로 두기")
         a.context.set_offline(False)
         a.evaluate("localStorage.setItem('live-online-token', '%s')" % F.OLD)
@@ -475,14 +482,14 @@ def test_the_token_stays_where_it_belongs(hf, pair):
         q.wait_for_selector("#on-join")
         q.close()
         # forgotten in one tab: the other tab lets go of it too
-        a.evaluate("document.getElementById('galonline').open = true")
+        unfold(a)
         a.click("#on-part")
         join(a)
         q = a.context.new_page()
         q.goto(hf.url)
         q.click("nav [data-go=gallery]")
         until(q, "document.getElementById('galonline') && document.getElementById('galonline').dataset.state === 'on'", 20)
-        a.evaluate("document.getElementById('galonline').open = true")
+        unfold(a)
         a.click("#on-part")
         until(q, "document.getElementById('galonline').dataset.state === 'off'")
         q.close()
