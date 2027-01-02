@@ -101,7 +101,7 @@ def hash_hex(b):
 class FakeHF:
     """files: path -> bytes. log: every request as (host, method, path, authorization, origin). Troubles: see the attributes."""
 
-    def __init__(self, folder: Path, page: int = 7):
+    def __init__(self, folder: Path, page: int = 1000):
         self.files, self.when, self.log, self.lock, self.xorbs, self.made, self.page = {}, {}, [], threading.Lock(), {}, {}, page
         self.cut = None  # (part of a path, how many times): the line breaks in the middle of such a request
         self.delay, self.refuse, self.private, self.batches, self.site, self.headers, self.on_batch = {}, None, True, [], None, [], None
@@ -149,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         o = self.headers.get("Origin")
         if o and self.headers.get("Host") != SITE:
-            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Access-Control-Allow-Origin", "*" if ".cdn." in self.headers["Host"] else o)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Expose-Headers", "X-Repo-Commit,X-Request-Id,X-Error-Code,X-Error-Message,ETag,Link,Accept-Ranges,Content-Range")
         self.end_headers()
@@ -237,9 +237,8 @@ class Handler(BaseHTTPRequestHandler):
             at, deep, skip = path[len(api) + 5 :].strip("/"), q.get("recursive") == ["true"], int(q.get("cursor", ["0"])[0])
             with hf.lock:
                 here = sorted((p, len(b)) for p, b in hf.files.items() if not at or p.startswith(at + "/"))
-            if at and not here:
-                return self.say(404, {"error": "not found"}, more=(("X-Error-Code", "EntryNotFound"),))
-            items = [{"type": "file", "path": p, "size": n, "xetHash": "0" * 64} for p, n in here] if deep else []
+            # seen by the HUB at the real one: a folder that is not there is 200 and [], 1000 entries a page, Link rel="next" that the page may read
+            items = [{"type": "file", "path": p, "size": n, "xetHash": "0" * 64, "uploadedAt": hf.when.get(p, "2027-01-02T10:00:00.000Z")} for p, n in here] if deep else []
             items += [{"type": "directory", "path": d, "size": 0} for d in sorted({p.rsplit("/", 1)[0] for p, _ in here})] if deep else []
             more = [("Link", f'<https://huggingface.co{api}/tree/{at}?recursive=true&expand=false&cursor={skip + hf.page}>; rel="next"')] if skip + hf.page < len(items) else []
             return self.say(200, items[skip : skip + hf.page], more=more)

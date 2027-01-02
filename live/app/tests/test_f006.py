@@ -162,7 +162,8 @@ def test_from_one_device_to_the_other(hf, pair, tmp_path):
         whole = a.evaluate(SUMS, None)
         # the big files first, the entry last; all names their own
         adds = [[o["path"] for o in b_ if o["type"] == "addFile"] for b_ in hf.batches]
-        assert all("/data/" in x for x in adds[0]) and any("/list/scans/" in x for x in adds[-1]) and len(adds) == 2
+        adds = [x for x in adds if x]
+        assert "/pending/" in adds[0][0] and all("/data/" in x for x in adds[1]) and any("/list/scans/" in x for x in adds[2]) and len(adds) == 3 and not hf.names("/pending/")
         blob = b"\n".join(hf.files.values())
         assert not [s for s in SECRETS if s.encode() in blob] and b"hf_" not in blob and KEY.encode() not in blob
         # the other device
@@ -332,15 +333,41 @@ def test_stopped_and_broken_off(hf, pair):
         # broken off between the files and the entry, by a page that is closed: the other device sees nothing of it, and may clear it away after a day
         entry = [p for p in files if "/list/scans/" in p][0]
         sid = entry.split("/")[3]
-        hf.files.clear()
-        hf.files.update({k: v for k, v in files.items() if "/data/" in k})
+        up = json.loads(files[entry])["upload"]
+
+        def left(rev, **more):
+            """The data of that upload and the note that it has begun, as a page that was closed leaves them."""
+            hf.files.clear()
+            hf.files.update({k.replace(up, rev): v for k, v in files.items() if "/data/" in k})
+            note = {"schema": "patchwork-online/1", "kind": "pending", "scan_id": sid, "upload": rev, "files": sorted({k.rsplit("/", 1)[1] for k in files if "/data/" in k}), **more}
+            hf.files[f"{ROOT}/pending/{sid}/{rev}.json"] = json.dumps(note).encode()
+            hf.when.clear()
+            hf.when.update({k: "2026-12-30T10:00:00.000Z" for k in hf.files})
+
+        old = "0mf000000-" + up.split("-")[1]
+        left(up)
         look(b)
         assert b.locator(".card").count() == 0 and "스캔 0개" in b.inner_text("#galonline") and b.locator("#on-tidy").count() == 0  # it could still be under way
-        old = {re.sub(rf"/data/{sid}/[0-9a-z]{{9}}", f"/data/{sid}/0mf000000", k): v for k, v in hf.files.items()}
-        hf.files.clear()
-        hf.files.update(old)
+        left(old)
+        hf.when.clear()  # by the clock of the service it is young (the clock of the device was wrong)
+        look(b)
+        assert b.locator("#on-tidy").count() == 0
+        left(old)
         look(b)
         b.click("#on-tidy")
+        t = b.inner_text("#tidy-list")
+        assert "stream.bin" in t and "KB" in t and hf.files
+        b.click("#dlg >> text=그대로 두기")
+        assert len(hf.files) > 5
+        b.click("#on-tidy")
+        hf.files[f"{ROOT}/data/{sid}/{old}/model_z.glb"] = b"1"  # not what was shown any more
+        b.click("#f-yes")
+        toast(b, "아직 치우지 않았습니다")
+        assert len(hf.files) > 5
+        left(old)
+        look(b)
+        b.click("#on-tidy")
+        b.click("#f-yes")
         toast(b, "치웠습니다")
         assert not hf.files
         # a file is missing or has another size: not shown either
@@ -349,7 +376,7 @@ def test_stopped_and_broken_off(hf, pair):
             hf.files.update(files)
             change(hf.files)
             look(b)
-            assert b.locator(".card:has-text('스캔 1개')").count() == 0 and "읽지 못한 항목 1개" in b.inner_text("#galonline")
+            assert b.locator(".card:has-text('스캔 1개')").count() == 0 and "자료가 모자란 항목 1개" in b.inner_text("#galonline") and b.locator("#on-tidy").count() == 0
 
 
 def test_download_broken_off_or_changed(hf, pair):
@@ -900,7 +927,7 @@ def test_what_comes_from_online_is_checked(hf, pair):
             "huge entry": lambda o: json.dumps({**o, "more": "x" * 300000}).encode()}
         for what, f in broken.items():
             state, _, t = fresh(f)
-            assert state == "on" and "스캔 0개" in t and "읽지 못한 항목 1개" in t, (what, t)
+            assert state == "on" and "스캔 0개" in t and "읽지 못하는 항목 1개" in t, (what, t)
         # odd names beside it are not looked at, and a thousand entries are no trouble
         state, n, t = fresh(extra={f"{ROOT}/list/scans/../../x/{rev}.json": b"{}", f"{ROOT}/list/scans/a/<img>.json": b"{}", "other/thing": b"1", f"{ROOT}/data/{scan['scan']['id']}/{scan['upload']}/evil.html": b"<script>"})
         assert (state, n) == ("on", 1) and "스캔 1개" in t
@@ -939,7 +966,8 @@ def test_what_comes_from_online_is_checked(hf, pair):
 
 
 def test_many_entries_in_pages(hf, pair):
-    """The list comes in pages (here 7 a page), and only the small files are read for it."""
+    """The list comes in pages (here 7 a page, really 1000), and only the small files are read for it."""
+    hf.page = 7
     with pair(n=1) as (a,):
         join(a)
         keep(a, "마당")
