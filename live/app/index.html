@@ -120,11 +120,11 @@
         <div id="galcols">
           <div id="galstage">
             <p id="galnote" class="modenote" role="note" hidden></p>
-            <div id="galbox"><canvas id="gview" aria-label="3D. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="galhint"></p><div id="galbar" role="group" aria-label="무엇을 볼까요" hidden></div>
+            <div id="galbox"><canvas id="gview" aria-label="3D. 끌어서 돌리고, 두 손가락이나 휠로 확대합니다"></canvas><p id="galhint"></p><button id="galget" class="go" type="button" hidden></button><div id="galbar" role="group" aria-label="무엇을 볼까요" hidden></div>
               <div class="zoom"><button data-z="1.25" aria-label="확대">+</button><button data-z="0.8" aria-label="축소">−</button><button data-z="home" aria-label="처음 시점으로">처음</button></div></div>
             <div id="galscans"></div>
           </div>
-          <div id="galside"><div id="galfiles"></div><div id="galinfo"></div></div>
+          <div id="galside"><div id="galkeep"></div><div id="galfiles"></div><div id="galinfo"></div></div>
         </div>
       </div>
     </section>
@@ -142,6 +142,7 @@
 <script src="pack.js"></script>
 <script src="mesh.js"></script>
 <script src="gpu.js"></script>
+<script src="online.js"></script>
 <script src="gallery.js"></script>
 <script src="app.js"></script>
 </body>
