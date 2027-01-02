@@ -14,10 +14,10 @@
   const hex = (a) => [...new Uint8Array(a)].map((x) => x.toString(16).padStart(2, '0')).join(''), newRev = () => `${Date.now().toString(36).padStart(9, '0')}-${hex(crypto.getRandomValues(new Uint8Array(6)))}`, revTime = (r) => parseInt(r.slice(0, 9), 36);
   const sha = async (b) => hex(await crypto.subtle.digest('SHA-256', b)), pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-  // Files of a scan are a plain list: name, size, sum, kind. New ones need no change here: a name of this shape, one of these endings, and what is not known is called 'other'.
+  // Files of a scan are a plain list: name, size, sum, kind. New ones need no change here: a name of this shape, no ending that a browser or a computer would run, and what is not known is called 'other'.
   // source: what a mesh can be made of again (depths, poses, small pictures). It shows the room, so the page says so and lets it stay behind; 'other' is treated the same
   const KINDS = ['points', 'model', 'numbers', 'source', 'other'], OWN = new Set(['record.json', 'stream.bin']);
-  const okFile = (n) => typeof n === 'string' && /^[A-Za-z0-9][\w-]{0,60}(\.[a-z0-9]{1,8})?\.(ply|json|zip|stl|obj|mtl|png|jpg|webp|glb|npz|npy|bin|gz|zst)$/.test(n) && !OWN.has(n);
+  const okFile = (n) => typeof n === 'string' && /^[A-Za-z0-9][\w-]{0,60}(\.[a-z0-9]{1,8}){1,2}$/.test(n) && !/\.(x?html?|shtml|svg|xml|xsl|css|m?js|exe|bat|cmd|com|scr|msi|apk|app|dmg|pkg|sh|ps1|vbs|jar|lnk|url)$/.test(n) && !OWN.has(n);
   const kindOf = (n, given) => (KINDS.includes(given) ? given : /^((mesh|model)[_-]?)?(source|material|input)s?(?![a-z])/.test(n) ? 'source' : /^(numbers|mesh)\.json$/.test(n) ? 'numbers' : /\.ply$/.test(n) ? 'points' : /^model/.test(n) || /\.(glb|stl|obj|mtl)$/.test(n) ? 'model' : 'other');
   const showsRoom = (k) => k === 'source' || k === 'other', inOnline = (n) => OWN.has(n) || okFile(n), BIG = 8e6;
 

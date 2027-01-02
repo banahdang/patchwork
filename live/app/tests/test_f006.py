@@ -523,7 +523,7 @@ def test_a_server_page_asks_for_no_token(page_file, world, tmp_path):  # noqa: F
 
 # ---------------------------------------------------------------- files that this page does not know yet: what a mesh is made of, a GLB
 MORE = """async ([rid, size]) => { const f = { ...(await LiveStore.files(rid)) }, big = new Uint8Array(size); for (let i = 0; i < size; i += 65536) crypto.getRandomValues(big.subarray(i, Math.min(size, i + 65536)));
-  f['mesh_source.npz'] = big.buffer; f['model.glb'] = crypto.getRandomValues(new Uint8Array(60000)).buffer; await LiveStore.putFiles(rid, f); }"""
+  f['material.pwm'] = big.buffer; f['model.glb'] = crypto.getRandomValues(new Uint8Array(60000)).buffer; await LiveStore.putFiles(rid, f); }"""
 
 
 def test_big_and_new_files(hf, pair, tmp_path):
@@ -536,7 +536,7 @@ def test_big_and_new_files(hf, pair, tmp_path):
         a.fill("#f-name", "마당")
         a.click("#f-go")
         a.wait_for_selector("#galfiles [data-f='file-model.glb']")
-        assert "메시 재료 (mesh_source.npz)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 자료" in a.inner_text("#galfiles")
+        assert "메시 재료 (material.pwm)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 자료" in a.inner_text("#galfiles")
         whole = a.evaluate(SUMS, None)
         a.click("#galup")
         a.wait_for_selector("#up-go")
@@ -547,7 +547,7 @@ def test_big_and_new_files(hf, pair, tmp_path):
         assert "방 모습을 알아볼 수 있는 자료 포함" not in a.inner_text("#dlg .updl")
         a.click("#up-go")
         toast(a, "온라인에도 저장했습니다")
-        assert not hf.names("mesh_source") and len(hf.names("model.glb")) == 1
+        assert not hf.names("material.pwm") and len(hf.names("model.glb")) == 1
         until(a, "document.getElementById('galkeep').innerText.includes('메시 재료 없이 올렸습니다')")
         # later, with a line that breaks while the big one is on its way: goes on by itself, and when it gives up "again" does not send all of it again
         hf.cut = ("/xorbs/", 1)
@@ -555,18 +555,18 @@ def test_big_and_new_files(hf, pair, tmp_path):
         assert "방 모습을 알아볼 수 있는 자료" in a.inner_text("#dlg")
         a.click("#more-go")
         toast(a, "파일을 더 올렸습니다", 60)
-        assert len(hf.names("mesh_source")) == 1 and len(hf.names("/list/scans/")) == 1 and len(hf.files[hf.names("mesh_source")[0]]) == size
+        assert len(hf.names("material.pwm")) == 1 and len(hf.names("/list/scans/")) == 1 and len(hf.files[hf.names("material.pwm")[0]]) == size
         until(a, "document.querySelector('#galkeep [data-w=both]') && !document.getElementById('galmore') && !document.getElementById('galkeep').innerText.includes('없이 올렸')")
         # the other device: looking at the 3D does not fetch the big one, which is offered by itself
         join(b)
         b.click(".card")
         hf.log.clear()
         b.click("#galget")
-        b.wait_for_selector("#galfiles [data-f='file-mesh_source.npz']")
-        assert not [x for x in hf.log if "mesh_source" in x[2]] and [x for x in hf.log if "model.glb" in x[2]]
-        hf.cut = ("mesh_source", 2)  # broken off twice in the middle: goes on from there
-        grab(b, "[data-f='file-mesh_source.npz']", tmp_path / "m")
-        assert hashlib.sha256((tmp_path / "m").read_bytes()).hexdigest() == whole["mesh_source.npz"] and len([x for x in hf.log if x[0] == "us.aws.cdn.hf.co" and "mesh_source" in x[2]]) >= 2
+        b.wait_for_selector("#galfiles [data-f='file-material.pwm']")
+        assert not [x for x in hf.log if "material.pwm" in x[2]] and [x for x in hf.log if "model.glb" in x[2]]
+        hf.cut = ("material.pwm", 2)  # broken off twice in the middle: goes on from there
+        grab(b, "[data-f='file-material.pwm']", tmp_path / "m")
+        assert hashlib.sha256((tmp_path / "m").read_bytes()).hexdigest() == whole["material.pwm"] and len([x for x in hf.log if x[0] == "us.aws.cdn.hf.co" and "material.pwm" in x[2]]) >= 2
         b.click("#galkeephere")
         b.uncheck("#keep-room")
         b.click("#keep-go")
@@ -578,7 +578,7 @@ def test_big_and_new_files(hf, pair, tmp_path):
         b.click("#galone")
         until(b, "!!document.getElementById('pk-save')", 60)
         grab(b, "#pk-save", tmp_path / "b.zip")
-        assert {"mesh_source.npz", "model.glb"} <= {n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(tmp_path / "b.zip").namelist()}
+        assert {"material.pwm", "model.glb"} <= {n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(tmp_path / "b.zip").namelist()}
         b.evaluate("LiveStore.places().then((x) => LiveStore.dropPlace(x[0].id))")
         b.click("nav [data-go=home]")
         b.click("nav [data-go=gallery]")
@@ -610,7 +610,7 @@ def test_an_upload_that_gave_up_goes_on(hf, pair):
         a.click("#up-go")
         refused(a, 90)
         n = len(hf.names("/data/"))
-        assert n > 5 and not hf.names("/list/") and not hf.names("mesh_source")
+        assert n > 5 and not hf.names("/list/") and not hf.names("material.pwm")
         join(b)
         assert b.locator(".card").count() == 0
         hf.cut = hf.refuse = None
@@ -618,7 +618,7 @@ def test_an_upload_that_gave_up_goes_on(hf, pair):
         a.click("#on-retry")
         toast(a, "온라인에도 저장했습니다", 60)
         sent = [o["path"].rsplit("/", 1)[1] for x in hf.batches[before:] for o in x if "/data/" in o["path"]]
-        assert sent == ["mesh_source.npz"] and len(hf.names("/data/")) == n + 1  # only what was missing
+        assert sent == ["material.pwm"] and len(hf.names("/data/")) == n + 1  # only what was missing
         # given up for good: what was there is taken away
         a.click("#galdropnet")
         a.click("#f-yes")

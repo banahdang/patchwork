@@ -61,7 +61,7 @@ places/<장소>/scans/<스캔>/stream.bin         서버가 보낸 3D 메시지�
 - 무압축, 한 파일에 최대 약 3.9 GB(ZIP64 아님). 다른 프로그램이 다시 묶은 것(deflate, 한 겹 더 든 폴더)도 읽는다.
 - 들여올 때: 목차에 아는 이름만 읽고(다른 경로는 무시), 크기와 CRC를 맞춰 보고, 수와 글을 걸러 한 번 그려 본 뒤 저장한다. 같은 `id`의 스캔은 건너뛰되 기기에 3D나 결과 파일이 빠져 있으면 백업의 것으로 채우고, `files`에 적힌 결과 파일이 ZIP에 없으면 그 스캔을 깨진 것으로 본다. 같은 `id`의 장소는 기기에 있는 정보를 그대로 둔다.
 
-`files/`에는 정해진 이름만 들어가는 것이 아니다. 이름이 영문·숫자·`_`·`-`이고 끝이 `ply json zip stl obj mtl png jpg webp glb npz npy bin gz zst` 가운데 하나면 모두 담고 들여온다(새 종류의 결과 파일, 메시 재료). 파일 하나는 최대 300 MB.
+`files/`에는 정해진 이름만 들어가는 것이 아니다. 이름이 영문·숫자·`_`·`-`이고 확장자가 있으면 모두 담고 들여온다(새 종류의 결과 파일, `material.pwm` 같은 메시 재료). 브라우저나 컴퓨터가 실행하는 확장자(`html`, `js`, `svg`, `exe` 등)만 거른다. 파일 하나는 최대 300 MB.
 
 ## 온라인 갤러리 (`patchwork-online/1`, F-006)
 
@@ -81,7 +81,7 @@ patchwork-online-1/data/<스캔>/<rev>/<파일>          큰 파일: record.json
 ```json
 {"schema": "patchwork-online/1", "kind": "scan", "rev": "0mye…-…", "replaces": [], "place_id": "p3f…", "place_name": "마당", "upload": "0mye…-…",
  "files": [{"name": "stream.bin", "size": 3261867, "sha256": "…", "kind": "points", "upload": "0mye…-…"}],
- "left_out": [{"name": "mesh_source.npz", "kind": "source"}], "thumb": "data:image/jpeg;base64,…", "location_left_out": false,
+ "left_out": [{"name": "material.pwm", "kind": "source"}], "thumb": "data:image/jpeg;base64,…", "location_left_out": false,
  "scan": {"…": "place.json 의 scans[] 하나와 같다"}}
 {"schema": "patchwork-online/1", "kind": "place", "rev": "…", "replaces": ["…"], "location_left_out": true, "place": {"…": "place.json 과 같고 scans가 없다"}}
 ```
