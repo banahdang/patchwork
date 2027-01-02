@@ -66,6 +66,7 @@ def devices(h, n=2, size=DESK):
             p.wait_for_selector("#app", state="visible")
             made.append(p)
         yield made
+        errors[:] = [e for e in errors if "evil.example" not in e]  # tried on purpose
         assert errors == [] and all(p.evaluate("LIVE.A.errors") == [] for p in made)
         for r in asked:
             host = urllib.parse.urlsplit(r.url).hostname
@@ -92,6 +93,10 @@ def join(p, token=F.GOOD, keep=True, ok=True):
 
 def toast(p, text, timeout=30):
     until(p, f"document.getElementById('toast').textContent.includes({json.dumps(text, ensure_ascii=False)})", timeout)
+
+
+def refused(p, timeout):
+    until(p, "document.getElementById('dlg').open && !!document.getElementById('on-failed')", timeout)
 
 
 def keep(p, name, rid="r-1", where=True):
@@ -317,7 +322,7 @@ def test_stopped_and_broken_off(hf, pair):
         hf.cut = ("/xorbs/", 99)
         a.click("#galup")
         a.click("#up-go")
-        until(a, "!!document.getElementById('on-failed')", 60)
+        refused(a, 60)
         assert a.get_attribute("#on-failed", "data-kind") == "offline" and not hf.files
         hf.cut = ("/xorbs/", 1)  # once: tried again by itself
         a.click("#on-retry")
@@ -355,7 +360,7 @@ def test_download_broken_off_or_changed(hf, pair):
         b.click(".card")
         hf.cut = ("stream.bin", 1)
         b.click("#galget")
-        until(b, "!!document.getElementById('on-failed')", 30)
+        refused(b, 30)
         assert b.get_attribute("#on-failed", "data-kind") in ("offline", "broken") and b.evaluate(COUNT)["scans"] == 0
         b.click("#on-retry")
         b.wait_for_selector("#galfiles [data-f=stl]")
@@ -367,7 +372,7 @@ def test_download_broken_off_or_changed(hf, pair):
         good = hf.files[k]
         hf.files[k] = bytes([good[0] ^ 1]) + good[1:]
         b.click("#galkeephere")
-        until(b, "!!document.getElementById('on-failed')", 30)
+        refused(b, 30)
         assert b.get_attribute("#on-failed", "data-kind") == "broken" and b.evaluate(COUNT)["scans"] == 0
         hf.files[k] = good
         # stopped in the middle
@@ -383,7 +388,7 @@ def test_download_broken_off_or_changed(hf, pair):
         a.click("#f-yes")
         toast(a, "온라인에서 지웠습니다")
         b.click("#galget")
-        until(b, "!!document.getElementById('on-failed')", 30)
+        refused(b, 30)
         assert b.get_attribute("#on-failed", "data-kind") == "gone"
         b.click("#dlg >> text=닫기")
         b.wait_for_selector("text=아직 담은 장소가 없습니다")
@@ -733,7 +738,7 @@ def test_what_comes_from_online_is_checked(hf, pair):
             for path, o, f in ((sp, scan, change_scan), (pp, place, change_place)):
                 if f:
                     x = json.loads(json.dumps(o))
-                    hf.files[path] = f(x) or json.dumps(x).encode()
+                    hf.files[path] = f(x) or json.dumps(x).replace("Infinity", "1e999").encode()
             hf.files.update(extra or {})
             b.reload()
             b.click("nav [data-go=gallery]")
@@ -782,7 +787,7 @@ def test_what_comes_from_online_is_checked(hf, pair):
         fresh(other, extra={k: raw})
         b.click(".card")
         b.click("#galget")
-        until(b, "!!document.getElementById('on-failed')", 30)
+        refused(b, 30)
         assert b.get_attribute("#on-failed", "data-kind") == "broken"
 
 
