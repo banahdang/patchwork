@@ -102,3 +102,5 @@ body[data-mode=none] #band { border:1px solid #52656b; color:var(--dim); } body[
 form.galform { margin-bottom:12px; } #galget { white-space:nowrap; } #on-bar { width:100%; height:14px; margin:6px 0 12px; accent-color:var(--go); } .updl dt { flex:none; } .updl dd div { display:block; border:0; padding:0; } .dropbox { display:grid; gap:8px; margin-top:16px; padding-top:14px; border-top:1px solid var(--line); } .galform label.inline { display:flex; } .galform label.inline input { margin-top:0; } #galinfo .row { flex-wrap:wrap; }
 @media (min-width:900px) { #galonline { max-width:620px; } }
 #drop-diff ul { margin:0 0 8px; padding-left:20px; } #drop-sure { margin:8px 0; } #drop-fix { margin:4px 0 8px; } #hollow-list .scanrow { grid-template-columns:1fr; } #on-hollow { margin-bottom:10px; }
+.clash { margin:0 0 12px; } .clash legend { font-size:15px; } .clash .opt { background:var(--panel); } .clash .opt small { overflow-wrap:anywhere; white-space:pre-wrap; }
+#f-unlike ul { margin:0; padding-left:20px; }

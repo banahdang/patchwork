@@ -729,6 +729,8 @@ def test_two_devices_at_the_same_time(hf, pair):
         for p, n in ((a, "가"), (b, "나")):
             p.click("#galedit")
             p.fill("#f-name", n)
+            if p is a:
+                p.check("#f-net")  # not ticked by itself where online has other words than this device. b has this place only online
         hf.delay["/v1/shards"] = 2  # both have looked before either has written
         for p in (a, b):
             p.evaluate("document.getElementById('f-save').click()")
@@ -933,7 +935,8 @@ def test_what_would_be_lost_is_named(hf, pair):
         a.click("#f-yes")
         a.wait_for_selector("#drop-diff >> text=model.glb")
         assert "아직 지우지 않았습니다" in a.inner_text("#dlg") and a.evaluate(SCANS) == [[True, True, True]]
-        # first made equal, then deleted
+        # first made equal, then deleted. The place was left out on purpose: it goes up only if that is ticked
+        a.check("#drop-held")
         a.click("#drop-fix")
         a.wait_for_selector("#drop-net", timeout=60000)
         assert a.evaluate(SCANS) == [[True, True, True]] and len(hf.names("material.pwm")) == 1 and "비교했습니다" in a.inner_text("#dlg")
@@ -1301,6 +1304,185 @@ def test_run_of_a_server_goes_up_and_comes_back(hf, pair, world, tmp_path):  # n
             assert not d.is_file() or b"hf_G" not in d.read_bytes()
     finally:
         e.stop()
+
+
+# ---------------------------------------------------------------- the re-check of c48ec96: what both sides have differently is never written over without a choice
+
+def entries(h, what):
+    return [json.loads(h.files[n]) for n in h.names(f"/list/{what}/")]
+
+
+def newer_online(a, b):
+    """a and b have the same scan; b corrects the words online. a keeps the old ones."""
+    join(b)
+    b.click(".card")
+    b.click("#galkeephere")
+    if b.locator("#keep-go").count():
+        b.click("#keep-go")
+    toast(b, "이 기기에도 담았습니다")
+    b.click("#galedit")
+    b.fill("#f-name", "NEW name")
+    b.fill("#f-tags", "new-tag, second")
+    b.fill("#f-memo", "NEW place memo")
+    b.click("#f-save")
+    toast(b, "이 기기와 온라인에서 고쳤습니다")
+    b.click("[data-more]")
+    b.fill("#f-scanmemo", "NEW note from iPhone")
+    b.click("#f-save")
+    until(b, "!document.getElementById('dlg').open", 30)
+    look(a)
+    a.click(".card")
+    a.wait_for_selector("#galfiles [data-f=stl]")
+
+
+def clash(p, name, v):
+    p.check(f"[data-clash$=':{name}'] input[value={v}]")
+
+
+def test_newer_words_online_are_not_written_over(hf, pair):
+    with pair() as (a, b):
+        join(a)
+        keep(a, "OLD name")
+        upload(a)
+        a.evaluate("LiveStore.del('r-1')")  # only the gallery has it
+        newer_online(a, b)
+        a.evaluate(ADD, ["material.pwm"])
+        place, scan = entries(hf, "places"), entries(hf, "scans")
+        a.click("#galdrop")
+        a.wait_for_selector("#drop-diff")
+        t = a.inner_text("#drop-diff")
+        for w in ("OLD name", "NEW name", "장소 메모", "NEW place memo", "NEW note from iPhone", "첫 메모", "material.pwm"):
+            assert w in t, (w, t)  # not the tags: this device has none, nothing of them would be lost here
+        assert a.locator("#drop-diff input[type=radio]:checked").count() == 0 and a.is_disabled("#f-yes")
+        tidy(a)
+        shot(a, "지우기_양쪽이다름_책상")
+        # nothing chosen: only the file, which online does not have, goes up. Every word online stays as it was
+        a.click("#drop-fix")
+        a.wait_for_selector("#dlg >> text=고르지 않은 3개는 그대로입니다", timeout=60000)
+        assert entries(hf, "places") == place and [e["scan"] for e in entries(hf, "scans")] == [e["scan"] for e in scan] and len(hf.names("material.pwm")) == 1
+        assert a.is_disabled("#drop-fix") and "맞출 것을 고르세요" in a.inner_text("#drop-fix")
+        # one chosen from each side; the third is left open
+        clash(a, "name", "net")
+        a.check("[data-clash='place:memo'] input[value=here]")
+        a.click("#drop-fix")
+        a.wait_for_selector("#dlg >> text=2개를 맞췄습니다. 고르지 않은 1개는 그대로입니다", timeout=60000)
+        e = entries(hf, "places")
+        assert len(e) == 1 and (e[0]["place"]["name"], e[0]["place"]["note"], sorted(e[0]["place"]["tags"])) == ("NEW name", "장소 메모", ["new-tag", "second"])  # the tags nobody was asked about are still there
+        assert entries(hf, "scans")[0]["scan"]["note"] == "NEW note from iPhone" and a.evaluate("LiveStore.places().then((p) => p[0].name)") == "NEW name"
+        a.check("#drop-diff input[value=net]")
+        a.click("#drop-fix")
+        a.wait_for_selector("#drop-net", timeout=60000)  # all the same now
+        assert "비교했습니다" in a.inner_text("#dlg") and a.locator("#drop-diff").count() == 0
+
+
+def test_tags_on_both_sides_and_another_device_in_between(hf, pair):
+    with pair() as (a, b):
+        join(a)
+        keep(a, "OLD name")
+        a.evaluate("LiveStore.places().then((p) => LiveStore.edit(p[0], { ...p[0], tags: ['mine'] }, true))")
+        upload(a)
+        a.evaluate("LiveStore.del('r-1')")
+        newer_online(a, b)
+        # the form says what would be written over, and does not do it unless asked
+        a.click("#galedit")
+        a.wait_for_selector("#f-unlike")
+        assert all(w in a.inner_text("#f-unlike") for w in ("NEW name", "NEW place memo", "new-tag, second")) and not a.is_checked("#f-net")
+        a.click("#dlg >> text=닫기")
+        a.click("[data-more]")
+        assert "NEW note from iPhone" in a.inner_text("#f-unlike") and not a.is_checked("#f-net")
+        a.click("#dlg >> text=닫기")
+        a.click("#galdrop")
+        a.wait_for_selector("[data-clash='place:tags']")
+        assert "mine" in a.inner_text("[data-clash='place:tags']") and "new-tag, second" in a.inner_text("[data-clash='place:tags']")
+        a.check("[data-clash='place:tags'] input[value=here]")
+        # meanwhile the other device corrects the place once more: the choice was about something else
+        b.click("#galedit")
+        b.fill("#f-memo", "NEWEST place memo")
+        b.click("#f-save")
+        until(b, "!document.getElementById('dlg').open", 30)
+        a.click("#drop-fix")
+        a.wait_for_selector("#dlg >> text=그 사이 달라진 것이 있어", timeout=60000)
+        e = entries(hf, "places")[0]["place"]
+        assert e["note"] == "NEWEST place memo" and sorted(e["tags"]) == ["new-tag", "second"] and "NEWEST place memo" in a.inner_text("#drop-diff")
+        a.check("[data-clash='place:tags'] input[value=here]")
+        a.click("#drop-fix")
+        a.wait_for_selector("#dlg >> text=1개를 맞췄습니다", timeout=60000)
+        e = entries(hf, "places")[0]["place"]
+        assert e["tags"] == ["mine"] and e["note"] == "NEWEST place memo" and e["name"] == "NEW name"
+
+
+def test_receiving_first_says_only_what_it_did(hf, pair):
+    with pair(PHONE) as (a, b):
+        join(a)
+        keep(a, "OLD name")
+        upload(a)
+        newer_online(a, b)
+        a.click("[data-more]")
+        a.click("#f-dropnet")
+        a.wait_for_selector("[data-clash$=':memo']")
+        assert a.is_disabled("#drop-fix") and a.is_disabled("#f-yes") and "첫 메모" in a.inner_text("#drop-diff") and "NEW note from iPhone" in a.inner_text("#drop-diff")
+        tidy(a)
+        shot(a, "지우기_양쪽이다름_폰")
+        clash(a, "memo", "net")
+        a.click("#drop-fix")
+        a.wait_for_selector("#drop-here", timeout=60000)
+        assert "1개를 맞췄습니다" in a.inner_text("#dlg") and a.evaluate("LiveStore.scans().then((s) => s[0].memo)") == "NEW note from iPhone" and entries(hf, "scans")[0]["scan"]["note"] == "NEW note from iPhone"
+
+
+def test_a_place_left_out_stays_out(hf, pair):
+    with pair(n=1) as (a,):
+        join(a)
+        keep(a, "마당")
+        upload(a, nowhere=True)
+        a.evaluate("LiveStore.del('r-1')")
+        a.evaluate(ADD, ["material.pwm"])
+        blob = lambda: b"".join(hf.files[n] for n in hf.names("/list/"))  # noqa: E731
+        a.click("#galdrop")
+        a.wait_for_selector("#drop-diff")
+        t = a.inner_text("#drop-diff")
+        assert "55.605000, 13.003800" in t and "온라인에는 일부러 빼고 올린 것" in t and not a.is_checked("#drop-held")
+        a.click("#drop-fix")
+        a.wait_for_selector("#dlg >> text=빼고 올렸던 위치는 그대로 뺐습니다", timeout=60000)
+        assert hf.names("material.pwm") and b"55.605" not in blob() and "시청 앞".encode() not in blob() and all(e["location_left_out"] for w in ("places", "scans") for e in entries(hf, w))
+        assert a.is_disabled("#f-yes")  # and it is still said that the place would be gone
+        a.check("#drop-held")
+        a.click("#drop-fix")
+        a.wait_for_selector("#drop-net", timeout=60000)
+        assert entries(hf, "scans")[0]["scan"]["location"]["lat"] == 55.605 and entries(hf, "places")[0]["place"]["address"] == "시청 앞 비밀"
+
+
+def test_the_browser_has_nothing_to_complain_about(hf, pair):
+    """Every word of the console on the way through the page, nothing left out: no refusal by the content policy or by Trusted Types, no file of the folder missing."""
+    with pair(n=1) as (a,):
+        said, answers = [], []
+        a.on("console", lambda m: said.append((m.type, m.text, m.location.get("url", ""))) if m.type in ("error", "warning") and "GPU stall due to ReadPixels" not in m.text else None)
+        a.on("response", lambda r: answers.append((r.status, r.url)))
+        a.goto(hf.url)
+        a.wait_for_selector("#app", state="visible")
+        join(a)
+        keep(a, "마당")
+        upload(a)
+        for where in ("home", "upload", "capture", "result", "records", "gallery"):
+            a.click(f"nav [data-go={where}]")
+            a.wait_for_timeout(200)
+        a.click("nav [data-go=records]")
+        a.click("[data-r=open]")
+        a.wait_for_selector("#downloads [data-d=stl]")
+        for b_ in a.locator("#modelbar button").all():
+            b_.click()
+            a.wait_for_timeout(300)
+        a.click("#numbers summary")
+        a.click("nav [data-go=gallery]")
+        a.wait_for_selector("#galfiles [data-f=stl]")
+        a.click("#galdrop")
+        a.wait_for_selector("#f-yes")
+        a.click("#dlg >> text=그대로 두기")
+        a.click("nav [data-go=home]")
+        a.click("[data-s=tour]")
+        a.wait_for_timeout(300)
+        new = "https://cas-server-direct.xethub.hf.co/v1/chunks/"  # "is this piece there already?": 404 is the service's way to say no, and the browser writes a line for each
+        assert [x for x in answers if x[0] >= 400 and not x[1].startswith(new)] == []
+        assert [x for x in said if not (x[1].startswith("Failed to load resource") and x[2].startswith(new))] == []
 
 
 # ---------------------------------------------------------------- the draft, and the folder for the static host
