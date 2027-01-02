@@ -164,8 +164,8 @@ def main(argv=None) -> int:
         t = time.perf_counter()
         st = run_live(ReplaySource(sess, max_frames=a.max_frames), s, c, keep_depth=True)
         live = final.live_only(st)
-        res["live"] = {"seconds": time.perf_counter() - t, "keyframes": len(st.keyframes), "in_map": len(st.glob_c2w), "digest": run_digest(st), "poses": poses(st.glob_c2w), "harmony": final.harmony(live)["score"], "walls": spread(live)}
-        say(f"live: {res['live']['in_map']} keyframes, poses {res['live']['poses']}, harmony {res['live']['harmony']:.3f}, walls {res['live']['walls']}")
+        res["live"] = {"seconds": time.perf_counter() - t, "keyframes": len(st.keyframes), "in_map": len(st.glob_c2w), "digest": run_digest(st), "poses": poses(st.glob_c2w), "harmony": final.harmony(live)["score"], "walls": spread(live), "walls_cleaned": spread(cl.clean(live)[0])}
+        say(f"live: {res['live']['in_map']} keyframes, poses {res['live']['poses']}, harmony {res['live']['harmony']:.3f}, walls {res['live']['walls'].get('width_pct')} -> cleaned {res['live']['walls_cleaned'].get('width_pct')}")
         note()
         best = None
         gpu = []

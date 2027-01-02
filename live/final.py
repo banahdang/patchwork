@@ -152,8 +152,8 @@ def _by_frame(res) -> dict:
     return out
 
 
-def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int = GRID, tell=lambda x: None, left=lambda: np.inf, accel: str = ACCEL, given: Optional[dict] = None) -> tuple:
-    """Steps 1 and 2. ``given``: the first call, already made (``live.accuracy.compare(keep=...)``). -> (depth {frame}, poses {frame} in the first call's world, info). ``left()``: seconds that remain; no further fill call when one would not fit."""
+def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int = GRID, tell=lambda x: None, left=lambda: np.inf, accel: str = ACCEL, given: Optional[dict] = None, check: bool = True) -> tuple:
+    """Steps 1 and 2. ``check``: if the first call took all frames, one more on every second of them, only to see whether the model says the same again. ``given``: the first call, already made (``live.accuracy.compare(keep=...)``). -> (depth {frame}, poses {frame} in the first call's world, info). ``left()``: seconds that remain; no further fill call when one would not fit."""
     ids = sorted(st.glob_c2w)
     use = sample(ids, MAX_FRAMES)
     packets = {p.frame_id: p for p in st.keyframes}
@@ -181,6 +181,8 @@ def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int 
     base = {"c2w": res.c2w, "grid": _by_frame(res)}
     depth, c2w = lattice(res.grid, first, res.c2w), dict(res.c2w)
     took, rows, failed = tries[-1]["seconds"], [], []
+    if not fills and check and len(first) >= 10:
+        fills = [([], first[::2])]
     tell(1.0 / (1 + len(fills)))
     for j, (new, sh) in enumerate(fills):
         t = time.perf_counter()
@@ -195,9 +197,10 @@ def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int 
         except (FinalError, ValueError, np.linalg.LinAlgError) as exc:
             failed.append({"call": j + 1, "why": str(exc)[:200], "frames": len(new)})
             continue
-        depth.update(lattice(r.grid, new, r.c2w, a.s))
-        T = a.apply_poses(np.stack([r.c2w[f] for f in new]))
-        c2w.update({f: x for f, x in zip(new, T)})
+        if new:
+            depth.update(lattice(r.grid, new, r.c2w, a.s))
+            T = a.apply_poses(np.stack([r.c2w[f] for f in new]))
+            c2w.update({f: x for f, x in zip(new, T)})
         rows += [(j + 1, *x) for x in rr]
         took = max(took, time.perf_counter() - t)
         tell((2.0 + j) / (1 + len(fills)))
@@ -411,7 +414,7 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
     live = stack(live_depth, st.glob_c2w) if live_depth else None
     new = None
     try:
-        depth, c2w, info["calls"] = caller.got if hasattr(caller, "got") else calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left, given=given)
+        depth, c2w, info["calls"] = caller.got if hasattr(caller, "got") else calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left, given=given, check=reference_stable is None)
         lap("calls")
         new = stack(depth, c2w)
     except FinalError as exc:

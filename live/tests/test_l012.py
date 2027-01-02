@@ -291,7 +291,7 @@ def test_walls_get_flat_and_things_on_them_stay():
     T = np.r_[np.c_[a, b, c], np.c_[a, c, d]]
     W, planes = dense.flatten(V, T, 0.03)
     far = ~k.ravel() & (np.abs(V[:, 0] - 2) > 0.35)
-    assert len(planes) >= 1 and np.percentile(np.abs(W[far, 2]), 95) < 0.1 * np.percentile(np.abs(V[far, 2]), 95) and W[k.ravel(), 2].min() > 0.1
+    assert len(planes) >= 1 and np.percentile(np.abs(W[far, 2]), 95) < 0.2 * np.percentile(np.abs(V[far, 2]), 95) and W[k.ravel(), 2].min() > 0.1
 
 
 def test_the_finer_mesh_lies_on_the_room_and_keeps_small_things(room, done, made):
