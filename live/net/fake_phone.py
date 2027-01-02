@@ -234,11 +234,12 @@ class FakePhone:
         return {"final": self.final, "maps": self.maps, "previews": self.previews, "sync": self.sync.summary(), "n_connects": self.n_connects}
 
 
-async def http_get(host: str, port: int, path: str, token: Optional[str] = None, verb: str = "GET", ssl=None) -> tuple:
-    """-> (status, headers, body) of the server's HTTP side (``/api/...``, L-010)."""
+async def http_get(host: str, port: int, path: str, token: Optional[str] = None, verb: str = "GET", ssl=None, body: Optional[bytes] = None) -> tuple:
+    """-> (status, headers, body) of the server's HTTP side (``/api/...``, L-010). ``body``: sent along (POST)."""
     r, w = await asyncio.open_connection(host, port, ssl=ssl)
     try:
-        w.write(f"{verb} {path} HTTP/1.1\r\nHost: {host}\r\n{f'Authorization: Bearer {token}' + chr(13) + chr(10) if token else ''}Connection: close\r\n\r\n".encode())
+        w.write(f"{verb} {path} HTTP/1.1\r\nHost: {host}\r\n{f'Authorization: Bearer {token}' + chr(13) + chr(10) if token else ''}"
+                 f"{'' if body is None else f'Content-Type: application/octet-stream{chr(13)}{chr(10)}Content-Length: {len(body)}{chr(13)}{chr(10)}'}Connection: close\r\n\r\n".encode() + (body or b""))
         await w.drain()
         data = await r.read()
     finally:
@@ -261,6 +262,21 @@ async def fetch_result(host: str, port: int, token: Optional[str], result: dict,
         if len(out[f["name"]]) != f["bytes"] or hashlib.sha256(out[f["name"]]).hexdigest() != f["sha256"]:
             raise OSError(f"{f['name']}: damaged")
     return out
+
+
+async def remake(host: str, port: int, token: Optional[str], material: bytes, options: Optional[dict] = None, ssl=None, wait_s: float = 600.0) -> tuple:
+    """L-012: ``POST /api/remake`` and wait -> (last state, {name: bytes} or the refusal)."""
+    c, _, b = await http_get(host, port, "/api/remake", token, "POST", ssl, P.pack({"type": "remake", "options": options or {}}, material))
+    j = json.loads(b)
+    if c != 202:
+        return {"state": "refused", "status": c, **j}, {}
+    end = asyncio.get_running_loop().time() + wait_s
+    while asyncio.get_running_loop().time() < end:
+        j = json.loads((await http_get(host, port, f"/api/remake/{j['id']}", token, ssl=ssl))[2])
+        if j["state"] != "running":
+            break
+        await asyncio.sleep(0.5)
+    return j, await fetch_result(host, port, token, j["result"], ssl) if j.get("result") else {}
 
 
 def session_frames(session_dir, limit: Optional[int] = None) -> list:

@@ -294,6 +294,7 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
     L = float(np.ptp(V, axis=0).max())
     V, T = (V - o) / L, T.copy()
     rng = np.random.default_rng(0)
+    idle = 0
     n0, Q, blocked = len(T), None, np.zeros(0, np.int64)
     for it in range(rounds):
         if len(T) <= target:
@@ -335,9 +336,6 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
         m2 = m1.copy()
         np.minimum.at(m2, a, m1[b]), np.minimum.at(m2, b, m1[a])
         s = np.flatnonzero((rank == m2[a]) & (rank == m2[b]) & good & (cost <= lim))
-        need = (len(T) - target) // 2 + 1
-        if len(s) > need:
-            s = s[np.argsort(rank[s])[:need]]
         # common neighbours: exactly the corners opposite the edge, else the collapse would pinch the surface
         adj = coo_matrix((np.ones(2 * len(ek), np.int8), (np.r_[a, b], np.r_[b, a])), shape=(n, n)).tocsr()
         common = np.asarray(adj[a[s]].multiply(adj[b[s]]).sum(1)).ravel()
@@ -366,6 +364,13 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
             out[w[f[turn]]] = True
             bad.append(ek[s[out]])
             s = s[~out]
+        need = (len(T) - target) // 2 + 1
+        if len(s) > need:  # the last round: only the cheapest
+            s = s[np.argsort(rank[s])[:need]]
+            to, where = np.arange(n), V.copy()
+            to[b[s]] = a[s]
+            where[a[s]] = where[b[s]] = x[s]
+        idle = 0 if len(s) else idle + 1
         Q[a[s]] += Q[b[s]]
         V = where
         T = to[T]
@@ -385,6 +390,6 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
         if DEBUG:
             print(it, len(T), len(s))
         tell(min(1.0, (n0 - len(T)) / max(1, n0 - target)))
-        if not len(s) and it % 12 != 11 and not len(blocked):
+        if idle > 3:
             break
     return V * L + o, T

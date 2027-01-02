@@ -28,6 +28,7 @@ from contracts import conventions as cv
 from live import clean as cl
 from live.accuracy import STABLE, sample
 from live.map import match_grid, robust_points_sim3
+from live.window import WindowResult
 
 SCHEMA = "live-final/0.1"
 PER_CALL, SHARED = 60, 20
@@ -151,15 +152,22 @@ def _by_frame(res) -> dict:
     return out
 
 
-def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int = GRID, tell=lambda x: None, left=lambda: np.inf, accel: str = ACCEL) -> tuple:
-    """Steps 1 and 2. -> (depth {frame}, poses {frame} in the first call's world, info). ``left()``: seconds that remain; no further fill call when one would not fit."""
+def calls(st, caller, per_call: int = PER_CALL, shared: int = SHARED, grid: int = GRID, tell=lambda x: None, left=lambda: np.inf, accel: str = ACCEL, given: Optional[dict] = None) -> tuple:
+    """Steps 1 and 2. ``given``: the first call, already made (``live.accuracy.compare(keep=...)``). -> (depth {frame}, poses {frame} in the first call's world, info). ``left()``: seconds that remain; no further fill call when one would not fit."""
     ids = sorted(st.glob_c2w)
     use = sample(ids, MAX_FRAMES)
     packets = {p.frame_id: p for p in st.keyframes}
     n, tries = per_call, []
     t0 = time.perf_counter()
+    if given is not None and not (set(given["ids"]) <= set(use) and len(given["ids"]) >= min(len(use), per_call // 2)):
+        given = None
     while True:
-        first, fills = plan(use, n, min(shared, max(3, n // 3)))
+        first, fills = plan(use, n if given is None else len(given["ids"]), min(shared, max(3, n // 3)))
+        if given is not None and first == list(given["ids"]):
+            res = WindowResult(FINAL_INDEX, first, given["c2w"], {}, np.zeros((0, 3)), np.zeros((0, 3), np.uint8), np.zeros(0, np.int64), "OK", grid=given["grid"])
+            tries.append({"n_frames": len(first), "status": "taken over from the comparison", "seconds": 0.0})
+            break
+        given = None
         res = _ask(caller, [packets[f] for f in first], FINAL_INDEX + len(tries), grid, accel)
         tries.append({"n_frames": len(first), "status": res.status, "seconds": round(time.perf_counter() - t0, 2)})
         if res.status != "OOM" or n <= 12:
@@ -388,7 +396,7 @@ def _settled_live(live: dict, left, tell) -> tuple:
     return out, harmony(out)["score"], info
 
 
-def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: float = 0.0, tell=lambda step, x: None, reference_stable: Optional[bool] = None, grid: int = GRID) -> tuple:
+def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: float = 0.0, tell=lambda step, x: None, reference_stable: Optional[bool] = None, grid: int = GRID, given: Optional[dict] = None) -> tuple:
     """-> (set: depth, confidence, cameras, ``c2w`` and ``c2w_live`` in the live map's world, ``metres_per_unit`` or None; info). ``tell(step, 0..1)``: progress. ``FinalError``: nothing to work with."""
     t0 = time.perf_counter()
     left = (lambda: limit_s - (time.perf_counter() - t0)) if limit_s else (lambda: np.inf)
@@ -402,7 +410,7 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
     live = stack(live_depth, st.glob_c2w) if live_depth else None
     new = None
     try:
-        depth, c2w, info["calls"] = calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left)
+        depth, c2w, info["calls"] = calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left, given=given)
         lap("calls")
         new = stack(depth, c2w)
     except FinalError as exc:
@@ -458,6 +466,12 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
     lap("judge")
     info["total_s"] = round(time.perf_counter() - t0, 2)
     return out, info
+
+
+def live_only(st) -> dict:
+    """The live run's own depth and poses as a set, for a material without the calculation after the session."""
+    d = stack({f: v for f, v in st.depth.items() if f in st.glob_c2w}, st.glob_c2w)
+    return {**d, "c2w_live": d["c2w"], "metres_per_unit": None}
 
 
 def take(d: dict, k) -> dict:

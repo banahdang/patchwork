@@ -23,6 +23,7 @@ from typing import Optional
 import numpy as np
 
 from contracts import conventions as cv
+from live import remake
 from live.mesh import SIZE_RANGE
 from live.net import ACCEPTED_VERSIONS, PROTOCOL, PROTOCOL_VERSION
 
@@ -36,7 +37,7 @@ MODES = ("gum", "webxr", "synthetic", "upload")  # getUserMedia | WebXR camera-a
 SOURCES = ("camera", "video", "images")  # L-010
 PACES = ("real", "max")  # of a video: as fast as it was filmed | as fast as it goes
 MAX_MEDIA_MS = 86_400_000.0  # a day
-OPTIONS = ("preset", "refine", "compare", "result", "mesh", "mesh_mm")  # of hello.options; what a value may be is up to the server (live.net.server.LiveServer.choose)
+OPTIONS = ("preset", "refine", "compare", "result", "mesh", "mesh_mm", "final", "material", "mesh_options")  # of hello.options; what a value may be is up to the server (live.net.server.LiveServer.choose)
 
 
 MESHES = ("off", "surface", "print")  # L-011: options.mesh
@@ -180,6 +181,14 @@ def check_options(o) -> dict:
         if k == "mesh_mm":
             if _opt_num(o, k, *SIZE_RANGE) is None:
                 raise OptionError(k, "options.mesh_mm: longest edge in mm, a number within the limits", SIZE_RANGE)
+            continue
+        if k == "mesh_options":  # L-012: what live.remake can do, except what has an option of its own here
+            if not isinstance(v, dict) or any(x in ("print", "size_mm") for x in v):
+                raise OptionError(k, "options.mesh_options: an object; print and size are options.mesh and options.mesh_mm", [x for x in remake.DEFAULTS if x not in ("print", "size_mm")])
+            try:
+                remake.options(v)
+            except remake.OptionsError as exc:
+                raise OptionError(f"mesh_options.{exc.field}" if exc.field != "options" else k, f"options.mesh_{exc}", exc.allowed) from None
             continue
         if not isinstance(v, str if k == "preset" else bool):
             raise OptionError(k, f"options.{k}: must be {'a name' if k == 'preset' else 'true or false'}", () if k == "preset" else (True, False))

@@ -1,7 +1,7 @@
 """L-012: material + options -> mesh files. A function of its two arguments: no server, no model, no graphics card, the same bytes every time.
 
     python3 -m live.remake material.pwm --out <folder> [--quality draft|standard|fine] [--clean off|light|medium|strong] [--texture 0|1024|2048|4096|8192] [--no-flat] [--print] [--size-mm 100] [--wall-cm 10] [--metres-per-unit 1.0]
-    python3 -m live.remake --job <folder>        what the server starts: <folder>/material.pwm + job.json -> out/ or failed.json, progress.json on the way
+    python3 -m live.remake --job <folder>        what the server starts: <folder>/material.pwm + job.json -> out/, failed_<part>.json, progress.json on the way
 
 Options (also ``options`` of ``POST /api/remake``), all with a default:
 
@@ -179,7 +179,6 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
         files["model_obj.zip"] = mesh_files.zipped({"model.obj": _obj(Vs, T, t, F, "model.mtl", notes), "model.mtl": mesh_files.mtl("model_texture.jpg", notes[0]), "model_texture.jpg": jpg})
     else:
         files["model_obj.zip"] = mesh_files.zipped({"model.obj": _obj(Vs, T, None, None, None, notes, C)})
-    files["model.stl"] = mesh_files.stl(Vs, T, f"PATCHWORK-LIVE {'MADE-UP SCENE ' if stand_in else ''}surface mm z-up")
     clock.lap("files")
     if o["print"]:
         say("print", 0.1)
@@ -187,7 +186,7 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
         files.update(more)
         clock.lap("print")
     left = []
-    for n in ("model.stl", "model_print_obj.zip", "model_obj.zip"):
+    for n in ("model_print_obj.zip", "model_obj.zip"):
         if sum(map(len, files.values())) > max_bytes - 2 ** 16 and n in files:
             files.pop(n)
             left.append(n)
@@ -195,6 +194,20 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
     say("write")
     times = clock.parts  # not in the files: the same input gives the same bytes
     return {"files": {"mesh.json": json.dumps(out, ensure_ascii=False, indent=1, allow_nan=False, default=float).encode(), **files}, "info": out, "seconds": times}
+
+
+def point_map(m: dict, level: str = "medium", voxel: Optional[float] = None, most: int = 400_000) -> tuple:
+    """The point map of a material after cleaning, in the live map's world -> (PLY bytes with the columns of map.ply, info)."""
+    from live import final
+    from live.net.result import ply
+
+    d, info = cl.clean(m["set"], level)
+    rgb = np.stack([photo_colours(m["photos"][i], m["K"][i], d["cam"][i], d["z"].shape[1:]) for i in range(len(d["ids"]))])
+    ex = final.points(d, voxel=voxel, rgb=rgb, most=most)
+    fake = "MADE-UP SCENE, NOT the filmed place; " if m["manifest"].get("stand_in") else ""
+    metres = d.get("metres_per_unit")
+    note = f"PATCHWORK-LIVE after the session; {fake}unit = world of the live map" + (f", {metres:.5g} metres per unit (estimated)" if metres else ", NOT metres")
+    return ply(ex["points"], ex["colors"], {"confidence": ex["conf"].astype(np.float32), "views": ex["n_views"].astype(np.int32)}, note), {"points": len(ex["points"]), "clean": info}
 
 
 def _vertex_colours(V, T, d, m, tol, clock) -> np.ndarray:
@@ -274,20 +287,38 @@ def _job(d: Path) -> int:
         resource.setrlimit(resource.RLIMIT_AS, (mesh_files.MEMORY_LIMIT,) * 2)
     except (ImportError, ValueError, OSError):
         pass
-    why = None
-    try:
-        r = build(material.read(d / material.NAME), job["options"], job["limit_s"], job["max_bytes"], tell)
-    except (MeshError, material.MaterialError, OptionsError) as exc:
-        why = str(exc)
-    except MemoryError:
-        why = "not enough memory"
-    if why:
-        (d / "failed.json").write_text(json.dumps({"why": why}))
-        return 0
     (d / "out").mkdir()
-    for n, b in r["files"].items():
-        (d / "out" / n).write_bytes(b)
-    (d / "seconds.json").write_text(json.dumps(r["seconds"]))
+    seconds: dict = {}
+
+    def part(name, f):
+        t = time.monotonic()
+        why = None
+        try:
+            for n, b in f().items():
+                (d / "out" / n).write_bytes(b)
+        except (MeshError, material.MaterialError, OptionsError, FinalError) as exc:
+            why = str(exc)
+        except MemoryError:
+            why = "not enough memory"
+        seconds[name] = round(time.monotonic() - t, 2)
+        if why:
+            (d / f"failed_{name}.json").write_text(json.dumps({"why": why}))
+
+    from live.final import FinalError
+
+    got: dict = {}
+
+    def load():
+        got["m"] = material.read(d / material.NAME)
+        return {}
+
+    part("material", load)
+    if got:
+        if job.get("points"):
+            part("points", lambda: {"map_final.ply": point_map(got["m"], job["options"]["clean"], job.get("voxel"))[0]})
+        if job.get("mesh", True):
+            part("mesh", lambda: build(got["m"], job["options"], job["limit_s"], job["max_bytes"], tell)["files"])
+    (d / "seconds.json").write_text(json.dumps(seconds))
     return 0
 
 

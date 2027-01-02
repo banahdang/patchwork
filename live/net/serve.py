@@ -279,6 +279,22 @@ def mesh_line(name: str, res: dict) -> Optional[str]:
             + (f" bytes={m['bytes'] / 1e6:.1f}MB" if m.get("bytes") else "") + f" took={m['seconds']:.1f}s (kept in memory for the client, never uploaded)")
 
 
+def final_line(name: str, res: dict) -> Optional[str]:
+    """L-012."""
+    f, m = res.get("final"), res.get("material")
+    if not f and not m:
+        return None
+    out = f"{name} final:"
+    if f:
+        h, c, t = f.get("harmony") or {}, f.get("calls") or {}, f.get("seconds") or {}
+        g = lambda v: "-" if v is None else f"{v:.3f}"  # noqa: E731
+        out += f" {f['status']}" + (f"({f['why']})" if f["status"] != "OK" else f" used={f['used']} frames={f['n_frames']}/{c.get('n_keyframes')} calls={c.get('calls')} harmony live={g(h.get('live'))} final={g(h.get('settled'))} steady={f.get('steady')}"
+                                    f" metres_per_unit={g(f.get('metres_per_unit'))}(estimated) took={f['total_s']:.1f}s({', '.join(f'{k} {v}' for k, v in t.items())})")
+    if m:
+        out += f" material={m['status']}" + (f"({m['why']})" if m.get("why") else f" {m['bytes'] / 1e6:.1f}MB {m['n_frames']} frames (kept in memory for the client, never uploaded)")
+    return out
+
+
 def parts_line(name: str, res: dict) -> str:
     """L-008: the server share of ``session_line`` in its parts (medians over the newest frame of every update)."""
     n = newest_numbers(res.get("latency") or {})
@@ -463,7 +479,7 @@ class Serve:
         cfg = ServerConfig(out=self.run_dir / "live", method=a.method, runner=a.runner, device=a.device, truth=syn["truth"] if a.method.startswith("SYN-") else None,
                            weights=a.weights, settings=from_preset(a.preset, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s, **options.settings_kw(a, net=True)),
                            max_points=a.send_max_points, send_format=a.send_format, token=self.key, port=a.port, max_session_s=a.max_session_s,
-                           max_frames=min(1500, int(a.max_session_s * 5)), uploads="maps" if a.repo else "none", mesh=not a.no_mesh, mesh_timeout_s=a.mesh_timeout_s, presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
+                           max_frames=min(1500, int(a.max_session_s * 5)), uploads="maps" if a.repo else "none", mesh=not a.no_mesh, fine=not a.no_final, final_timeout_s=a.final_timeout_s, final_frames=a.final_frames, remake_timeout_s=a.remake_timeout_s, mesh_timeout_s=a.mesh_timeout_s, presets=options.session_presets(a, warm_start=3, late_policy=a.late_policy, late_frame_s=a.late_frame_s),
                            started_at=a.job_start or self.t0, price_per_h=a.price_per_h, app_dir=a.app, call_timeout_s=a.call_timeout, load_timeout_s=a.load_timeout, t2=a.t2, t2_after_s=a.t2_after_s, t2_piece_s=a.t2_piece_s,
                            t2_model=(a.t2_stub_model or STUB_MODEL) if a.t2 and a.device == "cpu" else None, accuracy=a.accuracy, accuracy_frames=a.accuracy_frames, accuracy_timeout_s=a.accuracy_timeout_s, **self._net())
         self.srv = LiveServer(cfg)
@@ -701,7 +717,7 @@ class Serve:
             return self.log(f"{name}: cancelled by the client after {res['source']['released']} frames: nothing of it is kept")
         self.log(session_line(name, res))
         self.log(parts_line(name, res))
-        for ln in (keyframes_line(name, res), first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None, mesh_line(name, res)):
+        for ln in (keyframes_line(name, res), first_line(name, res), t2_line(name, res, self.srv.refiner_error), accuracy.line(name, res["accuracy"]) if res.get("accuracy") else None, final_line(name, res), mesh_line(name, res)):
             if ln:
                 self.log(ln)
         if self.checked:
@@ -782,6 +798,9 @@ def parse_args(argv=None):
     ap.add_argument("--t2-after-s", type=float, default=30.0, help="after the phone stopped, refine what is left for at most this long")
     ap.add_argument("--t2-piece-s", type=float, default=1.0, help="while somebody films: a refinement piece without an answer for this long is given up and T2 is off for that session")
     ap.add_argument("--t2-stub-model", help="cpu only: setup_s,ms_per_step,finish_s of the stand-in")
+    ap.add_argument("--no-final", action="store_true", help="sessions cannot ask for the calculation after the session, the finer mesh and the material (L-012)")
+    ap.add_argument("--final-timeout-s", type=float, default=180.0), ap.add_argument("--final-frames", type=int, default=60, help="frames in one call of the calculation after the session")
+    ap.add_argument("--remake-timeout-s", type=float, default=420.0)
     ap.add_argument("--no-mesh", action="store_true", help="sessions cannot ask for a mesh (options.mesh)")
     ap.add_argument("--mesh-timeout-s", type=float, default=60.0, help="a mesh that takes longer is given up")
     ap.add_argument("--accuracy", action="store_true", help="at the end of a session: live against one batch call on the same frames, then the photos are deleted (live.accuracy)")
