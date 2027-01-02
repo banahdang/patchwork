@@ -13,6 +13,7 @@
     let s = String(text || '').slice(0, 200).replace(/[−–]/g, '-').replace(/[′’ʹ`]/g, "'").replace(/[″“”]/g, '"').replace(/''/g, '"').replace(/북위/g, ' N ').replace(/남위/g, ' S ').replace(/동경/g, ' E ').replace(/서경/g, ' W ').replace(/도/g, '°').replace(/분/g, "'").replace(/초/g, '"').trim().toUpperCase();
     if (!s) return { error: '' };
     const BAD = { error: '읽을 수 없는 모양입니다. 예: 55.6050, 13.0038' }, comma = /^([+-]?\d{1,3}),(\d+)\s*[;,]?\s+([+-]?\d{1,3}),(\d+)$/.exec(s); if (comma) s = `${comma[1]}.${comma[2]} ${comma[3]}.${comma[4]}`;
+    if (/^[+-]?\d+,\d+$/.test(s)) return { error: `“${s}”은 두 가지로 읽힙니다. 위도와 경도를 모두 넣고 쉼표 뒤를 띄우세요. 예: 55.6050, 13.0038` }; // 55 and 60, or 55.60 without the other number?
     if (/[^\d\s.,;+\-°'"NSEW]/.test(s)) return BAD;
     const body = `([+-]?\\d{1,3}(?:\\.\\d+)?)\\s*(?:°\\s*(?:(\\d{1,2}(?:\\.\\d+)?)\\s*'\\s*(?:(\\d{1,2}(?:\\.\\d+)?)\\s*"\\s*)?)?)?`, L = '\\s*([NSEW])\\s*', forms = [`${L}${body}()`, `()${body}${L}`]; // the letter before both numbers, or behind both, or none
     const m = forms.reduce((x, f) => x || new RegExp(`^${f}\\s*[,;]?\\s*${f}$`).exec(s), null) || new RegExp(`^()${body}()\\s*[,;\\s]\\s*()${body}()$`).exec(s); if (!m) return BAD;

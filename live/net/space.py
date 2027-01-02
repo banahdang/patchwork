@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 from live.net.gpu import ENDPOINT, GpuSwitch, Hub, HubError, space_url
-from live.net.serve import CONTROL, LocalAddress, Serve, parse_args
+from live.net.serve import CONTROL, LocalAddress, Serve, allowed_origins, parse_args
 
 KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,200}")
 EXIT_SETTINGS, EXIT_NOT_PAUSED = 2, 7
@@ -66,6 +66,7 @@ class Settings:
         self.gpu_space = g("LIVE_GPU_SPACE") if self.role == "entrance" else ""
         self.gpu_url = (g("LIVE_GPU_URL") or (space_url(self.gpu_space) if self.gpu_space else "")).rstrip("/")
         self.entrance = g("LIVE_ENTRANCE").rstrip("/")
+        self.origins = allowed_origins(g("LIVE_ORIGINS"))  # F-005: pages at other addresses that may read the answers
         self.own_space = g("SPACE_ID") or g("HF_SPACE_ID")
         self.host = (g("SPACE_HOST") or g("HF_SPACE_HOST")).split(",")[0]
         for k, v in (("LIVE_GPU_URL", self.gpu_url), ("LIVE_ENTRANCE", self.entrance)):
@@ -108,7 +109,7 @@ class SpaceServe(Serve):
     def _net(self) -> dict:
         s = self.s
         return {"host": "0.0.0.0", "root_to_app": True, "shared_address": True, "max_pending_client": 16, "space": s.role, "switch": self.switch, "framed_by": "'self' https://huggingface.co",
-                "connect": (s.gpu_url,) if s.gpu_url else (), "origins": (s.entrance,) if s.entrance else ()}
+                "connect": (s.gpu_url,) if s.gpu_url else (), "origins": tuple(dict.fromkeys(((s.entrance,) if s.entrance else ()) + s.origins))}
 
     # ------------------------------------------------------------------ nothing is kept, nothing is uploaded
     async def _upload(self, state: str = "running") -> None:

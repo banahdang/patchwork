@@ -64,7 +64,7 @@ MIN_LEFT_S = 60.0  # no new session when less than this is left
 def allowed_origins(text: str) -> tuple:
     """``LIVE_ORIGINS`` (F-005): the addresses whose pages may read this server's answers, e.g. the front end at a fixed address. Exact ones,
     joined with commas; no ``*``. Empty = none, as before. The access key is needed all the same."""
-    out = tuple(dict.fromkeys(x.strip().rstrip("/") for x in text.split(",") if x.strip()))
+    out = tuple(dict.fromkeys(re.sub(r"^(https://[^/:]+):443$", r"\1", x.strip().rstrip("/")) for x in text.split(",") if x.strip()))  # a browser never writes :443
     for x in out:
         if not ORIGIN_RE.fullmatch(x):
             raise ValueError(f"LIVE_ORIGINS: {x[:100]!r} is not an address like https://name.example (no path, no *)")
