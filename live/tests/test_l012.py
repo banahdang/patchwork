@@ -448,21 +448,36 @@ def test_a_session_with_everything_and_the_mesh_made_again(synth, tmp_path):
 
 
 def _not_uploaded(files, tmp_path):
-    from tools.open_data import hf_upload, serve_upload
+    """Both upload checks (their own processes: live does not import tools) leave the material and the meshes out, by name and by content."""
+    import subprocess
+    import sys
 
-    assert "tools" not in json.dumps(sorted(files))
+    repo = Path(__file__).resolve().parents[2]
+    run = lambda *a: subprocess.run([sys.executable, "-m", *a], cwd=repo, capture_output=True, text=True)  # noqa: E731
     pub = tmp_path / "public" / "session_01"
     for name in ("material.pwm", "model.glb", "map_points.npz", "run.json", "latency.json"):
         pub.mkdir(parents=True, exist_ok=True)
         (pub / name).write_bytes(files["material.pwm" if name != "model.glb" else name])
-        assert len(serve_upload.check(tmp_path / "public")) == 1, name  # by name, and by content under a name that may be uploaded
+        r = run("tools.open_data.serve_upload", "--folder", str(tmp_path / "public"), "--tag", "serve-t", "--dry")
+        assert r.returncode == 3 and "refused" in r.stdout, name
         (pub / name).unlink()
     rep = tmp_path / "run" / "reports" / "x"
     rep.mkdir(parents=True)
     for n in ("material.pwm", "model.glb", "model_obj.zip", "map_final.ply", "a.json"):
         (rep / n).write_bytes(b"1")
-    hf_upload.stage(tmp_path / "run", tmp_path / "stage")
-    assert [p.name for p in (tmp_path / "stage").rglob("*") if p.is_file()] == ["a.json"] or {p.name for p in (tmp_path / "stage").rglob("*") if p.is_file()} == {"a.json", "upload_manifest.json"}
+    assert run("tools.open_data.hf_upload", "--run", str(tmp_path / "run"), "--repo", "a/b", "--tag", "t", "--staging", str(tmp_path / "stage"), "--dry").returncode == 0
+    assert {p.name for p in (tmp_path / "stage").rglob("*") if p.is_file()} == {"a.json", "upload_manifest.json"}
+
+
+def test_the_gpu_check_runs_through(synth, tmp_path):
+    from live import final_check
+
+    assert final_check.main(["--session", str(synth["session"]), "--method", "SYN-PTS", "--runner", "inproc", "--device", "cpu", "--truth", str(synth["truth"]), "--out", str(tmp_path / "o"), "--calls", "12,60", "--quality", "draft", "--texture", "1024"]) == 0
+    r = json.loads((tmp_path / "o" / "final_check.json").read_text())
+    assert r["status"] == "OK" and [x["per_call"] for x in r["final"]] == [12, 60] and r["final"][0]["calls"]["calls"] > 1 and r["final"][1]["info"]["steady"] is True  # asked twice although one call took all
+    assert all(k in r["final"][0] for k in ("poses", "walls", "gpu")) and r["mesh"]["final"]["photo"]["psnr_db_median"] > 12
+    left = {p.name for p in (tmp_path / "o").rglob("*") if p.is_file()}
+    assert "final_top.png" in left and not any(n.endswith((".pwm", ".glb", ".jpg", ".npz", ".ply")) for n in left)
 
 
 def test_digest_and_old_ways_are_as_before(synth, tmp_path):
