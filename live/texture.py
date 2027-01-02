@@ -136,10 +136,10 @@ def patches(lab: np.ndarray, E: np.ndarray) -> np.ndarray:
 
 
 def pack(w: np.ndarray, h: np.ndarray, size: int) -> Optional[tuple]:
-    """Rows of falling height -> (x, y) or None if they do not fit. A row's free end is filled with what is low enough (two levels)."""
+    """Rows of falling height -> (x, y) or None if they do not fit. What comes later is lower and goes to the free end of a row it fits into."""
     o = np.argsort(-h, kind="stable")
     X, Y = np.zeros(len(w), np.int64), np.zeros(len(w), np.int64)
-    rows = []  # [y, height, x of the free end, sub rows]
+    rows = []
     y = 0
     from bisect import bisect_left
 
@@ -166,10 +166,6 @@ def pack(w: np.ndarray, h: np.ndarray, size: int) -> Optional[tuple]:
     return X, Y
 
 
-def _stack_columns(w, h, size):
-    return pack(w, h, size)
-
-
 def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, size: int, tol: float, clock: Clock, tell=lambda step, x: None, level: bool = True) -> dict:
     """-> {"image" (S, S, 3) uint8, "uv" (3 m, 2) per triangle corner with v = 0 at the bottom, "colors" per vertex, "info"}. ``photos``: PIL pictures in the order of ``d["ids"]``,
     ``K``: their fx, fy, cx, cy in pixels."""
@@ -182,9 +178,9 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
     lab = agree(who, val, E)
     p = patches(lab, E)
     # small patches go to the photo round them, if that one sees them
-    for _ in range(3):
+    for _ in range(6):
         cnt = np.bincount(p)
-        small = cnt[p] < 12
+        small = cnt[p] < 40
         a, b = np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]]
         k = small[a] & (lab[a] != lab[b]) & (lab[b] >= 0) & (who[a] == lab[b][:, None]).any(1)
         if not k.any():
@@ -257,9 +253,11 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
     del smooth
     before = after = None
     G = np.zeros_like(F)
-    if level and len(node):
-        G, before, after = _level(F, nv, inv.reshape(-1, 3), clock)
-        raw = _add(raw, tx[f], G[inv].reshape(-1, 3, 3), clock)
+    if len(node):
+        if level:
+            G, before, after = _level(F, nv, inv.reshape(-1, 3), clock)
+        raw, there = _add(raw, tx[f], G[inv].reshape(-1, 3, 3), clock)
+        raw = _blank(raw, there)  # only what lies on the mesh stays of a photo, not the rest of the rectangle it was cut out in
     clock.lap("texture_seams")
     sums, cnt = np.stack([np.bincount(nv, (F + G)[:, k], len(V)) for k in range(3)], 1), np.bincount(nv, minlength=len(V))
     C = np.full((len(V), 3), 128.0)
@@ -272,7 +270,8 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
         _tiles(raw, tx, un, C[T[un]].astype(np.float32), size, room, per)
     image = raw.round().clip(0, 255).astype(np.uint8)
     uv = np.stack([tx[..., 0] / size, 1 - tx[..., 1] / size], -1).reshape(-1, 2).clip(0, 1)
-    used = np.abs(np.cross(tx[f][:, 1] - tx[f][:, 0], tx[f][:, 2] - tx[f][:, 0])).sum() / 2 / size ** 2 if len(f) else 0.0
+    p1, p2 = tx[f][:, 1] - tx[f][:, 0], tx[f][:, 2] - tx[f][:, 0]
+    used = np.abs(p1[:, 0] * p2[:, 1] - p1[:, 1] * p2[:, 0]).sum() / 2 / size ** 2
     A = face_normals(V, T)[1]
     clock.lap("texture_write")
     return {"image": image, "uv": uv, "colors": C, "info": {"size": size, "patches": int(len(u)), "scale_of_photo": round(float(s), 3), "used_area": round(float(used), 3), "photos_used": int(len(np.unique(lab_c))),
@@ -316,7 +315,7 @@ def _level(F: np.ndarray, nv: np.ndarray, tri: np.ndarray, clock: Clock, inside:
 def _add(img: np.ndarray, tx: np.ndarray, G: np.ndarray, clock: Clock) -> np.ndarray:
     """Adds the correction, linear in every triangle, to the texels of the triangles and to a margin round them."""
     size = img.shape[0]
-    field = np.zeros(img.shape, np.float32)
+    field, there = np.zeros(img.shape, np.float32), np.zeros(img.shape[:2], bool)
     lo = np.floor(tx.min(1)).astype(int) - 1
     ext = (np.ceil(tx.max(1)).astype(int) + 1 - lo).max(1)
     d1, d2 = tx[:, 1] - tx[:, 0], tx[:, 2] - tx[:, 0]
@@ -346,8 +345,25 @@ def _add(img: np.ndarray, tx: np.ndarray, G: np.ndarray, clock: Clock) -> np.nda
                     w = w.clip(0)
                     w /= w.sum(1, keepdims=True)
                 field[y[i, r, 0], x[i, 0, c]] = (w[..., None] * G[part][i]).sum(1)
+                if margin:
+                    there[y[i, r, 0], x[i, 0, c]] = True
             clock.look()
-    return img + field
+    return img + field, there
+
+
+def _blank(img: np.ndarray, there: np.ndarray, by: int = 16) -> np.ndarray:
+    """Everything outside the triangles becomes a soft mix of the colours near by: nothing bleeds in when a viewer shrinks the texture, and the file gets smaller."""
+    size = img.shape[0]
+    n = size // by
+    w = there.reshape(n, by, n, by).sum((1, 3)).astype(np.float32)
+    low = np.stack([np.where(there, img[..., k], 0).reshape(n, by, n, by).sum((1, 3)) for k in range(3)], -1)
+    for s in (1, 4, 16):
+        gw = ndimage.gaussian_filter(w, s)
+        g = np.stack([ndimage.gaussian_filter(low[..., k], s) for k in range(3)], -1)
+        k = w < by
+        low[k], w[k] = (g / np.maximum(gw, 1e-6)[..., None])[k] * by, np.where(gw[k] > 1e-3, by, w[k])
+    low = np.where(w[..., None] > 0, low / np.maximum(w, 1e-6)[..., None], 128)
+    return np.where(there[..., None], img, low.repeat(by, 0).repeat(by, 1))
 
 
 def _tiles(img: np.ndarray, tx: np.ndarray, un: np.ndarray, C: np.ndarray, size: int, top: int, per: int) -> None:

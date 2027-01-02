@@ -21,6 +21,7 @@ QUALITY = {  # cells along the longest edge at most, triangles at most, share of
     "standard": {"res": 420, "triangles": 300_000, "piece": 0.004, "voxels": 60_000_000},
     "fine": {"res": 700, "triangles": 800_000, "piece": 0.002, "voxels": 120_000_000}}
 BLOCK = 8
+DEBUG = False
 RAW_MOST = 6_000_000  # triangles before thinning: about 2.5 GB
 
 
@@ -276,11 +277,23 @@ def _err(q: np.ndarray, x: np.ndarray) -> np.ndarray:
     return (q[:, 0] * a * a + 2 * q[:, 1] * a * b + 2 * q[:, 2] * a * c + 2 * q[:, 3] * a + q[:, 4] * b * b + 2 * q[:, 5] * b * c + 2 * q[:, 6] * b + q[:, 7] * c * c + 2 * q[:, 8] * c + q[:, 9])
 
 
+def _solve(q: np.ndarray, reg: np.ndarray, mid: np.ndarray) -> np.ndarray:
+    """(A + reg) x = reg mid - b for many symmetric 3 x 3 systems at once."""
+    a, b, c, d, e, f = q[:, 0] + reg, q[:, 1], q[:, 2], q[:, 4] + reg, q[:, 5], q[:, 7] + reg
+    r = reg[:, None] * mid - q[:, [3, 6, 8]]
+    A, B, C = d * f - e * e, c * e - b * f, b * e - c * d
+    D, E, F = a * f - c * c, b * c - a * e, a * d - b * b
+    det = a * A + b * B + c * C
+    det = np.where(np.abs(det) > 1e-300, det, 1e-300)
+    return np.stack([A * r[:, 0] + B * r[:, 1] + C * r[:, 2], B * r[:, 0] + D * r[:, 1] + E * r[:, 2], C * r[:, 0] + E * r[:, 1] + F * r[:, 2]], 1) / det[:, None]
+
+
 def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] = None, tell=lambda x: None, rounds: int = 200) -> tuple:
     """Edge collapse until at most about ``target`` triangles are left. The surface stays a manifold where it was one."""
     o = V.mean(0)
     L = float(np.ptp(V, axis=0).max())
     V, T = (V - o) / L, T.copy()
+    rng = np.random.default_rng(0)
     n0, Q, blocked = len(T), None, np.zeros(0, np.int64)
     for it in range(rounds):
         if len(T) <= target:
@@ -301,8 +314,7 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
         # the best place: where the sum of both quadrics is least; held near the edge, where flat areas leave it open
         mid = 0.5 * (V[a] + V[b])
         reg = 1e-3 * (q[:, 0] + q[:, 4] + q[:, 7]) + 1e-18
-        M = np.stack([q[:, 0] + reg, q[:, 1], q[:, 2], q[:, 1], q[:, 4] + reg, q[:, 5], q[:, 2], q[:, 5], q[:, 7] + reg], 1).reshape(-1, 3, 3)
-        x = np.linalg.solve(M, (-q[:, [3, 6, 8]] + reg[:, None] * mid)[..., None])[..., 0]
+        x = _solve(q, reg, mid)
         ln = np.linalg.norm(V[a] - V[b], axis=1)
         away = np.linalg.norm(x - mid, axis=1) > 2 * ln
         x[away] = mid[away]
@@ -316,7 +328,7 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
             break
         lim = np.partition(cost[good], min(int(0.45 * good.sum()), good.sum() - 1))[min(int(0.45 * good.sum()), good.sum() - 1)]
         rank = np.empty(len(cost), np.int64)
-        rank[np.argsort(cost, kind="stable")] = np.arange(len(cost))
+        rank[np.argsort(cost * np.exp(1.5 * rng.random(len(cost))), kind="stable")] = np.arange(len(cost))  # stirred a little: in a smooth field there are few least ones
         # the least of all edges that touch a neighbour: no two collapses share a triangle
         m1 = np.full(n, len(cost), np.int64)
         np.minimum.at(m1, a, rank), np.minimum.at(m1, b, rank)
@@ -370,6 +382,8 @@ def simplify(V: np.ndarray, T: np.ndarray, target: int, clock: Optional[Clock] =
         V, Q, T = V[u], Q[u], j.reshape(-1, 3)
         if clock:
             clock.look()
+        if DEBUG:
+            print(it, len(T), len(s))
         tell(min(1.0, (n0 - len(T)) / max(1, n0 - target)))
         if not len(s) and it % 12 != 11 and not len(blocked):
             break
