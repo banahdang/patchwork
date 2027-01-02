@@ -20,6 +20,9 @@
   const KINDS = ['points', 'model', 'numbers', 'source', 'other'], OWN = new Set(['record.json', 'stream.bin']);
   const okFile = (n) => typeof n === 'string' && /^[A-Za-z0-9][\w-]{0,60}(\.[a-z0-9]{1,8}){1,2}$/.test(n) && !/\.(x?html?|shtml|svg|xml|xsl|css|m?js|exe|bat|cmd|com|scr|msi|apk|app|dmg|pkg|sh|ps1|vbs|jar|lnk|url)$/.test(n) && !OWN.has(n);
   const kindOf = (n, given) => (KINDS.includes(given) ? given : /^((mesh|model)[_-]?)?(source|material|input)s?(?![a-z])/.test(n) ? 'source' : /^(numbers|mesh)\.json$/.test(n) ? 'numbers' : /\.ply$/.test(n) ? 'points' : /^model/.test(n) || /\.(glb|stl|obj|mtl)$/.test(n) ? 'model' : 'other');
+  // A JSON file of a server as it goes up: without the number of its session (the name of the device's kind is in it), the keys to go on with it, and the address of its results
+  const LEFT = new Set(['session_id', 'resume', 'resume_key', 'token', 'key', 'user_agent', 'device', 'device_name', 'host', 'hostname', 'ip', 'client', 'url', 'address', 'path', 'instance']), strip = (k, v) => (LEFT.has(k) ? undefined : k === 'result' && v && typeof v === 'object' ? { ...v, id: undefined } : v);
+  function outgoing(name, data) { if (!/\.json$/.test(name) || data.byteLength > 2e7) return data; try { const t = dec.decode(data), o = JSON.parse(t); let hit = false; const r = JSON.stringify(o, (k, v) => { const x = strip(k, v); if (x !== v) hit = true; return x; }, 1); return hit ? enc.encode(r).buffer : data; } catch { return data; } }
   const showsRoom = (k) => k === 'source' || k === 'other', inOnline = (n) => OWN.has(n) || okFile(n), BIG = 8e6;
 
   // what went wrong, in words that say what to do. kind: for the page and the tests
@@ -31,7 +34,7 @@
     busy: '요청이 많아 Hugging Face가 잠시 막았습니다. 몇 분 뒤에 다시 해 보세요.',
     full: 'Hugging Face의 저장 공간이 모자라거나 파일이 너무 큽니다.',
     server: 'Hugging Face 쪽 문제로 답을 받지 못했습니다. 잠시 뒤 다시 해 보세요.',
-    gone: '온라인에서 이미 지워졌습니다.', broken: '받은 내용이 깨졌거나 이 화면이 모르는 모양입니다.', stopped: '그만두었습니다.',
+    gone: '온라인에서 이미 지워졌습니다.', strange: '같은 스캔이나 장소에 이 화면이 읽지 못하는 항목이 있어 지우지 않았습니다. 화면을 새로 고친 뒤 다시 해 보세요.', broken: '받은 내용이 깨졌거나 이 화면이 모르는 모양입니다.', stopped: '그만두었습니다.',
   };
   class OnlineError extends Error { constructor(kind, more = '') { super(WORDS[kind] + (more ? ` (${more})` : '')); this.kind = kind; } }
   const ofStatus = (n) => new OnlineError(n === 401 ? 'token' : n === 403 ? 'rights' : n === 404 ? 'missing' : n === 429 ? 'busy' : n === 402 || n === 413 || n === 507 ? 'full' : 'server', [401, 403, 404].includes(n) ? '' : `답 ${n}`);
@@ -147,7 +150,7 @@
           const ours = note && note.schema === FORMAT && note.kind === 'pending' && note.scan_id === id && note.upload === up, paths = [...d.keys()].map((n) => `${ROOT}/data/${k}/${n}`), last = Math.max(revTime(up), ...[...paths, ...(b ? [b.path] : [])].map((x) => when.get(x) || 0)), named = d.size && [...d.keys()].every((n) => Array.isArray(note && note.files) && note.files.includes(n));
           if (ours && (named || !d.size) && !blind && !ids.has(id) && !words.includes(up)) { if (last < Date.now() - DAY) left.push({ id, up, at: last, names: [...d.keys()], bytes: size, paths: [...paths, b.path] }); } else if (!b) { loose += d.size; looseBytes += size; }
         }
-        for (const [k, v] of [...seen]) if (!v) seen.delete(k); Object.assign(this, { places, scans, hollow, left, strange: { entries: strange.map((e) => e.path), files: odd + loose, bytes: oddBytes + looseBytes }, bytes, seen, files, at: Date.now() }); if (this.state !== 'checking') this.#say('on'); return this;
+        for (const [k, v] of [...seen]) if (!v) seen.delete(k); Object.assign(this, { places, scans, hollow, left, strange: { entries: strange.map((e) => ({ path: e.path, id: e.id, text: raw.has(e.path) ? raw.get(e.path) : null })), files: odd + loose, bytes: oddBytes + looseBytes }, bytes, seen, files, at: Date.now() }); if (this.state !== 'checking') this.#say('on'); return this;
       } catch (e0) { const e = asOnline(e0); if (this.hub === hub && this.state !== 'checking') this.#say('error', e); throw e; }
     }
     #entry(e, buf) { // one small file of the list -> a checked entry, or null
@@ -203,7 +206,7 @@
       const old = cur.revs.map((r) => `${ROOT}/list/${kind}s/${id}/${r}.json`); await this.hub.drop(old).catch(() => {}); await this.refresh(); return { ok: true }; // the replaced ones do not count any more; whether they go is only tidiness
     }
     putPlace(id, json, noWhere, mark) { return this.#put('place', id, () => ({ location_left_out: !!noWhere, place: json }), mark); }
-    putScan(id, change, mark) { return this.#put('scan', id, (cur) => this.#body(cur, { scan: { ...cur.heads[0].raw.scan, ...change } }), mark); }
+    putScan(id, change, mark) { return this.#put('scan', id, (cur) => this.#body(cur, { scan: { ...cur.heads[0].raw.scan, ...change }, ...(change.location ? { location_left_out: false } : {}) }), mark); }
     // told: marks of what the person was told about. Something else there by now: nothing is deleted, { changed }
     async dropScans(ids, told) { await this.refresh(); const now = ids.map((i) => this.mark('scan', i)).join('|'); if (now !== told) return { changed: true }; await this.#wipe(ids, []); return { ok: true }; }
     async dropPlace(id, told) { await this.refresh(); if (this.markPlace(id) !== told) return { changed: true }; await this.#wipe([...this.scans.values(), ...this.hollow.values()].filter((s) => s.place === id).map((s) => s.id), [id]); return { ok: true }; }
@@ -212,11 +215,12 @@
     markHollow() { return [...this.hollow.values()].map((s) => `${s.id}:${s.revs.join(' ')}:${s.there.length}`).sort().join('|'); }
     async dropHollow(told) { await this.refresh(); if (this.markHollow() !== told) return { changed: true }; await this.#wipe([...this.hollow.keys()], []); return { ok: true }; }
     async #wipe(scans, places) { // the list first: what is broken off after that is only left-overs
+      if (this.strange.entries.some((e) => scans.includes(e.id) || places.includes(e.id) || scans.some((i) => [this.scans.get(i), this.hollow.get(i)].some((x) => x && x.uploads.some((u) => e.text && e.text.includes(u)))))) throw new OnlineError('strange'); // a later version of this page may need what these point to
       const S = scans.flatMap((i) => [this.scans.get(i), this.hollow.get(i)]).filter(Boolean), P = places.map((i) => this.places.get(i)).filter(Boolean), list = [...S.flatMap((s) => s.revs.map((r) => `${ROOT}/list/scans/${s.id}/${r}.json`)), ...P.flatMap((p) => p.revs.map((r) => `${ROOT}/list/places/${p.id}/${r}.json`))], data = S.flatMap((s) => s.uploads.map((u) => `${ROOT}/data/${s.id}/${u}/`)), files = [...this.files.keys()].filter((p) => data.some((d) => p.startsWith(d)));
       if (list.length) await this.hub.drop(list); if (files.length) await this.hub.drop(files); const still = () => list.some((p) => this.files.has(p)); if (!(await this.#settled(() => !still()))) throw new OnlineError('server', '지우지 못함'); const rest = files.filter((p) => this.files.has(p)); if (rest.length) await this.hub.drop(rest);
     }
     markLeft() { return this.left.flatMap((x) => x.paths).sort().join('|'); }
     async tidy(told) { await this.refresh(); if (this.markLeft() !== told) return { changed: true }; const p = this.left.flatMap((x) => x.paths); if (p.length) await this.hub.drop(p); await this.refresh(); return { ok: true }; } // left-overs of uploads that were broken off, those that were shown
   }
-  window.LiveOnline = { Online, HfHub, FakeHub, OnlineError, Token, FORMAT, KEY, okFile, kindOf, showsRoom };
+  window.LiveOnline = { Online, HfHub, FakeHub, OnlineError, Token, FORMAT, KEY, okFile, kindOf, showsRoom, strip, outgoing, sha };
 })();
