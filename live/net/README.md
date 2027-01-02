@@ -161,6 +161,7 @@ LIVE_ORIGINS=https://<화면의 주소> python3 -m live.net.serve ...   # Jobs�
 
 - `LIVE_ORIGINS`: 이 서버의 답(`/healthz`, `/api/server`, 결과 파일)을 읽어도 되는 페이지의 주소. 쉼표로 여러 개, 정확한 주소만(`*` 없음). 비우면 전과 같이 막힌다. 모양이 틀리면 켜기 전에 끝난다. 접속 열쇠는 그대로 필요하다.
 - 없으면 그 화면에서는 실시간 연결(실제 속도로 올리기, 촬영)만 되고 결과 파일은 받지 못한다.
+- 온라인 갤러리(F-006): 이 폴더의 화면에서만 연결된다. 저장 공간은 `--bucket <소유자>/<이름>`(기본 `banahdang/patchwork-gallery`, 빈 값이면 끔). `hf-hub.js`는 `live/app/vendor`의 것이고 만드는 법과 해시가 거기 있다.
 - 화면의 `_headers`는 `https://*.trycloudflare.com`에만 연결을 허락한다. 다른 터널이나 Space면 `--engine`(예: `--engine 'https://*.hf.space'`). `LIVE_ORIGINS`는 `live.net.space`도 읽는다.
 - 사람은 로그의 `APP_URL=` 또는 `PHONE_URL=` 줄을 통째로 화면의 "연결 코드"에 붙여 넣는다.
 
