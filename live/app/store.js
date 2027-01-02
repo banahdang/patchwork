@@ -41,6 +41,8 @@
   const save = async (list, memory) => (await change(() => ({ ops: list.map(([n, v]) => ['put', n, v]) }), memory)).safe;
   // the scans go, and with them each run that only the gallery had and that no other scan needs
   function without(v, list) { const ops = [], ids = new Set(list.map((s) => s.id)), left = v.scans.filter((s) => !ids.has(s.id)); for (const s of list) ops.push(['del', 'scans', s.id]); for (const r of new Set(list.map((s) => s.run))) { if (!v.scans.some((s) => s.run === r && s.only)) continue; const rest = left.filter((s) => s.run === r); if (rest.length) { for (const s of rest) if (!s.only) ops.push(['put', 'scans', { ...s, only: true }]); } else ops.push(['del', 'records', r], ['del', 'files', r]); } return ops; }
+  // What deleting these scans here would do to the 3D of each: 'gone' for good · 'left' among the records · 'shared' with another scan. One text, so that what was said can be compared with what is so
+  const fate = (v, ids) => { const has = new Set(ids); return v.scans.filter((s) => has.has(s.id)).map((s) => `${s.id}:${v.scans.some((x) => x.run === s.run && !has.has(x.id)) ? 'shared' : v.scans.some((x) => x.run === s.run && x.only) || !v.records.has(s.run) ? 'gone' : 'left'}`).sort().join(' '); };
   async function all(name) { let a = []; if (await open()) try { a = await run('readonly', name, (s) => s.getAll()); } catch (e) { failed(e); } return [...a.filter((x) => !mem[name].has(x.id)), ...mem[name].values()]; }
   async function get(name, id) { if (mem[name].has(id)) return mem[name].get(id); if (await open()) try { return (await run('readonly', name, (s) => s.get(id))) || null; } catch (e) { failed(e); } return null; }
   async function wipe(list) { for (const [n, id] of list) mem[n].delete(id); if (await open()) try { await run('readwrite', [...new Set(list.map((x) => x[0]))], (...s) => { const of = Object.fromEntries(s.map((x) => [x.name, x])); for (const [n, id] of list) of[n].delete(id); }); } catch { /* gone anyway */ } }
@@ -49,16 +51,20 @@
     put: (rec) => save([['records', rec]]),
     async all() { const off = new Set((await all('scans')).filter((s) => s.only).map((s) => s.run)); return (await all('records')).filter((r) => !off.has(r.id)).sort((x, y) => y.at - x.at); }, // the list of records
     get: (id) => get('records', id), // also one that only the gallery still has
-    del: (id) => change((v) => { const on = v.scans.filter((s) => s.run === id); return { inGallery: on.length, ops: on.length ? on.map((s) => ['put', 'scans', { ...s, only: true }]) : [['del', 'records', id], ['del', 'files', id]] }; }),
+    // told: how many scans of the gallery the person was told to have this run. Another number by now: nothing is deleted, { changed }
+    del: (id, told = null) => change((v) => { const on = v.scans.filter((s) => s.run === id); if (told != null && told !== on.length) return { changed: true }; return { inGallery: on.length, ops: on.length ? on.map((s) => ['put', 'scans', { ...s, only: true }]) : [['del', 'records', id], ['del', 'files', id]] }; }),
     async putFiles(id, files) { const o = await change((v) => (v.records.has(id) ? { ops: [['put', 'files', { id, files }]] } : { gone: true })); return o.safe && !o.gone; }, // the record was deleted meanwhile: no files without one
     async memo(id, memo) { const rec = await get('records', id); return !!rec && change((v) => (v.records.has(id) ? { ops: [['put', 'records', { ...rec, memo }]] } : {})); },
     async files(id) { const x = await get('files', id); return x ? x.files : null; },
     async kept() { return open(); },
     // ---- the gallery
     places: () => all('places'), scans: () => all('scans'), scanOf, save, change, without,
-    dropScans: (list) => { const ids = new Set(list.map((s) => s.id)); return change((v) => ({ ops: without(v, v.scans.filter((s) => ids.has(s.id))) })); },
+    async both() { if (await open()) try { const got = await new Promise((yes, no) => { const t = db.transaction(['places', 'scans'], 'readonly'), a = t.objectStore('places').getAll(), b = t.objectStore('scans').getAll(); t.oncomplete = () => yes([a.result, b.result]); t.onabort = () => no(t.error || new Error('aborted')); }); return [lay('places', got[0]), lay('scans', got[1])]; } catch (e) { failed(e); } return [lay('places', []), lay('scans', [])]; }, // of one moment: never a scan without the place that came with it
+    fate: async (ids) => (await change((v) => ({ fate: fate(v, ids) }))).fate,
+    // told: the fate that the person was told. Another one by now (two windows with a question open): nothing is deleted, { changed }
+    dropScans: (list, told = null) => { const ids = new Set(list.map((s) => s.id)); return change((v) => (told != null && told !== fate(v, ids) ? { changed: true } : { ops: without(v, v.scans.filter((s) => ids.has(s.id))) })); },
     // seen: ids of the scans the person was told about. Others there by now: nothing is deleted, { more }
-    dropPlace: (id, seen = null) => change((v) => { const on = v.scans.filter((s) => s.place === id), more = seen ? on.filter((s) => !seen.includes(s.id)).length : 0; return more ? { more } : { ops: [['del', 'places', id], ...without(v, on)] }; }),
+    dropPlace: (id, seen = null, told = null) => change((v) => { const on = v.scans.filter((s) => s.place === id), more = seen ? on.filter((s) => !seen.includes(s.id)).length : 0; return more ? { more } : told != null && told !== fate(v, on.map((s) => s.id)) ? { changed: true } : { ops: [['del', 'places', id], ...without(v, on)] }; }),
     // one run is in the gallery once. o: { scan, place (a new one) | null, where, rec, files } -> { had } it is already there, { gone } that place is not there any more
     add: ({ scan, place, where, rec, files }) => change((v) => {
       const had = v.scans.find((s) => s.run === scan.run); if (had) return { had }; const ops = [['put', 'scans', scan]], old = v.places.find((p) => p.id === scan.place); if (place) ops.push(['put', 'places', place]); else if (!old) return { gone: true }; else if (where && !old.where) ops.push(['put', 'places', { ...old, where, changed: scan.added }]);
