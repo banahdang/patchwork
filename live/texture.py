@@ -1,5 +1,7 @@
 """L-012: the photos themselves on the mesh. numpy, scipy and PIL.
 
+0. **Fine alignment**: poses that are good enough for the surface are still some pixels off for a picture (0.5 degrees = 4 pixels). Every photo is turned and shifted a little until the photos agree
+   about the brightness of the surface points they share (after Zhou and Koltun, "Color Map Optimization", 2014, the rigid part). Only the texture uses these poses.
 1. **Which photo**: every triangle is looked up in every photo. A photo counts where its own depth map says that it saw this surface there (not something in front of it, not something behind), from
    the front rather than from the side, near rather than far, and where the picture is sharp; photos whose colour there differs from that of the others (somebody walked by) count less. Neighbouring triangles are then
    pulled to the same photo, so that there are few seams.
@@ -44,12 +46,12 @@ def sharpness(grey: np.ndarray) -> float:
     return float(np.sqrt(ndimage.laplace(g).var() / max(1e-6, (g - ndimage.gaussian_filter(g, 8)).var())))
 
 
-def choose(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, tol: float, clock: Clock, tell=lambda x: None) -> tuple:
+def choose(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, tol: float, clock: Clock, tell=lambda x: None, M: Optional[np.ndarray] = None) -> tuple:
     """-> (candidates (m, KEEP) photo index or -1, their score, colour of the centre in each)."""
     N, _ = face_normals(V, T)
     X = V[T].mean(1)
     m, n = len(T), len(photos)
-    M = cl.cv_poses(d["c2w"])
+    M = cl.cv_poses(d["c2w"]) if M is None else M
     who, val, col = np.full((m, KEEP), -1, np.int16), np.zeros((m, KEEP), np.float32), np.zeros((m, KEEP, 3), np.float32)
     sh = np.array([sharpness(np.asarray(p.convert("L"))) for p in photos])
     sh = np.clip(sh / max(1e-9, np.median(sh)), 0.3, 1.5)
@@ -92,6 +94,82 @@ def choose(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, t
         off = np.abs(a[many] - med[:, None]).max(-1)
         val[many] *= np.exp(-np.nan_to_num(np.maximum(0, off - 25) / 20.0) ** 2).clip(0.02)
     return who, val, col
+
+
+def visible(X: np.ndarray, N: np.ndarray, d: dict, j: int, M: np.ndarray, k, size, tol: float) -> np.ndarray:
+    """Surface points (with normals) that photo ``j`` shows, by its own depth map."""
+    W, H = size
+    x, y, q = project(X, k, M)
+    with np.errstate(invalid="ignore"):
+        i = np.flatnonzero((x > 4) & (y > 4) & (x < W - 4) & (y < H - 4))
+    cam, z = d["cam"][j], d["z"][j]
+    c, r = np.rint((x[i] - k[2]) / k[0] * cam[0] + cam[2]).astype(int), np.rint((y[i] - k[3]) / k[1] * cam[1] + cam[3]).astype(int)
+    ok = (c >= 0) & (r >= 0) & (c < z.shape[1]) & (r < z.shape[0])
+    i, c, r = i[ok], c[ok], r[ok]
+    dep = z[r, c]
+    e = M[:3, 3] - X[i]
+    return i[(dep > 0) & (np.abs(dep - q[i]) < tol + 0.01 * q[i]) & ((e * N[i]).sum(1) > 0.3 * np.linalg.norm(e, axis=1))]
+
+
+def align(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, tol: float, clock: Clock, most: int = 40_000, tell=lambda x: None) -> tuple:
+    """Step 0 -> (CV poses for the photos, info)."""
+    from scipy.spatial.transform import Rotation
+
+    N, A = face_normals(V, T)
+    f = np.random.default_rng(0).choice(len(T), min(most, 4 * len(T)), p=A / A.sum())  # evenly over the surface
+    w = np.random.default_rng(1).dirichlet([1, 1, 1], len(f))
+    X, N = (V[T[f]] * w[..., None]).sum(1), N[f]
+    M0 = cl.cv_poses(d["c2w"])
+    M, n = M0.copy(), len(photos)
+    see = [visible(X, N, d, j, M[j], K[j], photos[j].size, tol) for j in range(n)]
+    cnt = np.bincount(np.concatenate(see), minlength=len(X))
+    see = [i[cnt[i] >= 2] for i in see]
+    z0 = float(np.median(d["z"][d["z"] > 0][::101]))
+    grey = [np.asarray(p.convert("L"), np.float32) for p in photos]
+    prior = np.r_[[1 / np.radians(0.5) ** 2] * 3, [1 / (0.01 * z0) ** 2] * 3]
+    hist = []
+    plan = (6.0, 6.0, 3.0, 3.0, 3.0, 1.5, 1.5, 1.0, 1.0)
+    for it, blur in enumerate(plan):
+        if it == 0 or blur != plan[it - 1]:
+            I = [ndimage.gaussian_filter(g, blur) for g in grey]
+            D = [(np.gradient(g, axis=1), np.gradient(g, axis=0)) for g in I]
+        val, loc = [], []
+        for j in range(n):
+            x, y, z = project(X[see[j]], K[j], M[j])
+            at = [np.nan_to_num(y) - 0.5, np.nan_to_num(x) - 0.5]
+            v = ndimage.map_coordinates(I[j], at, order=1, mode="nearest")
+            val.append(v), loc.append((at, x, y, z))
+        for _ in range(3):  # the brightness of every photo as a whole, then the mean of each point
+            S = np.bincount(np.concatenate(see), np.concatenate(val), len(X)) / np.maximum(cnt, 1)
+            val = [v - np.median(v - S[i]) if len(i) else v for v, i in zip(val, see)]
+        S = np.bincount(np.concatenate(see), np.concatenate(val), len(X)) / np.maximum(cnt, 1)
+        r_all = np.concatenate([v - S[i] for v, i in zip(val, see)])
+        hist.append(round(float(np.sqrt(np.mean(np.clip(r_all, -60, 60) ** 2))), 3))
+        for j in range(n):
+            i = see[j]
+            if len(i) < 200:
+                continue
+            at, x, y, z = loc[j]
+            gx, gy = (ndimage.map_coordinates(g, at, order=1, mode="nearest") for g in D[j])
+            r = (val[j] - S[i]) * np.clip(cnt[i] / np.maximum(cnt[i] - 1, 1), 1, 2)
+            Y = (X[i] - M[j][:3, 3]) @ M[j][:3, :3]
+            px, py = gx * K[j][0] / Y[:, 2], gy * K[j][1] / Y[:, 2]
+            g3 = np.stack([px, py, -(px * Y[:, 0] + py * Y[:, 1]) / Y[:, 2]], 1)  # of the brightness by the point, camera frame
+            J = np.concatenate([np.cross(g3, Y), -g3], 1)  # the camera turns by w and moves by v (both in its own frame)
+            s2 = np.maximum(np.median(np.abs(r)) * 1.5, 2.0)
+            h = 1.0 / np.maximum(1.0, np.abs(r) / s2) / s2 ** 2 * min(1.0, 2000 / len(i)) * np.isfinite(J).all(1)
+            J, r = np.nan_to_num(J), np.nan_to_num(r)
+            o = M0[j][:3, :3].T @ M[j][:3, :3]
+            off = np.r_[Rotation.from_matrix(o).as_rotvec(), M[j][:3, :3].T @ (M[j][:3, 3] - M0[j][:3, 3])]
+            q = np.linalg.solve((J * h[:, None]).T @ J + np.diag(prior), -(J * h[:, None]).T @ r - prior * off)
+            M[j][:3, 3] += M[j][:3, :3] @ q[3:]
+            M[j][:3, :3] = M[j][:3, :3] @ Rotation.from_rotvec(q[:3]).as_matrix()
+        clock.look()
+        tell((it + 1) / len(plan))
+    turn = np.degrees(np.linalg.norm(Rotation.from_matrix(np.einsum("nji,njk->nik", M0[:, :3, :3], M[:, :3, :3])).as_rotvec(), axis=1))
+    far = (turn > 1.5) | (np.linalg.norm(M[:, :3, 3] - M0[:, :3, 3], axis=1) > 0.03 * z0)  # slipped along something that repeats
+    M[far], turn[far] = M0[far], 0
+    return M, {"photos_put_back": int(far.sum()), "difference_by_round": hist, "turned_deg_median": round(float(np.median(turn)), 3), "turned_deg_max": round(float(turn.max()), 3)}
 
 
 def _small(im, by: int) -> np.ndarray:
@@ -172,7 +250,9 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
     from PIL import Image
 
     m = len(T)
-    who, val, _ = choose(V, T, d, photos, K, tol, clock, lambda x: tell("photos", x))
+    M, fit = align(V, T, d, photos, K, tol, clock, tell=lambda x: tell("photos", 0.6 * x))
+    clock.lap("texture_align")
+    who, val, _ = choose(V, T, d, photos, K, tol, clock, lambda x: tell("photos", 0.6 + 0.4 * x), M)
     clock.lap("texture_choose")
     E = neighbours(T)
     lab = agree(who, val, E)
@@ -188,7 +268,6 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
         lab[a[k]] = lab[b[k]]
         p = patches(lab, E)
     clock.lap("texture_labels")
-    M = cl.cv_poses(d["c2w"])
     seen = lab >= 0
     px = np.zeros((m, 3, 2), np.float64)
     for j in np.unique(lab[seen]):
@@ -274,8 +353,8 @@ def bake(V: np.ndarray, T: np.ndarray, d: dict, photos: list, K: np.ndarray, siz
     used = np.abs(p1[:, 0] * p2[:, 1] - p1[:, 1] * p2[:, 0]).sum() / 2 / size ** 2
     A = face_normals(V, T)[1]
     clock.lap("texture_write")
-    return {"image": image, "uv": uv, "colors": C, "info": {"size": size, "patches": int(len(u)), "scale_of_photo": round(float(s), 3), "used_area": round(float(used), 3), "photos_used": int(len(np.unique(lab_c))),
-                                                           "seen_area": round(float(A[seen].sum() / A.sum()), 4), "seam_step_before": before, "seam_step_after": after}}
+    return {"image": image, "uv": uv, "colors": C, "poses": M, "info": {"size": size, "patches": int(len(u)), "scale_of_photo": round(float(s), 3), "used_area": round(float(used), 3), "photos_used": int(len(np.unique(lab_c))),
+                                                           "seen_area": round(float(A[seen].sum() / A.sum()), 4), "alignment": fit, "seam_step_before": before, "seam_step_after": after}}
 
 
 def _pack_in(wh, size, room):
@@ -355,14 +434,15 @@ def _blank(img: np.ndarray, there: np.ndarray, by: int = 16) -> np.ndarray:
     """Everything outside the triangles becomes a soft mix of the colours near by: nothing bleeds in when a viewer shrinks the texture, and the file gets smaller."""
     size = img.shape[0]
     n = size // by
-    w = there.reshape(n, by, n, by).sum((1, 3)).astype(np.float32)
-    low = np.stack([np.where(there, img[..., k], 0).reshape(n, by, n, by).sum((1, 3)) for k in range(3)], -1)
-    for s in (1, 4, 16):
-        gw = ndimage.gaussian_filter(w, s)
-        g = np.stack([ndimage.gaussian_filter(low[..., k], s) for k in range(3)], -1)
-        k = w < by
-        low[k], w[k] = (g / np.maximum(gw, 1e-6)[..., None])[k] * by, np.where(gw[k] > 1e-3, by, w[k])
-    low = np.where(w[..., None] > 0, low / np.maximum(w, 1e-6)[..., None], 128)
+    w = there.reshape(n, by, n, by).mean((1, 3), dtype=np.float32)
+    low = np.stack([np.where(there, img[..., k], 0).reshape(n, by, n, by).mean((1, 3)) for k in range(3)], -1)  # times w
+    out = np.full(low.shape, 128.0, np.float32)
+    for s in (16, 4, 1, 0):  # from far to near: the nearest colours win
+        gw = ndimage.gaussian_filter(w, s) if s else w
+        k = gw > 0.02
+        g = np.stack([ndimage.gaussian_filter(low[..., c], s) if s else low[..., c] for c in range(3)], -1)
+        out[k] = g[k] / gw[k][:, None]
+    low = out
     return np.where(there[..., None], img, low.repeat(by, 0).repeat(by, 1))
 
 

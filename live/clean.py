@@ -24,10 +24,9 @@ from scipy.spatial import cKDTree
 from contracts import conventions as cv
 
 LEVELS = ("off", "light", "medium", "strong")
-STRENGTH = {"light": {"bend": 0.10, "slope": 0.12, "grow": 0, "through": 3, "ratio": 2.0, "tol": 0.06, "lonely": 0, "clump": 0.005, "conf": 0.05},
-            "medium": {"bend": 0.05, "slope": 0.07, "grow": 1, "through": 2, "ratio": 1.0, "tol": 0.045, "lonely": 4, "clump": 0.03, "conf": 0.10},
-            "strong": {"bend": 0.035, "slope": 0.05, "grow": 1, "through": 2, "ratio": 0.5, "tol": 0.035, "lonely": 2, "clump": 0.10, "conf": 0.20}}
-CLUMP_CELL = 0.035  # of the scene's 90 % extent: two groups nearer than about this hang together
+STRENGTH = {"light": {"bend": 0.10, "slope": 0.12, "grow": 0, "through": 3, "ratio": 2.0, "tol": 0.06, "lonely": 0, "clump": 0.005, "cell": 0.035, "conf": 0.05},
+            "medium": {"bend": 0.05, "slope": 0.07, "grow": 1, "through": 2, "ratio": 1.0, "tol": 0.045, "lonely": 4, "clump": 0.03, "cell": 0.025, "conf": 0.10},
+            "strong": {"bend": 0.035, "slope": 0.05, "grow": 1, "through": 2, "ratio": 0.5, "tol": 0.035, "lonely": 2, "clump": 0.10, "cell": 0.02, "conf": 0.20}}
 
 
 def quantile_rank(c: np.ndarray, ok: np.ndarray) -> np.ndarray:
@@ -159,12 +158,12 @@ def votes(d: dict, tol: float, step: int = 2, most: int = 24, look_ok=None) -> t
     return A, B
 
 
-def clump_mask(P: np.ndarray, share: float, cell: Optional[float] = None) -> tuple:
-    """-> (True = belongs to the main body or to a group of at least ``share`` of it, info). Groups = occupied cubes that touch."""
+def clump_mask(P: np.ndarray, share: float, cell: float = 0.035) -> tuple:
+    """-> (True = belongs to the main body or to a group of at least ``share`` of it, info). Groups = occupied cubes that touch; their edge is ``cell`` of the scene's 90 % extent."""
     if len(P) < 50 or share <= 0:
         return np.ones(len(P), bool), {"groups": 1, "removed_groups": 0}
     lo, hi = np.percentile(P, [5, 95], axis=0)
-    v = cell or CLUMP_CELL * float((hi - lo).max())
+    v = cell * float((hi - lo).max())
     g = np.floor((P - P.min(0)) / max(v, 1e-9)).astype(np.int64)
     u, inv, cnt = np.unique(g, axis=0, return_inverse=True, return_counts=True)
     inv = inv.ravel()
@@ -221,7 +220,7 @@ def clean(d: dict, level: str = "medium", tell=None, step: int = 2) -> tuple:
         P.append(world(z[i], d["cam"][i], T[i], k))
         at.append(np.stack([np.full(int(k.sum()), i), *np.nonzero(k)], 1))
     P, at = np.concatenate(P), np.concatenate(at)
-    ok, g = clump_mask(P, s["clump"])
+    ok, g = clump_mask(P, s["clump"], s["cell"])
     small = np.zeros((len(z), *z[0][::sub, ::sub].shape), bool)
     small[at[~ok, 0], at[~ok, 1] // sub, at[~ok, 2] // sub] = True
     bad = np.repeat(np.repeat(small, sub, 1), sub, 2)[:, : z.shape[1], : z.shape[2]] & (z > 0)
@@ -233,8 +232,9 @@ def clean(d: dict, level: str = "medium", tell=None, step: int = 2) -> tuple:
     return out, info
 
 
-def clean_points(P: np.ndarray, conf: np.ndarray, views: np.ndarray, level: str = "medium") -> tuple:
-    """A bare point map: loose single points and small clumps only (who saw a point is not in it, so nothing can be said about seen through). -> (keep, info)"""
+def clean_points(P: np.ndarray, level: str = "medium") -> tuple:
+    """A bare point map: loose single points and small clumps only (who saw a point is not in it, so nothing can be said about seen through, and a wall that is there twice stays twice).
+    -> (keep, info)"""
     keep = np.ones(len(P), bool)
     if level == "off" or len(P) < 50:
         return keep, {"level": level, "removed": {}}
@@ -243,7 +243,7 @@ def clean_points(P: np.ndarray, conf: np.ndarray, views: np.ndarray, level: str 
     dist = v.query(P, k=min(9, v.n), workers=-1)[0][:, -1]
     lone = dist > {"light": 8, "medium": 5, "strong": 3.5}[level] * np.median(dist)
     keep &= ~lone
-    ok, g = clump_mask(P[keep], s["clump"])
+    ok, g = clump_mask(P[keep], min(s["clump"], 0.02), s["cell"])
     i = np.flatnonzero(keep)
     keep[i[~ok]] = False
     return keep, {"level": level, "removed": {"loose_points": int(lone.sum()), "clumps": int((~ok).sum())}, "clumps": g, "points": len(P), "left": int(keep.sum())}

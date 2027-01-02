@@ -113,7 +113,7 @@ class Room:
     timeout_s = 100.0
 
     def __init__(self, folder: Path, n: int = 60, seed: int = 0, photos: bool = True, grid: int = 0, bend=(1.5, 0.02), steady=(0.35, 0.006), depth=(0.012, 0.012, 0.004, 0.01), edge: int = 2,
-                 window: bool = True, mirror: bool = False, hw=MODEL, flip=(), exposure: float = 0.0, **path_kw):
+                 window: bool = True, mirror: bool = False, hw=MODEL, flip=(), exposure: float = 0.0, fine: int = 2, **path_kw):
         self.folder, self.n, self.seed, self.frame_grid_max, self.frame_points_max = Path(folder), n, seed, grid, 40_000
         self.bend, self.steady, self.depth, self.edge, self.hw, self.flip = bend, steady, depth, edge, hw, set(flip)
         self.input_long_side, self.accel, self.n_calls, self.calls = 0, "", 0, []
@@ -129,8 +129,8 @@ class Room:
             if (self.folder / f"{i:06d}.jpg").is_file():
                 rng.normal()
                 continue
-            _, c = cast(self.c2w[i], 2 * PHOTO[1], 2 * PHOTO[0], **self.kw)
-            c = c.reshape(PHOTO[1], 2, PHOTO[0], 2, 3).mean((1, 3)) * np.exp(rng.normal(0, exposure))
+            _, c = cast(self.c2w[i], fine * PHOTO[1], fine * PHOTO[0], **self.kw)
+            c = c.reshape(PHOTO[1], fine, PHOTO[0], fine, 3).mean((1, 3)) * np.exp(rng.normal(0, exposure))
             Image.fromarray((c * 255).round().clip(0, 255).astype(np.uint8)).save(self.folder / f"{i:06d}.jpg", quality=92)
 
     def use_accel(self, a):

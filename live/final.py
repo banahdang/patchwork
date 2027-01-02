@@ -397,7 +397,8 @@ def _settled_live(live: dict, left, tell) -> tuple:
 
 
 def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: float = 0.0, tell=lambda step, x: None, reference_stable: Optional[bool] = None, grid: int = GRID, given: Optional[dict] = None) -> tuple:
-    """-> (set: depth, confidence, cameras, ``c2w`` and ``c2w_live`` in the live map's world, ``metres_per_unit`` or None; info). ``tell(step, 0..1)``: progress. ``FinalError``: nothing to work with."""
+    """-> (set: depth, confidence, cameras, ``c2w`` and ``c2w_live`` in the live map's world, ``metres_per_unit`` or None; info). ``tell(step, 0..1)``: progress. ``FinalError``: nothing to work with.
+    A ``caller`` with ``got`` = what ``calls`` gave before is not asked again (``live.final_check``)."""
     t0 = time.perf_counter()
     left = (lambda: limit_s - (time.perf_counter() - t0)) if limit_s else (lambda: np.inf)
     info: dict = {"schema": SCHEMA, "status": "OK", "seconds": {}}
@@ -410,7 +411,7 @@ def run(st, caller, per_call: int = PER_CALL, shared: int = SHARED, limit_s: flo
     live = stack(live_depth, st.glob_c2w) if live_depth else None
     new = None
     try:
-        depth, c2w, info["calls"] = calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left, given=given)
+        depth, c2w, info["calls"] = caller.got if hasattr(caller, "got") else calls(st, caller, per_call, shared, grid, lambda x: tell("calls", x), left, given=given)
         lap("calls")
         new = stack(depth, c2w)
     except FinalError as exc:

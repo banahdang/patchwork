@@ -125,11 +125,12 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
     V, R = V @ Q.T, Q @ R
     d["c2w"] = _turn(d["c2w"], Q)
     tol = max(info["trunc"], 0.01 * float(np.median(d["z"][d["z"] > 0][::101])))
-    img = uv = None
+    img = uv = cams = None
     if o["texture"]:
         try:
             b = texture.bake(V, T, d, m["photos"], m["K"], o["texture"], tol, clock, lambda s, x: say(s, x))
             img, uv, C, tex = b["image"], b["uv"], b["colors"], b["info"]
+            cams = b["poses"]
         except ValueError as exc:
             raise MeshError(str(exc)) from None
         say("texture")
@@ -167,6 +168,9 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
         jpg = q.getvalue()
         tex["bytes"] = len(jpg)
     g, gw = place(V, metres or 1.0)
+    if cams is not None:
+        cams = cams.copy()
+        cams[:, :3, 3] = cams[:, :3, 3] * (metres or 1.0) + np.array(gw["map_to_file"])[:3, 3]
     M = np.eye(4)
     M[:3, :3] = glb.ZUP_TO_YUP
     out["glb"] = {"unit": "metres, estimated" if metres and not o["metres_per_unit"] else "metres" if metres else "model units (real size not known)", "map_to_glb": [[float(x) for x in r] for r in M @ np.array(gw["map_to_file"])],
@@ -193,7 +197,7 @@ def build(m: dict, o: Optional[dict] = None, limit_s: float = 0.0, max_bytes: in
     out.update(left_out=left, files={n: len(b) for n, b in files.items()})
     say("write")
     times = clock.parts  # not in the files: the same input gives the same bytes
-    return {"files": {"mesh.json": json.dumps(out, ensure_ascii=False, indent=1, allow_nan=False, default=float).encode(), **files}, "info": out, "seconds": times}
+    return {"files": {"mesh.json": json.dumps(out, ensure_ascii=False, indent=1, allow_nan=False, default=float).encode(), **files}, "info": out, "seconds": times, "cameras": cams}  # cameras: of the photos as the texture used them (CV), in the GLB's place and size but z up
 
 
 def point_map(m: dict, level: str = "medium", voxel: Optional[float] = None, most: int = 400_000) -> tuple:
