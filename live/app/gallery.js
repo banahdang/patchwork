@@ -36,8 +36,9 @@
   // one record as two files: the numbers, and the 3D stream as the server sent it. slim: for the online gallery, without what only that server could use, and without a place if it is to stay here
   function recordOut(rec, slim = null) {
     let o = 0; const bufs = [], events = rec.events.map((e) => { if (e.msg) return { t: e.t, msg: e.msg }; const x = { t: e.t, ...(e.s == null ? {} : { s: e.s }), at: o, len: e.buf.byteLength }; bufs.push(new Uint8Array(e.buf)); o += e.buf.byteLength; return x; }), stream = new Uint8Array(o); let k = 0; for (const b of bufs) { stream.set(b, k); k += b.length; } let r = { ...rec, events };
-    if (slim) { const { session_id, resume, ...server } = rec.server || {}; if (rec.server) r.server = server; if (rec.final && rec.final.result) { const { id: rid, ...result } = rec.final.result; r.final = { ...rec.final, result }; } if (slim.noWhere) { const { where, nowhere, ...rest } = r; r = { ...rest, where: null }; } } // eslint-disable-line no-unused-vars
-    return { record: enc.encode(JSON.stringify(r)), stream };
+    if (slim && slim.noWhere) { const { where, nowhere, ...rest } = r; r = { ...rest, where: null }; } // eslint-disable-line no-unused-vars
+    const only = (k, v) => (k === 'session_id' || k === 'resume' ? undefined : k === 'result' && v && typeof v === 'object' && v.path ? { ...v, id: undefined, path: undefined } : v); // keys and addresses of a server that is gone
+    return { record: enc.encode(JSON.stringify(r, slim ? only : undefined)), stream };
   }
 
   function make(P) {

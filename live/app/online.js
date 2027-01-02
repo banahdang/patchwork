@@ -18,7 +18,7 @@
   // source: what a mesh can be made of again (depths, poses, small pictures). It shows the room, so the page says so and lets it stay behind; 'other' is treated the same
   const KINDS = ['points', 'model', 'numbers', 'source', 'other'], OWN = new Set(['record.json', 'stream.bin']);
   const okFile = (n) => typeof n === 'string' && /^[A-Za-z0-9][\w-]{0,60}(\.[a-z0-9]{1,8})?\.(ply|json|zip|stl|obj|mtl|png|jpg|webp|glb|npz|npy|bin|gz|zst)$/.test(n) && !OWN.has(n);
-  const kindOf = (n, given) => (KINDS.includes(given) ? given : /^(mesh|model)[_-]?(source|material|input)s?\b/.test(n.replace('.', ' ')) ? 'source' : /^(numbers|mesh)\.json$/.test(n) ? 'numbers' : /\.ply$/.test(n) ? 'points' : /^model/.test(n) || /\.(glb|stl|obj|mtl)$/.test(n) ? 'model' : 'other');
+  const kindOf = (n, given) => (KINDS.includes(given) ? given : /^((mesh|model)[_-]?)?(source|material|input)s?(?![a-z])/.test(n) ? 'source' : /^(numbers|mesh)\.json$/.test(n) ? 'numbers' : /\.ply$/.test(n) ? 'points' : /^model/.test(n) || /\.(glb|stl|obj|mtl)$/.test(n) ? 'model' : 'other');
   const showsRoom = (k) => k === 'source' || k === 'other', inOnline = (n) => OWN.has(n) || okFile(n), BIG = 8e6;
 
   // what went wrong, in words that say what to do. kind: for the page and the tests

@@ -29,7 +29,7 @@ SECRETS = ("RESUME-secret", "SID-secret", "RESULT-secret")
 # a run of a real server, as the records keep it (the 3D is the stand-in's), with a place and with what nobody else should get
 RECORD = """async ([id, name, where]) => { const o = { kind: 'camera', preset: 'preview', refine: true, compare: true, pace: 'real', seconds: 14, mesh: 'print' }, s = LiveFake.simulate(o), files = LiveMesh.example('print', false);
   files['numbers.json'] = new TextEncoder().encode('{"fake": false}').buffer; files['map.ply'] = crypto.getRandomValues(new Uint8Array(50000)).buffer;
-  await LiveStore.put({ id, at: 1798700000000, name, kind: 'camera', opts: o, events: s.events.map((e) => (e.msg ? { t: e.t, msg: e.msg } : { t: e.t, buf: e.buf })), final: { ...s.final, result: { ...(s.final.result || {}), id: 'RESULT-secret', files: [] } }, cost: 0.1, why: '', cut: false, memo: '첫 메모', real: true,
+  await LiveStore.put({ id, at: 1798700000000, name, kind: 'camera', opts: o, events: s.events.map((e) => (e.msg ? { t: e.t, msg: e.msg } : { t: e.t, buf: e.buf })), final: { ...s.final, result: { ...(s.final.result || {}), id: 'RESULT-secret', path: '/api/results/RESULT-secret/', files: [] } }, cost: 0.1, why: '', cut: false, memo: '첫 메모', real: true,
     server: { stand_in: false, session_id: 'SID-secret', resume: 'RESUME-secret', preset: 'preview', window: 8, stride: 4 }, where: where ? { lat: 55.605, lon: 13.0038, alt: 12, alt_ref: 'ellipsoid', h_acc: 7, v_acc: 5, src: 'capture', t: 1798699990000 } : null, shot: { t: 1798699990000, src: 'camera' } }); await LiveStore.putFiles(id, files); }"""
 SUMS = "async (id) => { const s = (await LiveStore.scans()).find((x) => !id || x.id === id), f = await LiveStore.files(s.run), r = await LiveStore.get(s.run), h = async (b) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map((x) => x.toString(16).padStart(2, '0')).join(''), o = {}; for (const k of Object.keys(f).sort()) o[k] = await h(f[k]); o.stream = await h(await new Blob(r.events.filter((e) => e.buf).map((e) => e.buf)).arrayBuffer()); o.messages = r.events.length; return o; }"
 
@@ -538,8 +538,9 @@ def test_big_and_new_files(hf, pair, tmp_path):
         assert "메시 재료 (mesh_source.npz)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 자료" in a.inner_text("#galfiles")
         whole = a.evaluate(SUMS, None)
         a.click("#galup")
+        a.wait_for_selector("#up-go")
         t = a.inner_text("#dlg")
-        assert "메시 재료 1개 30.0 MB: 방 모습을 알아볼 수 있는 자료 포함" in t and "사진을 줄인 것이 들어 있습니다" in t
+        assert "메시 재료 1개 30 MB: 방 모습을 알아볼 수 있는 자료 포함" in t and "사진을 줄인 것이 들어 있습니다" in t
         shot(a, "온라인_메시재료_책상")
         a.check("#up-noroom")
         assert "방 모습을 알아볼 수 있는 자료 포함" not in a.inner_text("#dlg .updl")
@@ -576,7 +577,7 @@ def test_big_and_new_files(hf, pair, tmp_path):
         b.click("#galone")
         until(b, "!!document.getElementById('pk-save')", 60)
         grab(b, "#pk-save", tmp_path / "b.zip")
-        assert {"mesh_source.npz", "model.glb"} <= {n.rsplit("/", 1)[1] for n in zipfile.ZipFile(tmp_path / "b.zip").namelist()}
+        assert {"mesh_source.npz", "model.glb"} <= {n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(tmp_path / "b.zip").namelist()}
         b.evaluate("LiveStore.places().then((x) => LiveStore.dropPlace(x[0].id))")
         b.click("nav [data-go=home]")
         b.click("nav [data-go=gallery]")
@@ -964,12 +965,13 @@ def test_many_entries_in_pages(hf, pair):
 
 # ---------------------------------------------------------------- with a server (test model): what a real record looks like
 def test_run_of_a_server_goes_up_and_comes_back(hf, pair, world, tmp_path):  # noqa: F811
-    e = Engine(tmp_path / "out", world["truth"], **FULL, origins=(f"https://{F.SITE}",))
+    e = Engine(tmp_path / "out", world["truth"], **FULL, origins=(f"https://{F.SITE}",), cert=tmp_path / "c.pem", key=tmp_path / "k.pem")
+    url = e.url.replace("http:", "https:")
     try:
-        build_static.build(hf.site, (e.url,))
+        build_static.build(hf.site, (url,))
         hf.host(hf.site)
         with pair() as (a, b):
-            a.fill("#join", f"APP_URL={e.url}/app/#t={KEY}")
+            a.fill("#join", f"APP_URL={url}/app/#t={KEY}")
             a.click("#joinform button")
             until(a, "LIVE.engine.real && LIVE.engine.server.state === 'on' && LIVE.engine.choices", 30)
             join(a)  # connected to both
@@ -984,9 +986,9 @@ def test_run_of_a_server_goes_up_and_comes_back(hf, pair, world, tmp_path):  # n
             put(a, "진짜 전송")
             whole = a.evaluate(SUMS, None)
             upload(a)
-            resume = a.evaluate("LIVE.A.run.server.resume")
+            server = a.evaluate("LiveStore.scans().then((s) => LiveStore.get(s[0].run)).then((r) => ({ ...r.server, result: r.final.result.id }))")
             blob = b"\n".join(hf.files.values())
-            assert resume and resume.encode() not in blob and KEY.encode() not in blob and b"127.0.0.1" not in blob
+            assert [(k, f.rsplit("/", 1)[1]) for k in ("session_id", "resume", "result") for f, b_ in hf.files.items() if server.get(k) and server[k].encode() in b_] == [("session_id", "numbers.json")] and server["result"] and KEY.encode() not in blob and b"127.0.0.1" not in blob
             join(b)
             b.click(".card")
             b.click("#galkeephere")
