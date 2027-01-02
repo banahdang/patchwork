@@ -358,9 +358,10 @@ def test_download_broken_off_or_changed(hf, pair):
         upload(a)
         join(b)
         b.click(".card")
-        hf.cut = ("stream.bin", 1)
+        hf.cut = ("stream.bin", 99)  # once or twice it goes on by itself: test_big_and_new_files
         b.click("#galget")
-        refused(b, 30)
+        refused(b, 60)
+        hf.cut = None
         assert b.get_attribute("#on-failed", "data-kind") in ("offline", "broken") and b.evaluate(COUNT)["scans"] == 0
         b.click("#on-retry")
         b.wait_for_selector("#galfiles [data-f=stl]")

@@ -193,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.cas(path, body)
             if host == "us.aws.cdn.hf.co" and path in hf.made:
                 b, part = hf.made[path], re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
-                if part:
+                if part and not cut:
                     k = int(part[1])
                     return self.say(206, b[k:], "application/octet-stream", more=(("Content-Range", f"bytes {k}-{len(b) - 1}/{len(b)}"),))
                 if cut:
