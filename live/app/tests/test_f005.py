@@ -353,6 +353,7 @@ def test_a_place_from_the_result_to_the_end(page_file, tmp_path):
         p.click("nav [data-go=gallery]")
         p.wait_for_selector("#galdrop")
         p.click("#galdrop")
+        p.wait_for_selector("#f-yes")
         assert "갤러리에만 있습니다" in p.inner_text("#dlg") and "되돌릴 수 없습니다" in p.inner_text("#dlg")
         p.click("#f-yes")
         p.wait_for_selector("text=아직 담은 장소가 없습니다")
