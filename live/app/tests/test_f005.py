@@ -95,13 +95,14 @@ def read_files(p, kind, files):
 def test_coordinates_people_type(page_file):
     good = {"55.6050, 13.0038": (55.605, 13.0038), "55,6050 13,0038": (55.605, 13.0038), "13.0038E 55.605N": (55.605, 13.0038), "-33.86; 151.2": (-33.86, 151.2), "S33.86 W70.6": (-33.86, -70.6), "55°36’18.0\"N 13°00’13.68\"E": (55.605, 13.0038),
             "북위 37도 33분 58초 동경 126도 58분 40초": (37.566111, 126.977778), "−90, 180": (-90, 180)}
-    bad = ["91, 10", "10, 181", "55.6050", "abc", "<img src=x onerror=alert(1)>", "55°61'0\"N 13°0'0\"E", "1, 2, 3", "N55 N13", "1e3, 5", "NaN, 3", "5" * 500]
+    bad = ["91, 10", "10, 181", "55.6050", "abc", "<img src=x onerror=alert(1)>", "55°61'0\"N 13°0'0\"E", "1, 2, 3", "N55 N13", "1e3, 5", "NaN, 3", "5" * 500, "55,60", "55,6050", "-33,86"]
     with opened(page_file.as_uri()) as p:
         for t, w in good.items():
             r = p.evaluate("(t) => LiveGeo.parse(t)", t)
             np.testing.assert_allclose([r["lat"], r["lon"]], w, atol=1e-5, err_msg=t)
         for t in bad:
             assert p.evaluate("(t) => LiveGeo.parse(t)", t).get("error"), t
+        assert "두 가지로 읽힙니다" in p.evaluate("LiveGeo.parse('55,60')")["error"] and p.evaluate("LiveGeo.parse('55, 60')") == {"lat": 55, "lon": 60}
         assert p.evaluate("LiveGeo.metres({lat: 55.605, lon: 13.0038}, {lat: 55.606, lon: 13.0038})") == pytest.approx(111.2, abs=0.5)
         b = p.evaluate("LiveGeo.best([{lat: 1, lon: 1, h_acc: 3, t: 0}, {lat: 55.6, lon: 13, h_acc: 40, t: 1e6}, {lat: 55.6001, lon: 13, h_acc: 6, alt: 20, t: 1.01e6}, {lat: 55.7, lon: 13, h_acc: 6, t: 1.02e6}, {lat: 0, lon: 0, h_acc: 1, t: 1.02e6}], 1e6)")
         assert (b["lat"], b["h_acc"], b["n"], b["alt_ref"], b["src"]) == (55.6001, 6, 3, "ellipsoid", "capture") and 11000 < b["spread"] < 11200  # smallest error, the first of equals; older than the start, and 0/0: not used
@@ -638,6 +639,259 @@ def test_nothing_is_lost_silently(page_file, tmp_path, script, says):
         assert "다 들여오지 못했습니다" in t  # never into memory only
 
 
+# ---------------------------------------------------------------- two tabs (independent check of F-005)
+@pytest.fixture
+def two(page_file):
+    """Two tabs of one browser. ``deaf``: the first one does not hear of the other, as a browser without BroadcastChannel or a tab that sleeps."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def go(deaf):
+        with opened(page_file.as_uri(), DESK) as a:
+            no_examples(a)
+            if deaf:
+                a.context.add_init_script("if (!window.name) window.name = 'x'; delete window.BroadcastChannel;")
+                a.reload()
+                a.evaluate("LIVE.engine.speed = 4")
+            b = a.context.new_page()
+            errors = []
+            b.on("pageerror", lambda e: errors.append(str(e)))
+            b.goto(page_file.as_uri())
+            yield a, b
+            assert errors == [] and b.evaluate("LIVE.A.errors") == []
+    return go
+
+
+def copy_run(p, rid):
+    p.evaluate("""async (id) => { const r = (await LiveStore.all())[0], f = await LiveStore.files(r.id); await LiveStore.put({ ...r, id, name: id, at: r.at + 1000 }); await LiveStore.putFiles(id, f); }""", rid)
+
+
+def put_from_records(p, rid):
+    p.click("nav [data-go=home]")
+    p.click("nav [data-go=records]")
+    p.click(f"[data-r=put][data-id={rid}]")
+    p.wait_for_selector("#f-go")
+
+
+SCANS = "LiveStore.scans().then(async (a) => { const ps = new Set((await LiveStore.places()).map((p) => p.id)), out = []; for (const s of a) out.push([ps.has(s.place), !!(await LiveStore.get(s.run)), !!(await LiveStore.files(s.run))]); return out; })"
+
+
+def test_a_place_deleted_in_an_old_tab_while_another_adds_to_it(two):
+    with two(True) as (a, b):
+        sample(a)
+        put(a, "마당")
+        copy_run(a, "r-two")
+        a.click("#galdrop")  # the question is open, it says one scan
+        a.wait_for_selector("#f-yes")
+        assert "스캔 1개가 든" in a.inner_text("#dlg")
+        put_from_records(b, "r-two")
+        b.check("[name=f-place][value=other]")
+        b.click("#f-go")
+        b.wait_for_selector(".scan >> nth=1")
+        a.click("#f-yes")
+        a.wait_for_selector("#dlg >> text=아직 지우지 않았습니다")  # counted again in the same writing
+        assert "스캔 2개가 든" in a.inner_text("#dlg") and a.evaluate(COUNT)["scans"] == 2
+        # the other way round: the place is gone while the window to add to it is open
+        copy_run(b, "r-three")
+        put_from_records(b, "r-three")
+        b.check("[name=f-place][value=other]")
+        a.click("#f-yes")
+        a.wait_for_function("document.getElementById('toast').textContent === '지웠습니다'")
+        b.click("#f-go")
+        b.wait_for_function("document.getElementById('toast').textContent.includes('다른 창에서 지워졌습니다')")
+        assert b.evaluate(SCANS) == [] and b.evaluate("LiveStore.all().then((x) => x.length)") == 3  # nothing without a place, the records stay
+        b.wait_for_selector("#f-go")
+        b.click("#f-go")
+        b.wait_for_selector("#galfiles [data-f=stl]")
+        assert b.evaluate(SCANS) == [[True, True, True]]
+
+
+def test_one_run_is_in_the_gallery_once(two):
+    with two(True) as (a, b):
+        sample(a)
+        rid = a.evaluate("LIVE.A.run.id")
+        a.click("#resput")
+        a.wait_for_selector("#f-go")
+        put_from_records(b, rid)
+        b.fill("#f-name", "먼저")
+        b.click("#f-go")
+        b.wait_for_selector("#galfiles [data-f=stl]")
+        a.fill("#f-name", "나중")
+        a.click("#f-go")
+        a.wait_for_selector("#galfiles [data-f=stl]")
+        assert a.inner_text("#galname") == "먼저" and "이미 담았습니다" in a.inner_text("#toast") and a.evaluate(COUNT) == {"records": 1, "files": 1, "places": 1, "scans": 1}
+        # two of the same run, made by the version before: the 3D stays as long as one of them needs it
+        a.evaluate("""async () => { const s = (await LiveStore.scans())[0], p = (await LiveStore.places())[0]; await LiveStore.save([['places', { ...p, id: 'p-b', name: '둘째' }], ['scans', { ...s, id: 's-b', place: 'p-b' }]]); }""")
+        a.evaluate(f"LiveStore.del('{rid}')")
+        a.click("#galback")
+        a.click(".card:has-text('둘째')")
+        a.wait_for_selector("#galfiles [data-f=stl]")
+        a.click("#galdrop")
+        a.wait_for_selector("#f-yes")
+        assert "다른 스캔도 쓰고 있어" in a.inner_text("#dlg") and "되돌릴 수 없습니다" not in a.inner_text("#dlg")
+        a.click("#f-yes")
+        a.wait_for_function("document.getElementById('toast').textContent === '지웠습니다'")
+        assert a.evaluate(SCANS) == [[True, True, True]]
+        a.click(".card")
+        a.wait_for_selector("#galfiles [data-f=stl]")
+        a.click("#galdrop")
+        a.click("#f-yes")
+        a.wait_for_selector("text=아직 담은 장소가 없습니다")
+        assert a.evaluate(COUNT) == {"records": 0, "files": 0, "places": 0, "scans": 0}
+
+
+def test_scans_that_lost_their_place_come_back(page_file, tmp_path):
+    with opened(page_file.as_uri(), SMALL) as p:
+        no_examples(p)
+        sample(p)
+        put(p, "마당", "55.6050, 13.0038")
+        rid = p.evaluate("LiveStore.scans().then((s) => s[0].run)")
+        p.evaluate("LiveStore.places().then((a) => LiveStore.change(() => ({ ops: [['del', 'places', a[0].id]] })))")  # as the version before could leave it
+        p.evaluate(f"LiveStore.del('{rid}')")
+        p.click("nav [data-go=home]")
+        p.click("nav [data-go=gallery]")
+        p.click("#galback")
+        p.wait_for_selector(".card:has-text('장소를 잃은 스캔')")
+        backup(p, tmp_path / "lost.zip")  # in the backup too
+        assert sum(n.endswith("/stream.bin") for n in zipfile.ZipFile(tmp_path / "lost.zip").namelist()) == 1
+        p.click(".card")
+        p.wait_for_selector("#galfiles [data-f=stl]")
+        wide(p)
+        shot(p, "갤러리7_잃은스캔_폰")
+        p.click("#galedit")
+        p.fill("#f-name", "돌아온 마당")
+        p.click("#f-save")
+        p.wait_for_function("document.getElementById('galname').textContent === '돌아온 마당'")
+        assert p.evaluate(SCANS) == [[True, True, True]] and p.inner_text("#galedit") == "고치기"
+
+
+@pytest.mark.parametrize("deaf", [True, False])
+def test_a_backup_has_what_another_tab_added(two, tmp_path, deaf):
+    with two(deaf) as (a, b):
+        sample(a)
+        put(a, "마당")
+        a.click("#galback")
+        a.wait_for_selector(".card")
+        copy_run(b, "r-two")
+        put_from_records(b, "r-two")
+        b.fill("#f-name", "호수")
+        b.click("#f-go")
+        b.wait_for_selector("#galfiles [data-f=stl]")
+        if not deaf:
+            a.wait_for_selector(".card >> nth=1")  # heard of it by itself
+            assert "백업하지 않은 스캔 2개" in a.inner_text("#galsafe")
+        a.click("#galbackup")
+        a.wait_for_selector("#pk-save")
+        assert "장소 2개, 스캔 2개" in a.inner_text("#dlg")
+        copy_run(b, "r-three")  # while the file is ready but not yet taken
+        put_from_records(b, "r-three")
+        b.fill("#f-name", "숲")
+        b.click("#f-go")
+        b.wait_for_selector("#galfiles [data-f=stl]")
+        grab(a, "#pk-save", tmp_path / "a.zip")
+        assert sum(n.endswith("/stream.bin") for n in zipfile.ZipFile(tmp_path / "a.zip").namelist()) == 2
+        a.wait_for_function("document.getElementById('galsafe').innerText.includes('백업하지 않은 스캔 1개')")  # by what was in it, not by the clock
+        # corrected later: that is not in the backup either
+        a.click(".card:has-text('마당')")
+        a.click("#galedit")
+        a.fill("#f-memo", "새 메모")
+        a.click("#f-save")
+        a.wait_for_function("document.getElementById('galinfo').innerText.includes('새 메모')")
+        a.click("#galback")
+        a.wait_for_function("document.getElementById('galsafe').innerText.includes('백업하지 않은 스캔 2개')")
+
+
+def test_two_tabs_correct_the_same_place(two):
+    with two(True) as (a, b):
+        sample(a)
+        put(a, "마당")
+        a.click("#galedit")
+        a.fill("#f-memo", "첫 탭")
+        b.click("nav [data-go=gallery]")
+        b.click(".card")
+        b.click("#galedit")
+        b.fill("#f-name", "안마당")
+        b.click("#f-save")
+        b.wait_for_function("document.getElementById('galname').textContent === '안마당'")
+        a.click("#f-save")
+        a.wait_for_selector("#f-other-tab:not(:empty)")
+        assert "안마당" in a.inner_text("#f-other-tab") and a.evaluate("LiveStore.places().then((x) => x[0].name)") == "안마당"
+        a.click("#f-save")
+        a.wait_for_function("document.getElementById('galinfo').innerText.includes('첫 탭')")
+
+
+def test_missing_files_are_filled_in(page_file, tmp_path):
+    with opened(page_file.as_uri(), SMALL) as p:
+        no_examples(p)
+        sample(p)
+        put(p, "마당")
+        p.click("#galback")
+        backup(p, tmp_path / "a.zip")
+        whole = p.evaluate("LiveStore.scans().then((s) => LiveStore.files(s[0].run)).then((f) => Object.keys(f).sort())")
+        drop = "(names) => LiveStore.scans().then(async (s) => { const r = (await LiveStore.change(() => ({}))) && (s[0] ? s[0].run : (await LiveStore.all())[0].id); await LiveStore.change(() => ({ ops: names.map((n) => ['del', n, n === 'files' || n === 'records' ? r : n === 'scans' ? s[0].id : s[0].place]) })); })"
+        have = "LiveStore.scans().then((s) => LiveStore.files(s[0].run)).then((f) => Object.keys(f || {}).sort())"
+        for gone in (["files"], ["files", "scans", "places"], ["records"], ["places"], ["records", "files"]):
+            p.evaluate(drop, gone)
+            t = bring(p, tmp_path / "a.zip")
+            assert p.evaluate(have) == whole and p.evaluate(SCANS) == [[True, True, True]] and p.evaluate(COUNT) == {"records": 1, "files": 1, "places": 1, "scans": 1}, (gone, t)
+            assert ("채웠습니다" in t) is (gone != ["places"]), (gone, t)
+        # one file of several
+        p.evaluate("LiveStore.scans().then(async (s) => { const f = { ...(await LiveStore.files(s[0].run)) }; delete f['model_print.stl']; await LiveStore.putFiles(s[0].run, f); })")
+        assert "1개에 채웠습니다" in bring(p, tmp_path / "a.zip") and p.evaluate(have) == whole
+        assert "건너뛰었습니다" in bring(p, tmp_path / "a.zip")
+        # the backup says that it has a file and has not; and one made when the files were missing already
+        rewrite(tmp_path / "a.zip", tmp_path / "less.zip", lambda n, b: None if n.endswith("model_print.stl") else (n, b))
+
+        def none(n, b):
+            if "/files/" in n:
+                return None
+            if n.endswith("/place.json"):
+                o = json.loads(b)
+                o["scans"][0]["files"] = [f for f in o["scans"][0]["files"] if "/files/" not in f]
+                return n, json.dumps(o).encode()
+            return n, b
+
+        rewrite(tmp_path / "a.zip", tmp_path / "none.zip", none)
+        wipe = "LiveStore.places().then((a) => LiveStore.dropPlace(a[0].id)).then(() => LiveStore.all()).then((a) => Promise.all(a.map((r) => LiveStore.del(r.id))))"
+        p.evaluate(wipe)
+        t = bring(p, tmp_path / "less.zip")
+        assert "깨진 스캔 1개" in t and "빠진 것이 있습니다" in t and p.evaluate(COUNT)["scans"] == 0
+        t = bring(p, tmp_path / "none.zip")
+        assert "빠진 것이 있습니다" in t and "결과 파일" in t and p.evaluate(COUNT)["scans"] == 1
+
+
+ASKS = "(() => { const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()"
+
+
+def test_closing_is_asked_about_while_something_could_be_lost(page_file):
+    with opened(page_file.as_uri(), SMALL) as p:
+        no_examples(p)
+        assert p.evaluate(ASKS) is False
+        p.evaluate("(() => { for (const k of ['put', 'putFiles']) { const f = LiveStore[k]; LiveStore[k] = async (...a) => { await new Promise((ok) => { window.write = ok; }); window.write = null; return f(...a); }; } })()")
+        dev(p, "on")
+        p.click("#sample")
+        p.wait_for_function("LIVE.A.run && !LIVE.A.run.live", timeout=60000)
+        for what in ("기록을 이 기기에 저장하는 중", "결과 파일을 이 기기에 저장하는 중"):
+            p.wait_for_function("!!window.write && document.getElementById('saving').textContent.includes(%s)" % json.dumps(what))
+            p.click("nav [data-go=home]")
+            p.wait_for_timeout(1200)
+            assert p.is_visible("#saving") and p.evaluate(ASKS) is True  # on every screen, until it is done
+            shot(p, "저장하는중_폰")
+            p.evaluate("window.write()")
+        p.wait_for_function("document.getElementById('saving').hidden")
+        assert p.evaluate(ASKS) is False
+    with opened(page_file.as_uri(), SMALL) as p:  # kept in memory only
+        no_examples(p)
+        p.context.add_init_script(FULL_STORE)
+        p.reload()
+        p.evaluate("LIVE.engine.speed = 4")
+        sample(p)
+        assert p.evaluate("LIVE.A.run.saved") is False and p.evaluate(ASKS) is True
+        p.evaluate("window.quota = false")
+        put(p, "마당")  # room again: the record and the files go with the scan
+        assert p.evaluate("LiveStore.loose()") == 0 and p.evaluate(ASKS) is False and p.evaluate(COUNT) == {"records": 1, "files": 1, "places": 1, "scans": 1}
+
+
 # ---------------------------------------------------------------- with a server
 def test_film_of_a_server_and_then_without_it(world, tmp_path):  # noqa: F811
     film = tmp_path / "곳.mov"
@@ -745,6 +999,7 @@ def test_filming_with_gps(world, tmp_path, mode):  # noqa: F811
 # ---------------------------------------------------------------- the page at a fixed address
 def test_addresses_that_may_read(monkeypatch):
     assert serve.allowed_origins("") == () and serve.allowed_origins(" https://a.netlify.app/ ,https://a.netlify.app,http://127.0.0.1:8000") == ("https://a.netlify.app", "http://127.0.0.1:8000")
+    assert serve.allowed_origins("https://a.netlify.app:443") == ("https://a.netlify.app",)  # as a browser writes it
     for bad in ("*", "https://*.netlify.app", "https://a.netlify.app/x", "http://a.netlify.app", "a.netlify.app", "null", "https://a b.c", "https://a.c\r\nX: y"):
         with pytest.raises(ValueError):
             serve.allowed_origins(bad)

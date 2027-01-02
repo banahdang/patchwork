@@ -14,6 +14,7 @@ Settings come from the environment (Space variables and secrets):
     LIVE_GPU_SPACE       entrance: owner/name of the GPU Space. Not set: no switch
     LIVE_GPU_URL         entrance: its address, if it is not https://<owner>-<name>.hf.space
     LIVE_ENTRANCE        engine: https address of the entrance; its page may read the answers of this server
+    LIVE_ORIGINS         addresses of other pages that may read the answers, joined with commas (live.net.serve): the front end at a fixed address
     LIVE_IDLE_MIN=10     LIVE_MAX_MIN=60     LIVE_PRICE_PER_H=1.80     LIVE_GPU_HARDWARE=l40sx1
     LIVE_SERVE_ARGS      more options of live.net.serve, e.g. "--preview 4 --t2"
     PORT=7860            LIVE_RUN=<folder on the local disk>   LIVE_HUB_ENDPOINT (tests)

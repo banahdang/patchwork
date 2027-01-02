@@ -342,3 +342,16 @@ def test_hub_errors_say_nothing_secret(hub):
             await Hub("me/gpu", TOKEN, hub.url).runtime()
         assert TOKEN not in str(e.value) and "secret" not in str(e.value)
     asyncio.run(go())
+
+
+def test_pages_at_a_fixed_address_may_read_the_answers(tmp_path):
+    """F-005: LIVE_ORIGINS works for a Space too, next to LIVE_ENTRANCE."""
+    from live.net.space import Settings, SpaceServe
+
+    def made(**more):
+        return SpaceServe(Settings({"LIVE_KEY": KEY, "LIVE_RUN": str(tmp_path / "r"), **more}))._net()["origins"]
+
+    assert made() == () and made(LIVE_ORIGINS="https://a.netlify.app") == ("https://a.netlify.app",)
+    assert made(LIVE_ENTRANCE="https://me-door.hf.space", LIVE_ORIGINS="https://a.netlify.app, https://me-door.hf.space") == ("https://me-door.hf.space", "https://a.netlify.app")
+    with pytest.raises(ValueError, match="LIVE_ORIGINS"):
+        made(LIVE_ORIGINS="*")
