@@ -920,7 +920,7 @@ def test_film_of_a_server_and_then_without_it(world, tmp_path):  # noqa: F811
             p.click("#f-go")
             p.wait_for_selector("#galfiles [data-f=all]")
             out = b"".join(f.read_bytes() for f in (tmp_path / "out").rglob("*") if f.is_file() and f.suffix in (".json", ".csv", ".jsonl", ".txt"))
-            assert b"13.0038" not in out and b"55.60" not in out  # the place stayed here
+            assert b"13.0038" not in out and b"55.605" not in out  # the place stayed here ("55.60" alone is also a number of milliseconds now and then)
             sizes = p.inner_text("#galfiles")
             e.stop()
             p.wait_for_timeout(300)
