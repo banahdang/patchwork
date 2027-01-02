@@ -13,7 +13,7 @@
     get billed_s() { return this.s && this.s.billed_s != null ? this.s.billed_s + (this.s.billed ? (now() - this.at) / 1000 : 0) : null; }
     async ask(body) {
       const c = new AbortController(), t = setTimeout(() => c.abort(), body ? 60000 : 25000);
-      try { const r = await fetch(`${this.base}/api/gpu`, { cache: 'no-store', signal: c.signal, method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${this.key}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }); const o = await r.json(); if (o.state) { this.s = o; this.at = now(); this.lost = o.known === false; } return { ok: r.ok, ...o }; } finally { clearTimeout(t); }
+      try { const r = await fetch(`${this.base}/api/gpu`, { cache: 'no-store', signal: c.signal, method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${this.key}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }); const o = window.LivePaint.plain(await r.json()); if (o.state) { this.s = o; this.at = now(); this.lost = o.known === false; } return { ok: r.ok, ...o }; } finally { clearTimeout(t); }
     }
     refresh() { return this.asking || (this.asking = this.ask().catch(() => { this.lost = true; }).finally(() => { this.asking = null; this.wait = this.moving ? 4 : 20; for (const f of this.subs) f(this); })); }
     tick() { if (!document.hidden && !this.resting && --this.wait <= 0 && !this.asking) this.refresh(); }

@@ -24,10 +24,11 @@ MARK = ".patchwork-live-static"
 
 def headers(engines, bucket="") -> str:
     ask = " ".join([f"{e} {re.sub('^http', 'ws', e)}" for e in engines] + [HUB] * bool(bucket))
+    strict = "; require-trusted-types-for 'script'; trusted-types live-paint"  # paint.js is the only way for HTML into the page; browsers that do not know this leave it out
     code = "script-src 'self' 'wasm-unsafe-eval'; " if bucket else ""  # the cutting and summing of files for an upload is a tiny WebAssembly program inside hf-hub.js
     return "\n".join(["/*", *("  " + x for x in (
         f"Content-Security-Policy: default-src 'self'; {code}style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src 'self' {ask}; "
-        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'{strict}",
         "Permissions-Policy: camera=(self), geolocation=(self), microphone=()", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
         "X-Robots-Tag: noindex, nofollow, noarchive", "Cache-Control: no-cache"))]) + "\n"
 

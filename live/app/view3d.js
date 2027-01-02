@@ -3,7 +3,7 @@
 (() => {
   'use strict';
   const dec = new TextDecoder();
-  const unpack = (buf) => { const n = new DataView(buf).getUint32(0, true); return [JSON.parse(dec.decode(new Uint8Array(buf, 4, n))), buf.slice(4 + n)]; };
+  const unpack = (buf) => { const n = new DataView(buf).getUint32(0, true); return [window.LivePaint.plain(JSON.parse(dec.decode(new Uint8Array(buf, 4, n)))), buf.slice(4 + n)]; };
   const TINT = { prov: [1.0, 0.78, 0.25], ref: [0.2, 0.95, 0.5] };
   const START = { yaw: 0.35, pitch: 0.32, zoom: 1.1 };
 
@@ -46,7 +46,7 @@
     constructor(canvas, opt = {}) {
       this.c = canvas; this.cloud = new Cloud(); this.show = { map: true, prov: true, ref: true, solid: false, path: true }; this.linked = []; this.eye = null; this.tint = !!opt.tint; Object.assign(this, START, { center: null, radius: 1 });
       this.gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false });
-      if (!this.gl) canvas.insertAdjacentHTML('afterend', '<p class="nogl">이 브라우저에서는 3D를 그릴 수 없습니다. 수치는 그대로 볼 수 있습니다.</p>'); else this.init();
+      if (!this.gl) canvas.after(Object.assign(document.createElement('p'), { className: 'nogl', textContent: '이 브라우저에서는 3D를 그릴 수 없습니다. 수치는 그대로 볼 수 있습니다.' })); else this.init();
       canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
       canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this.pm = null; this.init(); this.cloud.dirty = true; this.request(); });
       if (window.ResizeObserver) new ResizeObserver(() => this.request()).observe(canvas);

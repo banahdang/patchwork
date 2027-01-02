@@ -5,11 +5,12 @@
 //   patchwork-online-1/list/scans/<scan>/<rev>.json      what the scan is, its picture, and which big files belong to it, with their sizes and sums
 //   patchwork-online-1/data/<scan>/<rev>/<file>          the big files
 // A correction is a new file that says which ones it replaces. The big files go first and the entry of the list last: what was broken off is never listed.
+//   patchwork-online-1/pending/<scan>/<rev>.json         "this upload has begun": goes away when it has ended. Only left-overs with such a note are ever cleared away
 // The format: PLACE_FORMAT.md. Nothing that comes from there is believed: names, sizes, sums and every value are checked.
 (() => {
   'use strict';
   const FORMAT = 'patchwork-online/1', ROOT = 'patchwork-online-1', HUB = 'https://huggingface.co', REV = '[0-9a-z]{9}-[0-9a-f]{12}', ID = '[\\w-]{1,64}';
-  const RE = { entry: new RegExp(`^${ROOT}/list/(places|scans)/(${ID})/(${REV})\\.json$`), data: new RegExp(`^${ROOT}/data/(${ID})/(${REV})/([\\w./-]{1,80})$`), rev: new RegExp(`^${REV}$`), id: new RegExp(`^${ID}$`) };
+  const RE = { entry: new RegExp(`^${ROOT}/list/(places|scans)/(${ID})/(${REV})\\.json$`), data: new RegExp(`^${ROOT}/data/(${ID})/(${REV})/([^/]{1,200})$`), pending: new RegExp(`^${ROOT}/pending/(${ID})/(${REV})\\.json$`), rev: new RegExp(`^${REV}$`), id: new RegExp(`^${ID}$`) };
   const MOST = { entry: 2e5, file: 3e8, scan: 6e8, entries: 5000 }, DAY = 864e5, KEY = 'live-online-token', enc = new TextEncoder(), dec = new TextDecoder('utf-8', { fatal: true });
   const hex = (a) => [...new Uint8Array(a)].map((x) => x.toString(16).padStart(2, '0')).join(''), newRev = () => `${Date.now().toString(36).padStart(9, '0')}-${hex(crypto.getRandomValues(new Uint8Array(6)))}`, revTime = (r) => parseInt(r.slice(0, 9), 36);
   const sha = async (b) => hex(await crypto.subtle.digest('SHA-256', b)), pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -68,11 +69,11 @@
     get #auth() { return { Authorization: `Bearer ${this.#token}` }; }
     async #good(url, o) { const r = await this.#ask(url, { ...o, headers: { ...this.#auth, ...(o && o.headers) } }); if (!r.ok) throw ofStatus(r.status); return r; }
     async #json(r) { try { return await r.json(); } catch { throw new OnlineError('broken'); } }
-    async list(at, signal) { // -> Map path -> bytes
-      const out = new Map(); let url = `${this.api}/tree/${at}?recursive=true&expand=false`;
+    async list(at, signal) { // -> Map path -> bytes, and .when: path -> time of the service's own clock, where it is told
+      const out = new Map(); out.when = new Map(); let url = `${this.api}/tree/${at}?recursive=true&expand=false`;
       for (let n = 0; url; n++) {
         if (n > 300) throw new OnlineError('server', '목록이 끝나지 않음'); let r; try { r = await this.#good(url, { signal }); } catch (e) { if (e.kind !== 'missing' || n) throw e; await this.#good(`${this.api}/tree?recursive=false&expand=false`, { signal }); return out; } // nothing was ever put there, or is the bucket itself not to be seen?
-        const a = await this.#json(r); if (!Array.isArray(a)) throw new OnlineError('broken'); for (const x of a) if (x && x.type === 'file' && typeof x.path === 'string' && Number.isInteger(x.size) && x.size >= 0) out.set(x.path, x.size);
+        const a = await this.#json(r); if (!Array.isArray(a)) throw new OnlineError('broken'); for (const x of a) if (x && x.type === 'file' && typeof x.path === 'string' && Number.isInteger(x.size) && x.size >= 0) { out.set(x.path, x.size); const t = Date.parse(x.uploadedAt); if (t > 0) out.when.set(x.path, t); }
         const next = /<([^>]+)>\s*;\s*rel="?next"?/.exec(r.headers.get('Link') || ''); url = next ? new URL(next[1], url).href : null; if (url && new URL(url).origin !== HUB) throw new OnlineError('server', '모르는 주소');
       }
       return out;
@@ -118,7 +119,7 @@
   // read: { place(o), scan(o) } of gallery.js: a checked value, or null
   class Online {
     constructor({ read, on = () => {} }) { Object.assign(this, { read, on, hub: null, state: 'off', error: null, at: 0, write: false, open: null, wide: null }); this.#clear(); }
-    #clear() { this.places = new Map(); this.scans = new Map(); this.left = { n: 0, bytes: 0, paths: [] }; this.broken = 0; this.bytes = 0; this.seen = new Map(); this.half = null; this.line = Promise.resolve(); }
+    #clear() { this.places = new Map(); this.scans = new Map(); this.hollow = new Map(); this.left = []; this.strange = { entries: [], files: 0, bytes: 0 }; this.bytes = 0; this.seen = new Map(); this.half = null; this.line = Promise.resolve(); }
     get ready() { return this.state === 'on'; }
     #say(state, error = null) { this.state = state; this.error = error; this.on(); }
     async join(hub) { // -> true, or the error is in .error
@@ -130,15 +131,23 @@
     async #load() {
       const hub = this.hub; if (!hub) throw new OnlineError('stopped');
       try {
-        const files = await hub.list(ROOT), entries = [], data = new Map(); for (const [path, size] of files) { const e = RE.entry.exec(path), d = !e && RE.data.exec(path); if (e) entries.push({ path, size, what: e[1], id: e[2], rev: e[3] }); else if (d && inOnline(d[3])) { const k = `${d[1]}/${d[2]}`; if (!data.has(k)) data.set(k, new Map()); data.get(k).set(d[3], size); } }
-        if (entries.length > MOST.entries) throw new OnlineError('broken', '목록이 너무 김'); const seen = new Map(), todo = []; for (const e of entries) if (this.seen.has(e.path)) seen.set(e.path, this.seen.get(e.path)); else todo.push(e);
-        const work = async () => { for (let e; (e = todo.shift());) { let o = null; if (e.size > 0 && e.size <= MOST.entry) try { o = this.#entry(e, await hub.read(e.path, e.size)); } catch (x) { if (x.kind === 'gone') continue; /* deleted just now */ if (x.kind !== 'broken') { todo.length = 0; throw x; } } seen.set(e.path, o); } }; await Promise.all(Array.from({ length: 6 }, work)); if (this.hub !== hub) throw new OnlineError('stopped');
-        const by = { places: new Map(), scans: new Map() }; let broken = 0; for (const e of entries) { const o = seen.get(e.path); if (o === undefined) continue; if (!o) { broken++; continue; } const m = by[e.what]; if (!m.has(e.id)) m.set(e.id, []); m.get(e.id).push(o); }
-        const heads = (a) => { const old = new Set(a.flatMap((x) => x.replaces)); return a.filter((x) => !old.has(x.rev)).sort((x, y) => (x.rev < y.rev ? 1 : -1)); }, places = new Map(), scans = new Map(), used = new Set(); let bytes = 0;
+        const files = await hub.list(ROOT), when = files.when || new Map(), entries = [], data = new Map(), begun = []; let odd = 0, oddBytes = 0; for (const [path, size] of files) { const e = RE.entry.exec(path), d = !e && RE.data.exec(path); if (e) entries.push({ path, size, what: e[1], id: e[2], rev: e[3] }); else if (d) { const k = `${d[1]}/${d[2]}`; if (!data.has(k)) data.set(k, new Map()); data.get(k).set(d[3], size); } else { const n = RE.pending.exec(path); if (n) begun.push({ path, size, id: n[1], up: n[2] }); else { odd++; oddBytes += size; } } }
+        if (entries.length > MOST.entries) throw new OnlineError('broken', '목록이 너무 김'); const seen = new Map(), raw = new Map(), todo = []; for (const e of entries) if (this.seen.has(e.path)) seen.set(e.path, this.seen.get(e.path)); else todo.push(e); // only what was understood is remembered
+        const work = async () => { for (let e; (e = todo.shift());) { let o = null; if (e.size > 0 && e.size <= MOST.entry) try { const b = await hub.read(e.path, e.size); o = this.#entry(e, b); if (!o) raw.set(e.path, new TextDecoder().decode(b)); } catch (x) { if (x.kind === 'gone') continue; /* deleted just now */ if (x.kind !== 'broken') { todo.length = 0; throw x; } } if (o) seen.set(e.path, o); else seen.set(e.path, null); } }; await Promise.all(Array.from({ length: 6 }, work)); if (this.hub !== hub) throw new OnlineError('stopped');
+        const by = { places: new Map(), scans: new Map() }, strange = []; for (const e of entries) { const o = seen.get(e.path); if (o === undefined) continue; if (!o) { strange.push(e); continue; } const m = by[e.what]; if (!m.has(e.id)) m.set(e.id, []); m.get(e.id).push(o); }
+        const heads = (a) => { const old = new Set(a.flatMap((x) => x.replaces)); return a.filter((x) => !old.has(x.rev)).sort((x, y) => (x.rev < y.rev ? 1 : -1)); }, places = new Map(), scans = new Map(), hollow = new Map(), used = new Set(); let bytes = 0;
         for (const [id, a] of by.places) { const h = heads(a); if (h.length) places.set(id, { id, heads: h, revs: a.map((x) => x.rev), value: h[0].value, noWhere: h[0].noWhere }); }
-        for (const [id, a] of by.scans) { const h = heads(a), whole = h.filter((x) => x.files.every((f) => (data.get(`${id}/${f.upload}`) || new Map()).get(f.name) === f.size)), files = [...new Map(whole.slice().reverse().flatMap((x) => x.files.map((f) => [f.name, f]))).values()]; /* two devices may each have added a file */ for (const x of a) for (const f of x.files) used.add(`${id}/${f.upload}`); if (!whole.length) { if (h.length) broken++; continue; } const x = whole[0]; scans.set(id, { id, heads: whole, revs: a.map((y) => y.rev), uploads: [...new Set(a.flatMap((y) => y.files.map((f) => f.upload)))], value: x.value, place: x.place, placeName: x.placeName, files, bytes: files.reduce((n, f) => n + f.size, 0), leftOut: x.leftOut.filter((f) => !files.some((g) => g.name === f.name)), noWhere: x.noWhere }); }
-        const left = { n: 0, bytes: 0, paths: [] }; for (const [k, d] of data) { for (const n of d.values()) bytes += n; if (used.has(k) || revTime(k.split('/')[1]) > Date.now() - DAY) continue; left.n++; for (const [n, size] of d) { left.bytes += size; left.paths.push(`${ROOT}/data/${k}/${n}`); } } // younger than a day: another device may be at it right now
-        Object.assign(this, { places, scans, left, broken, bytes, seen, files, at: Date.now() }); if (this.state !== 'checking') this.#say('on'); return this;
+        for (const [id, a] of by.scans) { const h = heads(a), whole = h.filter((x) => x.files.every((f) => (data.get(`${id}/${f.upload}`) || new Map()).get(f.name) === f.size)), files = [...new Map(whole.slice().reverse().flatMap((x) => x.files.map((f) => [f.name, f]))).values()]; /* two devices may each have added a file */ for (const x of a) for (const f of x.files) used.add(`${id}/${f.upload}`); if (!whole.length) { if (h.length) { const x = h[0], there = x.files.filter((f) => (data.get(`${id}/${f.upload}`) || new Map()).get(f.name) === f.size); hollow.set(id, { id, heads: h, revs: a.map((y) => y.rev), uploads: [...new Set(a.flatMap((y) => y.files.map((f) => f.upload)))], value: x.value, place: x.place, placeName: x.placeName, total: x.files.length, there, noWhere: x.noWhere }); } continue; } const x = whole[0]; scans.set(id, { id, heads: whole, revs: a.map((y) => y.rev), uploads: [...new Set(a.flatMap((y) => y.files.map((f) => f.upload)))], value: x.value, place: x.place, placeName: x.placeName, files, bytes: files.reduce((n, f) => n + f.size, 0), leftOut: x.leftOut.filter((f) => !files.some((g) => g.name === f.name)), noWhere: x.noWhere }); }
+        // Cleared away is only what this page knows to be its own broken-off upload: a note that it has begun, no end, older than a day by both clocks. What an entry speaks of that
+        // cannot be read here (a later format, a broken one) is never touched; if such an entry cannot even be looked into, nothing is
+        const blind = strange.some((e) => !raw.has(e.path)), words = [...raw.values()].join('\n'), ids = new Set(strange.map((e) => e.id)), left = [], marked = new Map(begun.map((b) => [`${b.id}/${b.up}`, b])); let loose = 0, looseBytes = 0;
+        for (const d of data.values()) for (const n of d.values()) bytes += n;
+        for (const [k, d] of new Map([...data, ...[...marked.keys()].filter((k) => !data.has(k)).map((k) => [k, new Map()])])) {
+          if (used.has(k)) continue; const [id, up] = k.split('/'), b = marked.get(k), size = [...d.values()].reduce((a, n) => a + n, 0), note = b && b.size <= 2e4 ? await hub.read(b.path, b.size).then((x) => JSON.parse(dec.decode(x)), () => null) : null;
+          const ours = note && note.schema === FORMAT && note.kind === 'pending' && note.scan_id === id && note.upload === up, paths = [...d.keys()].map((n) => `${ROOT}/data/${k}/${n}`), last = Math.max(revTime(up), ...[...paths, ...(b ? [b.path] : [])].map((x) => when.get(x) || 0)), named = d.size && [...d.keys()].every((n) => Array.isArray(note && note.files) && note.files.includes(n));
+          if (ours && (named || !d.size) && !blind && !ids.has(id) && !words.includes(up)) { if (last < Date.now() - DAY) left.push({ id, up, at: last, names: [...d.keys()], bytes: size, paths: [...paths, b.path] }); } else if (!b) { loose += d.size; looseBytes += size; }
+        }
+        for (const [k, v] of [...seen]) if (!v) seen.delete(k); Object.assign(this, { places, scans, hollow, left, strange: { entries: strange.map((e) => e.path), files: odd + loose, bytes: oddBytes + looseBytes }, bytes, seen, files, at: Date.now() }); if (this.state !== 'checking') this.#say('on'); return this;
       } catch (e0) { const e = asOnline(e0); if (this.hub === hub && this.state !== 'checking') this.#say('error', e); throw e; }
     }
     #entry(e, buf) { // one small file of the list -> a checked entry, or null
@@ -156,25 +165,28 @@
     async #send(id, up, files, signal, on) {
       const hub = this.hub, dir = `${ROOT}/data/${id}/${up}`, list = [], all = files.reduce((n, f) => n + f.data.byteLength, 0) || 1; if (all > MOST.scan) throw new OnlineError('full');
       for (const f of files) { if (signal && signal.aborted) throw new OnlineError('stopped'); if (!inOnline(f.name) || !f.data.byteLength || f.data.byteLength > MOST.file) throw new OnlineError('full', f.name); list.push({ name: f.name, size: f.data.byteLength, sha256: await sha(f.data), kind: f.kind || kindOf(f.name), upload: up }); }
+      const mark = this.#pending(id, up); if (!(await hub.list(`${ROOT}/pending/${id}`, signal)).has(mark)) await hub.write([{ path: mark, data: new Blob([enc.encode(JSON.stringify({ schema: FORMAT, kind: 'pending', scan_id: id, upload: up, files: files.map((f) => f.name) }))]) }], { signal });
       const there = await hub.list(dir, signal), todo = files.filter((f) => there.get(`${dir}/${f.name}`) !== f.data.byteLength), groups = []; let did = all - todo.reduce((n, f) => n + f.data.byteLength, 0), room = 0;
       for (const f of [...todo].sort((a, b) => a.data.byteLength - b.data.byteLength)) { const n = f.data.byteLength; if (!groups.length || n > BIG || room < n) { groups.push([]); room = BIG; } groups.at(-1).push(f); room -= n; }
       for (const g of groups) { const n = g.reduce((a, f) => a + f.data.byteLength, 0); await hub.write(g.map((f) => ({ path: `${dir}/${f.name}`, data: new Blob([f.data], { type: 'application/octet-stream' }) })), { signal, on: (x) => on((did + x * n) / all) }); did += n; on(did / all); }
       for (let i = 0; i < 4; i++) { if (i) await pause(1500); const now = await hub.list(dir, signal); if (list.every((f) => now.get(`${dir}/${f.name}`) === f.size)) return list; } throw new OnlineError('server', '올린 파일이 다 보이지 않음');
     }
+    #pending(id, up) { return `${ROOT}/pending/${id}/${up}.json`; }
+    async #ended(id, up) { await this.hub.drop([this.#pending(id, up)]).catch(() => {}); } // if this fails the note stays; what the list speaks of is never cleared away
     newUpload() { return newRev(); }
-    async clean(id, up) { try { const there = [...(await this.hub.list(`${ROOT}/data/${id}/${up}`)).keys()].filter((p) => RE.data.test(p)); if (there.length) await this.hub.drop(there); } catch { /* it is not in the list, and can be cleared away after a day */ } }
+    async clean(id, up) { try { const there = [...(await this.hub.list(`${ROOT}/data/${id}/${up}`)).keys()].filter((p) => RE.data.test(p)); if (there.length) await this.hub.drop(there); await this.#ended(id, up); } catch { /* it is not in the list, and can be cleared away after a day */ } }
     // One scan with its files. place: { id, json, noWhere } is written only if that place is not there yet. up: of newUpload(); after an error the same one goes on where it stopped, or clean(id, up) takes it away. -> { had } when it is there already
     async add({ id, up, scan, place, files, leftOut = [], thumb, noWhere, signal, on = () => {} }) {
       try {
         await this.refresh(); if (this.scans.has(id)) return { had: true }; const list = await this.#send(id, up, files, signal, on); on(1, 'end'); // from here on it is only the small entry: not to be stopped any more
         await this.refresh(); if (this.scans.has(id)) { await this.clean(id, up); return { had: true }; } const entry = [this.#file('scan', id, { place_id: place.id, place_name: place.name, upload: up, files: list, left_out: leftOut, thumb, location_left_out: !!noWhere, scan }, [])]; if (!this.places.has(place.id)) entry.unshift(this.#file('place', place.id, { location_left_out: !!place.noWhere, place: place.json }, []));
-        await this.hub.write(entry);
+        await this.hub.write(entry); await this.#ended(id, up);
       } catch (e) { throw asOnline(e, signal); }
       if (!(await this.#settled(() => this.scans.has(id)))) throw new OnlineError('server', '올렸지만 목록에 아직 보이지 않음. 잠시 뒤 새로 고쳐 보세요'); return { ok: true };
     }
     // More files for a scan that is there: one that was left behind, or one that was made later
     async addFiles({ id, up, files, signal, on = () => {} }) {
-      try { const list = await this.#send(id, up, files, signal, on); on(1, 'end'); const o = await this.#put('scan', id, (cur) => { const has = new Set(cur.files.map((f) => f.name)); return this.#body(cur, { files: [...cur.files, ...list.filter((f) => !has.has(f.name))] }); }, null); if (o.gone) await this.clean(id, up); return o; } catch (e) { throw asOnline(e, signal); }
+      try { const list = await this.#send(id, up, files, signal, on); on(1, 'end'); const o = await this.#put('scan', id, (cur) => { const has = new Set(cur.files.map((f) => f.name)); return this.#body(cur, { files: [...cur.files, ...list.filter((f) => !has.has(f.name))] }); }, null); if (o.gone) await this.clean(id, up); else await this.#ended(id, up); return o; } catch (e) { throw asOnline(e, signal); }
     }
     #body(cur, change) { const { schema, kind, rev, replaces, ...o } = cur.heads[0].raw, files = change.files || cur.files, { files: _, ...more } = change, names = new Set(files.map((f) => f.name)); return { ...o, files, left_out: cur.leftOut.filter((f) => !names.has(f.name)), ...more }; } // eslint-disable-line no-unused-vars
     // -> Map name -> bytes, each as it was written (size and sum). want(file): which ones. What has come whole is kept for the next try
@@ -194,13 +206,17 @@
     putScan(id, change, mark) { return this.#put('scan', id, (cur) => this.#body(cur, { scan: { ...cur.heads[0].raw.scan, ...change } }), mark); }
     // told: marks of what the person was told about. Something else there by now: nothing is deleted, { changed }
     async dropScans(ids, told) { await this.refresh(); const now = ids.map((i) => this.mark('scan', i)).join('|'); if (now !== told) return { changed: true }; await this.#wipe(ids, []); return { ok: true }; }
-    async dropPlace(id, told) { await this.refresh(); if (this.markPlace(id) !== told) return { changed: true }; await this.#wipe([...this.scans.values()].filter((s) => s.place === id).map((s) => s.id), [id]); return { ok: true }; }
-    markPlace(id) { return `${this.mark('place', id)}|${[...this.scans.values()].filter((s) => s.place === id).map((s) => `${s.id}:${this.mark('scan', s.id)}`).sort().join('|')}`; }
+    async dropPlace(id, told) { await this.refresh(); if (this.markPlace(id) !== told) return { changed: true }; await this.#wipe([...this.scans.values(), ...this.hollow.values()].filter((s) => s.place === id).map((s) => s.id), [id]); return { ok: true }; }
+    markPlace(id) { return `${this.mark('place', id)}|${[...this.scans.values(), ...this.hollow.values()].filter((s) => s.place === id).map((s) => `${s.id}:${s.heads.map((x) => x.rev).sort().join(' ')}`).sort().join('|')}`; }
+    // entries whose files are not there, or not all: the small picture and the place would stay for ever
+    markHollow() { return [...this.hollow.values()].map((s) => `${s.id}:${s.revs.join(' ')}:${s.there.length}`).sort().join('|'); }
+    async dropHollow(told) { await this.refresh(); if (this.markHollow() !== told) return { changed: true }; await this.#wipe([...this.hollow.keys()], []); return { ok: true }; }
     async #wipe(scans, places) { // the list first: what is broken off after that is only left-overs
-      const S = scans.map((i) => this.scans.get(i)).filter(Boolean), P = places.map((i) => this.places.get(i)).filter(Boolean), list = [...S.flatMap((s) => s.revs.map((r) => `${ROOT}/list/scans/${s.id}/${r}.json`)), ...P.flatMap((p) => p.revs.map((r) => `${ROOT}/list/places/${p.id}/${r}.json`))], data = S.flatMap((s) => s.uploads.map((u) => `${ROOT}/data/${s.id}/${u}/`)), files = [...this.files.keys()].filter((p) => data.some((d) => p.startsWith(d)));
+      const S = scans.flatMap((i) => [this.scans.get(i), this.hollow.get(i)]).filter(Boolean), P = places.map((i) => this.places.get(i)).filter(Boolean), list = [...S.flatMap((s) => s.revs.map((r) => `${ROOT}/list/scans/${s.id}/${r}.json`)), ...P.flatMap((p) => p.revs.map((r) => `${ROOT}/list/places/${p.id}/${r}.json`))], data = S.flatMap((s) => s.uploads.map((u) => `${ROOT}/data/${s.id}/${u}/`)), files = [...this.files.keys()].filter((p) => data.some((d) => p.startsWith(d)));
       if (list.length) await this.hub.drop(list); if (files.length) await this.hub.drop(files); const still = () => list.some((p) => this.files.has(p)); if (!(await this.#settled(() => !still()))) throw new OnlineError('server', '지우지 못함'); const rest = files.filter((p) => this.files.has(p)); if (rest.length) await this.hub.drop(rest);
     }
-    async tidy() { await this.refresh(); const p = this.left.paths; if (p.length) await this.hub.drop(p); await this.refresh(); return p.length; } // left-overs of uploads that were broken off
+    markLeft() { return this.left.flatMap((x) => x.paths).sort().join('|'); }
+    async tidy(told) { await this.refresh(); if (this.markLeft() !== told) return { changed: true }; const p = this.left.flatMap((x) => x.paths); if (p.length) await this.hub.drop(p); await this.refresh(); return { ok: true }; } // left-overs of uploads that were broken off, those that were shown
   }
   window.LiveOnline = { Online, HfHub, FakeHub, OnlineError, Token, FORMAT, KEY, okFile, kindOf, showsRoom };
 })();

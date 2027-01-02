@@ -7,7 +7,7 @@
   const IDLE_MS = 120000, POLL_S = 10; // nobody touches the page for two minutes: stop asking, or an open tab would keep a sleeping kind of server awake (and paid for)
   const LATE_MS = 40; // a picture this much later than its moment in the film: the film waits for it, and that wait is kept apart from the delay
   const PHOTO_STEP_S = 2.5; // 0.2: photos this far apart in the film's time are all used
-  const now = () => performance.now(), sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), enc = new TextEncoder(), { Source, grab, DEFAULTS } = window.LiveFrames;
+  const now = () => performance.now(), sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), enc = new TextEncoder(), { Source, grab, DEFAULTS } = window.LiveFrames, { plain } = window.LivePaint;
   const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
   function pack(head, payload) { const h = enc.encode(JSON.stringify(head)), out = new Uint8Array(4 + h.length + payload.length); new DataView(out.buffer).setUint32(0, h.length, true); out.set(h, 4); out.set(payload, 4 + h.length); return out; }
   function device() {
@@ -58,7 +58,7 @@
     knock() { return knock(this.base); }
     async health() { // -> its answer; {} = something answers but it may not be read from here; null = nothing there
       if (!this.readable) return this.knock();
-      try { const r = await this.ask('/healthz'); return r.ok ? await r.json() : null; } catch { return null; }
+      try { const r = await this.ask('/healthz'); return r.ok ? plain(await r.json()) : null; } catch { return null; }
     }
     check() { return this.checking || (this.checking = this.look().finally(() => { this.checking = null; })); }
     async look() {
@@ -68,7 +68,7 @@
       if (open && this.readable && this.modern && s.state !== 'off' && !s.badKey && (this.key || s.needsKey === false)) { // a wrong key is never tried twice: the server counts them
         try {
           const r = await this.ask('/api/server');
-          if (r.status === 401) { s.badKey = true; s.info = null; } else if (r.ok) { const i = await r.json(); Object.assign(s, { info: i, at: now(), v: i.v, instance: i.instance, standIn: !!i.stand_in, state: STATE[i.state] || 'on' }); } else s.info = null;
+          if (r.status === 401) { s.badKey = true; s.info = null; } else if (r.ok) { const i = plain(await r.json()); Object.assign(s, { info: i, at: now(), v: i.v, instance: i.instance, standIn: !!i.stand_in, state: STATE[i.state] || 'on' }); } else s.info = null;
         } catch { s.info = null; const again = await this.health(); s.state = again ? s.state : 'off'; }
       }
       this.wait = s.state === 'preparing' || (this.linked && s.state === 'off') ? 3 : this.readable ? POLL_S : 30;
@@ -138,7 +138,7 @@
       if (this.over) return; let ws; try { ws = new WebSocket(`${this.e.base.replace(/^http/, 'ws')}/ws`); } catch { return this.leave('refused', '이 화면에서는 서버에 연결할 수 없습니다. 받은 주소를 직접 여세요'); }
       ws.binaryType = 'arraybuffer'; this.ws = ws; let refused = null;
       ws.onopen = () => ws.send(JSON.stringify(this.hello()));
-      ws.onmessage = (ev) => { if (this.over || this.ws !== ws) return; const t = now(); if (typeof ev.data !== 'string') return this.on3d(ev.data, t); const m = JSON.parse(ev.data); if (m.type === 'error' && m.code !== 'message') refused = m; else this.onText(m, t); };
+      ws.onmessage = (ev) => { if (this.over || this.ws !== ws) return; const t = now(); if (typeof ev.data !== 'string') return this.on3d(ev.data, t); const m = plain(JSON.parse(ev.data)); if (m.type === 'error' && m.code !== 'message') refused = m; else this.onText(m, t); };
       ws.onclose = () => {
         if (this.ws !== ws || this.over) return; this.ws = null;
         if (refused && refused.code === 'bad_hello' && this.modern && !this.welcome && this.e.server.v == null) { this.v = this.e.server.v = '0.1'; if (this.max) { this.max = false; if (this.o.kind === 'photos') this.src.list.forEach((f, i) => { f.ts = i / this.cap.fps; }); } return this.connect(); } // an old server at another address: speak its language
