@@ -1018,7 +1018,7 @@ def test_static_folder(tmp_path):
     names = build_static.build(tmp_path / "site")
     assert {"index.html", "app.js", "gallery.js", "geo.js", "pack.js", "store.js", "style.css", "_headers", "robots.txt"} <= set(names) and not [n for n in names if n.endswith(".py")]
     h = (tmp_path / "site" / "_headers").read_text()
-    assert "connect-src 'self' https://*.trycloudflare.com wss://*.trycloudflare.com;" in h and "noindex" in h and "frame-ancestors 'none'" in h and "unsafe-eval" not in h and "Disallow: /" in (tmp_path / "site" / "robots.txt").read_text()
+    assert "connect-src 'self' https://*.trycloudflare.com wss://*.trycloudflare.com https://huggingface.co https://*.hf.co;" in h and "noindex" in h and "frame-ancestors 'none'" in h and "'unsafe-eval'" not in h and "Disallow: /" in (tmp_path / "site" / "robots.txt").read_text()
     assert build_static.build(tmp_path / "site") == names  # over its own one
     (tmp_path / "mine").mkdir()
     (tmp_path / "mine" / "a").write_text("x")
