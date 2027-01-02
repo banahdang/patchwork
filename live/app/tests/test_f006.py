@@ -312,7 +312,8 @@ def test_stopped_and_broken_off(hf, pair):
         a.keyboard.press("Escape")
         a.keyboard.press("Escape")
         a.mouse.click(5, 5)
-        assert a.evaluate("document.getElementById('dlg').open") and a.evaluate("(() => { const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()")  # not lost by a slip
+        until(a, "document.getElementById('dlg').open", 2)
+        assert a.evaluate("(() => { const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()")  # not lost by a slip
         a.click("#on-stop")
         toast(a, "그만두었습니다")
         hf.delay.clear()
@@ -536,15 +537,15 @@ def test_big_and_new_files(hf, pair, tmp_path):
         a.fill("#f-name", "마당")
         a.click("#f-go")
         a.wait_for_selector("#galfiles [data-f='file-model.glb']")
-        assert "메시 재료 (material.pwm)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 자료" in a.inner_text("#galfiles")
+        assert "메시 재료 (material.pwm)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 사진" in a.inner_text("#galfiles")
         whole = a.evaluate(SUMS, None)
         a.click("#galup")
         a.wait_for_selector("#up-go")
         t = a.inner_text("#dlg")
-        assert "메시 재료 1개 30 MB: 방 모습을 알아볼 수 있는 자료 포함" in t and "사진을 줄인 것이 들어 있습니다" in t
+        assert "메시 재료 1개 30 MB: 방 모습을 알아볼 수 있는 사진 포함" in t and "줄인 사진이 들어 있습니다" in t
         shot(a, "온라인_메시재료_책상")
         a.check("#up-noroom")
-        assert "방 모습을 알아볼 수 있는 자료 포함" not in a.inner_text("#dlg .updl")
+        assert "방 모습을 알아볼 수 있는 사진 포함" not in a.inner_text("#dlg .updl")
         a.click("#up-go")
         toast(a, "온라인에도 저장했습니다")
         assert not hf.names("material.pwm") and len(hf.names("model.glb")) == 1
@@ -552,7 +553,7 @@ def test_big_and_new_files(hf, pair, tmp_path):
         # later, with a line that breaks while the big one is on its way: goes on by itself, and when it gives up "again" does not send all of it again
         hf.cut = ("/xorbs/", 1)
         a.click("#galmore")
-        assert "방 모습을 알아볼 수 있는 자료" in a.inner_text("#dlg")
+        assert "방 모습을 알아볼 수 있는 사진" in a.inner_text("#dlg")
         a.click("#more-go")
         toast(a, "파일을 더 올렸습니다", 60)
         assert len(hf.names("material.pwm")) == 1 and len(hf.names("/list/scans/")) == 1 and len(hf.files[hf.names("material.pwm")[0]]) == size
