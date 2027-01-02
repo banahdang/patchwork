@@ -71,12 +71,12 @@
     }
     get #auth() { return { Authorization: `Bearer ${this.#token}` }; }
     async #good(url, o) { const r = await this.#ask(url, { ...o, headers: { ...this.#auth, ...(o && o.headers) } }); if (!r.ok) throw ofStatus(r.status); return r; }
-    async #json(r) { try { return await r.json(); } catch { throw new OnlineError('broken'); } }
+    async #json(r, signal) { try { return await r.json(); } catch (e) { throw new OnlineError(signal && signal.aborted ? 'stopped' : e instanceof SyntaxError ? 'broken' : 'offline'); } }
     async list(at, signal) { // -> Map path -> bytes, and .when: path -> time of the service's own clock, where it is told
       const out = new Map(); out.when = new Map(); let url = `${this.api}/tree/${at}?recursive=true&expand=false`;
       for (let n = 0; url; n++) {
         if (n > 300) throw new OnlineError('server', '목록이 끝나지 않음'); let r; try { r = await this.#good(url, { signal }); } catch (e) { if (e.kind !== 'missing' || n) throw e; await this.#good(`${this.api}/tree?recursive=false&expand=false`, { signal }); return out; } // nothing was ever put there, or is the bucket itself not to be seen?
-        const a = await this.#json(r); if (!Array.isArray(a)) throw new OnlineError('broken'); for (const x of a) if (x && x.type === 'file' && typeof x.path === 'string' && Number.isInteger(x.size) && x.size >= 0) { out.set(x.path, x.size); const t = Date.parse(x.uploadedAt); if (t > 0) out.when.set(x.path, t); }
+        const a = await this.#json(r, signal); if (!Array.isArray(a)) throw new OnlineError('broken'); for (const x of a) if (x && x.type === 'file' && typeof x.path === 'string' && Number.isInteger(x.size) && x.size >= 0) { out.set(x.path, x.size); const t = Date.parse(x.uploadedAt); if (t > 0) out.when.set(x.path, t); }
         const next = /<([^>]+)>\s*;\s*rel="?next"?/.exec(r.headers.get('Link') || ''); url = next ? new URL(next[1], url).href : null; if (url && new URL(url).origin !== HUB) throw new OnlineError('server', '모르는 주소');
       }
       return out;

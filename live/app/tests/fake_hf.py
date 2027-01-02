@@ -105,6 +105,7 @@ class FakeHF:
         self.files, self.when, self.log, self.lock, self.xorbs, self.made, self.page = {}, {}, [], threading.Lock(), {}, {}, page
         self.cut = None  # (part of a path, how many times): the line breaks in the middle of such a request
         self.delay, self.refuse, self.private, self.batches, self.site, self.headers, self.on_batch = {}, None, True, [], None, [], None
+        self.others = None  # (host, path) -> an answer, for a GPU server at *.trycloudflare.com
         key, crt = folder / "k.pem", folder / "c.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2", "-subj", "/CN=test"], check=True, capture_output=True)
         outer = self
@@ -119,7 +120,7 @@ class FakeHF:
         self.server.socket = c.wrap_socket(self.server.socket, server_side=True, do_handshake_on_connect=False)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        names = ("huggingface.co", "*.hf.co", SITE, "evil.example")
+        names = ("huggingface.co", "*.hf.co", SITE, "evil.example", "*.trycloudflare.com")
         self.flags = ["--no-sandbox", "--disable-background-networking", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-proxy-server", "--ignore-certificate-errors",
                       "--host-resolver-rules=" + ", ".join(f"MAP {n} 127.0.0.1:{self.port}" for n in names) + ", MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
 
@@ -187,6 +188,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if host == SITE:
                 return self.page(path)
+            if host.endswith(".trycloudflare.com"):
+                a = hf.others and hf.others(host, path)
+                return self.say(200, a) if a is not None else self.say(404, {})
             if host == "huggingface.co":
                 return self.hub(path, q, auth.removeprefix("Bearer "), body, cut)
             if host.startswith("cas-server") and auth == "Bearer xet-key":
