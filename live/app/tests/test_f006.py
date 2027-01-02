@@ -520,6 +520,150 @@ def test_a_server_page_asks_for_no_token(page_file, world, tmp_path):  # noqa: F
         e.stop()
 
 
+# ---------------------------------------------------------------- files that this page does not know yet: what a mesh is made of, a GLB
+MORE = """async ([rid, size]) => { const f = { ...(await LiveStore.files(rid)) }, big = new Uint8Array(size); for (let i = 0; i < size; i += 65536) crypto.getRandomValues(big.subarray(i, Math.min(size, i + 65536)));
+  f['mesh_source.npz'] = big.buffer; f['model.glb'] = crypto.getRandomValues(new Uint8Array(60000)).buffer; await LiveStore.putFiles(rid, f); }"""
+
+
+def test_big_and_new_files(hf, pair, tmp_path):
+    size = 30_000_000
+    with pair() as (a, b):
+        join(a)
+        a.evaluate(RECORD, ["r-1", "촬영", True])
+        a.evaluate(MORE, ["r-1", size])
+        put_from_records(a, "r-1")
+        a.fill("#f-name", "마당")
+        a.click("#f-go")
+        a.wait_for_selector("#galfiles [data-f='file-model.glb']")
+        assert "메시 재료 (mesh_source.npz)" in a.inner_text("#galfiles") and "방 모습을 알아볼 수 있는 자료" in a.inner_text("#galfiles")
+        whole = a.evaluate(SUMS, None)
+        a.click("#galup")
+        t = a.inner_text("#dlg")
+        assert "메시 재료 1개 30.0 MB: 방 모습을 알아볼 수 있는 자료 포함" in t and "사진을 줄인 것이 들어 있습니다" in t
+        shot(a, "온라인_메시재료_책상")
+        a.check("#up-noroom")
+        assert "방 모습을 알아볼 수 있는 자료 포함" not in a.inner_text("#dlg .updl")
+        a.click("#up-go")
+        toast(a, "온라인에도 저장했습니다")
+        assert not hf.names("mesh_source") and len(hf.names("model.glb")) == 1
+        until(a, "document.getElementById('galkeep').innerText.includes('메시 재료 없이 올렸습니다')")
+        # later, with a line that breaks while the big one is on its way: goes on by itself, and when it gives up "again" does not send all of it again
+        hf.cut = ("/xorbs/", 1)
+        a.click("#galmore")
+        assert "방 모습을 알아볼 수 있는 자료" in a.inner_text("#dlg")
+        a.click("#more-go")
+        toast(a, "파일을 더 올렸습니다", 60)
+        assert len(hf.names("mesh_source")) == 1 and len(hf.names("/list/scans/")) == 1 and len(hf.files[hf.names("mesh_source")[0]]) == size
+        until(a, "document.querySelector('#galkeep [data-w=both]') && !document.getElementById('galmore') && !document.getElementById('galkeep').innerText.includes('없이 올렸')")
+        # the other device: looking at the 3D does not fetch the big one, which is offered by itself
+        join(b)
+        b.click(".card")
+        hf.log.clear()
+        b.click("#galget")
+        b.wait_for_selector("#galfiles [data-f='file-mesh_source.npz']")
+        assert not [x for x in hf.log if "mesh_source" in x[2]] and [x for x in hf.log if "model.glb" in x[2]]
+        hf.cut = ("mesh_source", 2)  # broken off twice in the middle: goes on from there
+        grab(b, "[data-f='file-mesh_source.npz']", tmp_path / "m")
+        assert hashlib.sha256((tmp_path / "m").read_bytes()).hexdigest() == whole["mesh_source.npz"] and len([x for x in hf.log if x[0] == "us.aws.cdn.hf.co" and "mesh_source" in x[2]]) >= 2
+        b.click("#galkeephere")
+        b.uncheck("#keep-room")
+        b.click("#keep-go")
+        toast(b, "이 기기에도 담았습니다")
+        b.click("#gallack")
+        toast(b, "빠진 파일을 채웠습니다")
+        assert b.evaluate(SUMS, None) == whole
+        # a backup carries them too
+        b.click("#galone")
+        until(b, "!!document.getElementById('pk-save')", 60)
+        grab(b, "#pk-save", tmp_path / "b.zip")
+        assert {"mesh_source.npz", "model.glb"} <= {n.rsplit("/", 1)[1] for n in zipfile.ZipFile(tmp_path / "b.zip").namelist()}
+        b.evaluate("LiveStore.places().then((x) => LiveStore.dropPlace(x[0].id))")
+        b.click("nav [data-go=home]")
+        b.click("nav [data-go=gallery]")
+        b.set_input_files("#galin", str(tmp_path / "b.zip"))
+        b.click("#pk-go")
+        until(b, "!!document.getElementById('pk-done')", 60)
+        assert b.evaluate(SUMS, None) == whole
+
+
+def test_an_upload_that_gave_up_goes_on(hf, pair):
+    with pair() as (a, b):
+        join(a)
+        a.evaluate(RECORD, ["r-1", "촬영", True])
+        a.evaluate(MORE, ["r-1", 20_000_000])
+        put_from_records(a, "r-1")
+        a.fill("#f-name", "마당")
+        a.click("#f-go")
+        a.wait_for_selector("#galup")
+        done = []
+
+        def after_first(ops):
+            if not done:
+                done.append(1)
+                hf.refuse = ("/xet-write-token", 403)
+                hf.cut = ("/xorbs/", 99)
+
+        hf.on_batch = after_first  # the small ones are there, then nothing goes any more
+        a.click("#galup")
+        a.click("#up-go")
+        refused(a, 90)
+        n = len(hf.names("/data/"))
+        assert n > 5 and not hf.names("/list/") and not hf.names("mesh_source")
+        join(b)
+        assert b.locator(".card").count() == 0
+        hf.cut = hf.refuse = None
+        before = len(hf.batches)
+        a.click("#on-retry")
+        toast(a, "온라인에도 저장했습니다", 60)
+        sent = [o["path"].rsplit("/", 1)[1] for x in hf.batches[before:] for o in x if "/data/" in o["path"]]
+        assert sent == ["mesh_source.npz"] and len(hf.names("/data/")) == n + 1  # only what was missing
+        # given up for good: what was there is taken away
+        a.click("#galdropnet")
+        a.click("#f-yes")
+        toast(a, "온라인에서 지웠습니다")
+        done.clear()
+        a.click("#galup")
+        a.click("#up-go")
+        refused(a, 90)
+        assert hf.names("/data/")
+        hf.cut = hf.refuse = None
+        a.click("#dlg >> text=닫기")
+        for _ in range(50):
+            if not hf.files:
+                break
+            a.wait_for_timeout(200)
+        assert not hf.files
+
+
+def test_two_devices_add_files_to_one_scan(hf, pair):
+    with pair() as (a, b):
+        join(a)
+        keep(a, "마당")
+        upload(a)
+        join(b)
+        b.click(".card")
+        b.click("#galkeephere")
+        toast(b, "이 기기에도 담았습니다")
+        for p, name in ((a, "model_a.glb"), (b, "model_b.glb")):
+            p.evaluate("async (n) => { const s = (await LiveStore.scans())[0], f = { ...(await LiveStore.files(s.run)) }; f[n] = crypto.getRandomValues(new Uint8Array(5000)).buffer; await LiveStore.putFiles(s.run, f); }", name)
+            p.click("nav [data-go=home]")
+            p.click("nav [data-go=gallery]")
+            p.click("#galmore")
+            p.wait_for_selector("#more-go")
+        hf.delay["/v1/shards"] = 1.5
+        for p in (a, b):
+            p.evaluate("document.getElementById('more-go').click()")
+        for p in (a, b):
+            until(p, "!document.getElementById('dlg').open", 60)
+        hf.delay.clear()
+        look(a)
+        a.click(".card")
+        a.wait_for_selector("#gallack")  # the other one's, neither was lost
+        a.click("#gallack")
+        toast(a, "빠진 파일을 채웠습니다")
+        assert {"model_a.glb", "model_b.glb"} <= set(a.evaluate(SUMS, None))
+
+
 # ---------------------------------------------------------------- at the same time
 def test_two_devices_at_the_same_time(hf, pair):
     with pair() as (a, b):
